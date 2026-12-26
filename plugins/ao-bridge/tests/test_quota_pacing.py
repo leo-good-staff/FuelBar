@@ -1039,3 +1039,150 @@ def test_mixed_legacy_and_bound_bucket_history(pool):
     assert latest[1] == "codex::work"
     assert [(r["bucket_used"], r["bucket_active"]) for r in rows] == [(1, 1), (2, 2)]
     assert [(r["used_in_window"], r["active_running"]) for r in rows] == [(0, 0), (2, 2)]
+
+
+@pytest.fixture
+def budget_pool(monkeypatch):
+    monkeypatch.setattr(time, "time", lambda: NOW)
+    return {"worker": [
+        {"channel": "codebuddy-cli", "model": "cb", "weight": 2, "resolved_account": "default"},
+        {"channel": "ao-codex", "model": "gpt", "weight": 1, "resolved_account": "default"},
+    ]}
+
+
+def test_monthly_week_guard_selection_and_fallback(pool, budget_pool):
+    rec = {"remaining_pct": 63.6, "monthly_remaining_pct": 63.6, "monthly_reset_at": NOW + 28.9 * DAY}
+    quotas = {"codebuddy": rec, "codex": {"remaining_pct": 58}}
+    args = (budget_pool, "worker", set(), set(), {})
+    chosen, candidates, _, _, meta = pool.select_candidate(*args, quotas=quotas, active_counts={})
+    assert [chosen] == candidates == budget_pool["worker"][1:]
+    assert meta["low_quota_skipped"] == [{"provider": "codebuddy", "model": "cb", "remaining_pct": 63.6}]
+    assert not meta["low_quota_relaxed"]
+    for pct in (4, 0):
+        quotas["codex"]["remaining_pct"] = pct
+        chosen, _, _, _, meta = pool.select_candidate(*args, quotas=quotas, active_counts={})
+        assert chosen["model"] == "cb" and meta["low_quota_relaxed"]
+        assert meta["chosen_remaining_pct"] == 63.6
+        assert all(item["provider"] != "codebuddy" for item in meta["low_quota_skipped"])
+    pacing = meta["pacing"]
+    assert pacing["label"].endswith("·周额耗尽")
+    assert pacing["rho"] == pacing["mult"] == pytest.approx(0.636 * 31 / 28.9, abs=1e-6)
+
+
+def test_monthly_week_guard_cli(pool, budget_pool, pools_file, monkeypatch, capsys):
+    from argparse import Namespace
+
+    quotas = {"codebuddy": _view("codebuddy", 63.6, period="monthly", cycle_pct=63.6,
+                                reset_at=NOW + 28.9 * DAY), "codex": {"remaining_pct": 58}}
+    monkeypatch.setattr(pool, "routing_inputs", lambda *a, **kw: (budget_pool, quotas, {}))
+    args = Namespace(pools=str(pools_file), role="worker", json=False, dashboard=True, cache_only=True)
+    assert pool.cmd_list(args) == 0
+    assert "low-quota(week<=5%, auto-skip)" in capsys.readouterr().out
+    args.json = True
+    assert pool.cmd_rotation(args) == 0
+    role = json.loads(capsys.readouterr().out)["roles"]["worker"]
+    cb = role["current"][0]
+    assert cb["skip_reason"] == "low_quota" and not cb["eligible"] and cb["score"] > 0
+    assert {pick["model"] for pick in role["next_picks"]} == {"gpt"}
+    args.no_quota = True
+    assert pool.cmd_rotation(args) == 0
+    cb = json.loads(capsys.readouterr().out)["roles"]["worker"]["current"][0]
+    assert cb["eligible"] and cb["skip_reason"] is None
+
+
+@pytest.mark.parametrize("days,pct,equiv", [
+    (28.9, 63.6, 0), (30.1, 85.9, (85.9 - (30.1 / 31 * 100 - 25)) * 4),
+    (2.9, 6, 6 * 30 / 2.9), (15, 26.25, 5), (15, 26.26, 5.04), (1, 95, 100),
+])
+def test_monthly_week_budget(pool, budget_pool, days, pct, equiv):
+    rec = {"remaining_pct": pct, "monthly_remaining_pct": pct, "monthly_reset_at": NOW + days * DAY}
+    assert pool.monthly_weekly_equiv_pct(rec, NOW) == pytest.approx(equiv)
+    quotas = {"codebuddy": rec, "codex": {"remaining_pct": 58}}
+    _, candidates, *_ = pool.select_candidate(budget_pool, "worker", set(), set(), {},
+                                              quotas=quotas, active_counts={})
+    assert (budget_pool["worker"][0] in candidates) == (equiv > 5)
+
+
+@pytest.mark.parametrize("mode", ["exempt", "disabled", "no_pacing", "native_week"])
+def test_monthly_week_guard_bypass(pool, budget_pool, monkeypatch, mode):
+    rec = {"remaining_pct": 63.6, "monthly_remaining_pct": 63.6, "monthly_reset_at": NOW + 28.9 * DAY}
+    config = dict(pool.DEFAULT_PACING_CONFIG, enabled=mode != "disabled",
+                  deficit_guard_disabled_providers=["codebuddy"] if mode == "exempt" else [])
+    monkeypatch.setattr(pool, "load_pacing_config", lambda: config)
+    if mode == "native_week":
+        rec.update(weekly_remaining_pct=80, weekly_reset_at=NOW + DAY)
+    quotas = {"codebuddy": rec, "codex": {"remaining_pct": 58}}
+    _, candidates, _, _, meta = pool.select_candidate(
+        budget_pool, "worker", set(), set(), {}, quotas=quotas, active_counts={}, use_pacing=mode != "no_pacing")
+    assert candidates == budget_pool["worker"] and not meta["low_quota_skipped"]
+    assert "周额耗尽" not in meta["pacing"]["label"]
+
+
+def test_monthly_week_guard_window_validity(pool):
+    rec = {"monthly_remaining_pct": 63.6, "monthly_reset_at": NOW + 28.9 * DAY,
+           "weekly_remaining_pct": 90, "weekly_reset_at": NOW}
+    assert pool.monthly_weekly_equiv_pct(rec, NOW) == 0
+    assert pool.monthly_weekly_equiv_pct(dict(rec, weekly_reset_at=NOW + DAY), NOW) is None
+    for invalid in ({"monthly_remaining_pct": True}, {"monthly_reset_at": NOW},
+                    {"monthly_reset_at": float("inf")}, {"monthly_remaining_pct": -1}):
+        assert pool.monthly_weekly_equiv_pct(dict(rec, **invalid), NOW) is None
+
+
+@pytest.fixture
+def shared_rotation():
+    return {"roles": {
+        "worker": {"events": [{"ts": NOW - 90, "model": "cb"}]},
+        "reviewer": {"events": [
+            {"ts": NOW - 3600, "model": "cb"},
+            {"ts": NOW - 60, "model": "cb-old", "provider": "codebuddy"},
+            {"ts": NOW - 30, "model": "cb-old", "candidate_key": "codebuddy-cli|cb-old|default"},
+            {"ts": NOW + 5, "model": "cb-new", "bucket_key": "codebuddy::default"},
+            {"ts": NOW - 3601, "model": "cb"},
+            {"ts": NOW + 6, "model": "cb"},
+        ]},
+    }}
+
+
+def test_cross_role_bucket_only(pool, budget_pool, shared_rotation):
+    entries = budget_pool["worker"]
+    shared_rotation["roles"]["planner"] = {"events": [{"ts": NOW, "model": "gpt"}]}
+    original = json.dumps(shared_rotation)
+    args = (budget_pool, "worker", set(), set(), {})
+    _, _, _, _, meta = pool.select_candidate(
+        budget_pool, "worker", {"gpt"}, set(), {}, rotation_state=shared_rotation,
+        active_counts={"cb": 1}, use_quota=False, window_minutes=60)
+    assert meta["bucket_used"] == 5 and meta["chosen_used_in_window"] == 1
+    assert meta["chosen_score"] == round(2 / 7, 3) and meta["last_model"] == "cb"
+    # Tie at 3/6 == 1/2. Only the worker's most recent bucket should be avoided.
+    entries[0]["weight"] = 3
+    chosen, _, _, _, meta = pool.select_candidate(*args, rotation_state=shared_rotation,
+                                                  active_counts={}, use_quota=False, window_minutes=60)
+    assert chosen["model"] == "gpt" and meta["anti_repeat_applied"]
+    assert meta["bucket_used"] == 1 and meta["chosen_used_in_window"] == 0
+    assert json.dumps(shared_rotation) == original
+
+
+def test_cross_role_list_and_rotation(pool, budget_pool, shared_rotation, pools_file, monkeypatch, capsys):
+    from argparse import Namespace
+
+    pool.DEFAULT_ROTATION_PATH.write_text(json.dumps(shared_rotation))
+    monkeypatch.setattr(pool, "routing_inputs", lambda *a, **kw: (budget_pool, {}, {}))
+    args = Namespace(pools=str(pools_file), role="worker", json=True, dashboard=True, cache_only=True,
+                     window_min=60, steps=2)
+    assert pool.cmd_list(args) == 0
+    row = json.loads(capsys.readouterr().out)["roles"]["worker"][0]
+    assert (row["bucket_used"], row["used_in_window"], row["rotation_score"]) == (5, 1, 0.333)
+    assert pool.cmd_rotation(args) == 0
+    role = json.loads(capsys.readouterr().out)["roles"]["worker"]
+    row = role["current"][0]
+    assert (row["bucket_used"], row["used"], row["score"]) == (5, 1, 0.333)
+    assert [pick["model"] for pick in role["next_picks"]] == ["gpt", "gpt"]
+    assert json.loads(pool.DEFAULT_ROTATION_PATH.read_text()) == shared_rotation
+
+
+def test_cross_role_ignores_invalid_timestamp(pool, budget_pool, shared_rotation):
+    shared_rotation["roles"]["reviewer"]["events"].append({"ts": "invalid", "model": "cb"})
+    *_, meta = pool.select_candidate(
+        budget_pool, "worker", {"gpt"}, set(), {}, rotation_state=shared_rotation,
+        active_counts={}, use_quota=False, window_minutes=60)
+    assert meta["bucket_used"] == 5

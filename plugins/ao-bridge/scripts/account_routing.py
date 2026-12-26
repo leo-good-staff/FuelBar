@@ -80,13 +80,26 @@ def channel_accounts(buckets):
     return {channel: list(items.values()) for channel, items in channels.items()}
 
 
-def binding(entry, provider, buckets):
+def _bindings(entry, provider, buckets, *, expand):
     raw = account_key(entry.get("account"))
     options = [v for k, v in buckets.items() if k.startswith(provider + "::")]
+
+    def resolved(key):
+        bucket = f"{provider}::{key}"
+        view = buckets.get(bucket, {})
+        return {
+            "account": raw, "resolved_account": key, "intended_ao_account_key": key, "bucket_key": bucket,
+            "binding_mode": "auto" if raw == "default" else "strict",
+            "account_alias": view.get("alias"), "org_name": view.get("org_name"),
+        }
+
     key = raw
     if raw == "default" and options:
-        # Keep a healthy default. If none is available prefer the largest measured reserve.
         eligible = [v for v in options if v["recommendation_eligible"]]
+        if expand and len(eligible) >= 2:
+            eligible.sort(key=lambda v: (not v["is_default"], v["account_key"]))
+            return [resolved(v["account_key"]) for v in eligible]
+        # Editing and single-account routing keep one representative binding.
         defaults = [v for v in eligible if v["is_default"] and v["remaining_pct"] > 5]
         if len(defaults) == 1:
             key = defaults[0]["account_key"]
@@ -98,11 +111,11 @@ def binding(entry, provider, buckets):
         matches = [v["account_key"] for v in options if raw in v["legacy_keys"]]
         if len(matches) == 1:
             key = matches[0]
-    bucket = f"{provider}::{key}"
-    view = buckets.get(bucket, {})
-    return dict(account=raw, resolved_account=key, intended_ao_account_key=key, bucket_key=bucket,
-                binding_mode="auto" if raw == "default" else "strict",
-                account_alias=view.get("alias"), org_name=view.get("org_name"))
+    return [resolved(key)]
+
+
+def binding(entry, provider, buckets):
+    return _bindings(entry, provider, buckets, expand=False)[0]
 
 
 def candidates(rows, buckets, provider_for, *, merge=True, pin=None):
@@ -112,18 +125,19 @@ def candidates(rows, buckets, provider_for, *, merge=True, pin=None):
     for i, row in enumerate(rows):
         if merge and not row.get("enabled", True):
             continue
-        fields = binding(dict(row, account=pin) if pin else row, provider_for(row), buckets)
-        key = f"{row['channel']}|{row['model']}|{fields['resolved_account']}"
-        if row.get("enabled", True) and fields["resolved_account"].startswith("acc_"):
-            ambiguous.add((row["channel"], row["model"]))
-        index = key if merge else i
-        previous = result.get(index)
-        if previous:
-            previous["merged_indices"].append(i)
-            if account_key(row.get("account")) == "default":
-                continue
-        result[index] = dict(row, **fields, candidate_key=key,
-                             merged_indices=previous["merged_indices"] if previous else [i])
+        entry = dict(row, account=pin) if pin is not None else row
+        for fields in _bindings(entry, provider_for(row), buckets, expand=merge and pin is None):
+            key = f"{row['channel']}|{row['model']}|{fields['resolved_account']}"
+            if row.get("enabled", True) and fields["resolved_account"].startswith("acc_"):
+                ambiguous.add((row["channel"], row["model"]))
+            index = key if merge else i
+            previous = result.get(index)
+            if previous:
+                previous["merged_indices"].append(i)
+                if account_key(row.get("account")) == "default":
+                    continue
+            result[index] = dict(row, **fields, candidate_key=key,
+                                 merged_indices=previous["merged_indices"] if previous else [i])
     for row in result.values():
         if (row["channel"], row["model"]) in ambiguous and (
                 row["binding_mode"] == "auto" or row["resolved_account"].startswith("acc_")):

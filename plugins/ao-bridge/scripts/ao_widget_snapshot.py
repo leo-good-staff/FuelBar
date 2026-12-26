@@ -231,7 +231,7 @@ def _quota_rows(root, now):
                 continue
             updated = to_epoch_sec(row.get("updated_at"))
             error = routing.bucket_error(row)
-            proof = accounts.quota_version(row)
+            proof = accounts.quota_version(row, provider)
             if key in items or not generated or not updated or max(generated, updated) > now:
                 proof = None
             elif now - min(generated, updated) > age:

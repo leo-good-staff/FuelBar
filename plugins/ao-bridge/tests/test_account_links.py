@@ -820,3 +820,226 @@ fi
     ao.save()
     assert all(view["remaining_pct"] is None and not view["unpaired_default"]
                for view in pool.account_buckets().values())
+
+
+@pytest.mark.parametrize("automatic", [True, False])
+def test_agy_null_org_pairing(pool, ao, automatic):
+    ao.accounts = [dict(real_account("agy"), email=" User@Example.Invalid "),
+                   dict(real_account("agy", "second"), default=False, email="second@example.invalid")]
+    email_claim = claim("quota-claim:v1\0antigravity\0user@example.invalid\0")
+    digest = email_claim if automatic else claim("jwt-subject")
+    readings = {"agy-gemini": 72, "agy-claude": 39}
+    ao.snapshot["channels"] = [
+        {"id": provider, "accounts": [
+            dict(quota("real", pct), org_id=None, claim_digest=digest),
+            dict(quota("other", 99), org_id=None),
+        ]}
+        for provider, pct in readings.items()
+    ]
+    ao.save()
+    buckets = pool.account_buckets()
+    key = ao.key("real")
+    assert all(buckets[f"{p}::{key}"]["paired"] is automatic for p in readings)
+    if not automatic:
+        linked = run_pool_cli(["accounts", "link", "--channel", "ao-agy", "--ao-account", key,
+                               "--quota-account", "acc_real", "--json"])
+        assert linked.returncode == 0, linked.stderr
+    link, = json.loads(ao.links.read_text())["links"]
+    assert link["basis"] == ("canonical_id_match" if automatic else "user_confirmed_link")
+    assert link["quota_identity_version"]["org_id"] is None
+    buckets = pool.account_buckets()
+    for provider, pct in readings.items():
+        view = buckets[f"{provider}::{key}"]
+        assert (view["paired"], view["quota_state"], view["remaining_pct"]) == (True, "measured", pct)
+        assert not buckets[f"{provider}::{ao.key('second')}"]["paired"]
+    member = ao.members()["private-real"]
+    assert member["claim_digest"] is None and member["email_claim_digest"] == email_claim
+    assert not re.search(r"@|[a-f0-9]{16}", ao.directory.read_text(), re.IGNORECASE)
+    if automatic:
+        ao.accounts[1]["email"] = "user@example.invalid"
+        assert not any(view["paired"] for view in pool.account_buckets().values())
+
+
+def test_agy_null_org_requires_unique_email_claim():
+    digest = claim("quota-claim:v1\0antigravity\0person@example.invalid\0")
+    user = real_account("agy")
+    other = dict(real_account("agy", "other"), default=False)
+    proof = {"claim_digest": digest, "org_id": None, "gen": 1}
+    for second, quotas, expected in [
+        (other, {"a": proof}, {}),
+        (dict(other, email="other@example.invalid", claimDigest=digest), {"a": proof}, {"other": "a"}),
+        (None, {"a": proof, "b": proof}, {}),
+    ]:
+        rows = widget.accounts.reconcile([], [user, second] if second else [user])
+        members = {row["external_ref"].removeprefix("private-"): row for row in rows}
+        assert widget.accounts.pair("ao-agy", members, quotas, [], set()) == expected
+
+
+def test_agy_null_org_is_provider_specific():
+    row = dict(quota("real", 70), org_id=None)
+    assert widget.accounts.quota_version(row) is None
+    assert widget.accounts.quota_version(row, "codex") is None
+    for provider in ("agy-gemini", "agy-claude"):
+        assert widget.accounts.quota_version(row, provider)["org_id"] is None
+        assert widget.accounts.quota_version(dict(row, org_id=""), provider) is None
+        assert widget.accounts.quota_version(dict(row, identity_verified=False), provider) is None
+        assert widget.accounts.quota_version(dict(row, gen=True), provider) is None
+
+
+@pytest.fixture(params=["codex", "agy"])
+def parallel_accounts(ao, pool, request):
+    provider = "codex" if request.param == "codex" else "agy-gemini"
+    if provider == "agy-gemini":
+        ao.row = {"channel": "ao-agy", "model": "gemini-helium-xhigh", "harness": "agy", "account": "default"}
+        ao.snapshot["channels"][0]["id"] = provider
+        ao.snapshot["channels"].append({"id": "agy-claude", "accounts": [quota("a", 72), quota("b", 43)]})
+    reset = time.time() + 7 * 86400
+    for account, reading, pct in zip(ao.accounts, ao.rows, (80, 60)):
+        account.update(provider=request.param, email="user@example.invalid")
+        reading["gauges"] = [{"period": "周", "remaining_pct": pct, "resets_at": reset}]
+    ao.accounts[0].update(alias="主号", orgName="组织")
+    ao.accounts[1].update(alias="hidden@example.invalid", orgName="ab" * 16)
+    ao.accounts.reverse()
+    ao.save()
+    write_json(ao.pools, {"pools": {"worker": [ao.row]}})
+    pool.account_buckets()
+    return provider, ao.key("a"), ao.key("b")
+
+
+def test_parallel_accounts_rotation(parallel_accounts, ao):
+    provider, a, b = parallel_accounts
+    result = run_pool_cli(["rotation", "--dashboard", "--json", "--steps", "4"])
+    assert result.returncode == 0, result.stderr
+    role = json.loads(result.stdout)["roles"]["worker"]
+    rows = role["current"]
+    assert [r["resolved_account"] for r in rows] == [a, b]
+    assert [r["pacing"]["rho"] for r in rows] == pytest.approx([0.8, 0.6], abs=0.001)
+    for row, key in zip(rows, (a, b)):
+        assert row["account"] == "default" and row["binding_mode"] == "auto"
+        assert row["intended_ao_account_key"] == key and row["bucket_key"] == f"{provider}::{key}"
+        assert row["candidate_key"] == f"{ao.row['channel']}|{ao.row['model']}|{key}"
+    assert (rows[0]["account_alias"], rows[0]["org_name"]) == ("主号", "组织")
+    assert [p["resolved_account"] for p in role["next_picks"]] == [a, b, a, b]
+    assert [p["used_before"] for p in role["next_picks"]] == [0, 0, 1, 1]
+
+
+def test_parallel_accounts_spawn(parallel_accounts, ao, pool):
+    provider, a, b = parallel_accounts
+    for name in ("a", "b"):
+        owner = "private-" + name
+        (ao.home / "owners").write_text(json.dumps({"accountId": owner}) + "\n")
+        result = run_pool_cli(spawn_args("req-" + name) + ["--json"])
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stdout)["initialTaskAccepted"] and "private-" not in result.stdout
+    creates = [data["accountId"] for method, path, data in ao.calls if method == "POST" and path.endswith("/sessions")]
+    assert creates == ["private-a", "private-b"]
+    assert (ao.home / "actions").read_text().count("account.session") == 2
+    assert sum(path.endswith("/steer-or-send") for _, path, _ in ao.calls) == 2
+    events = json.loads(pool.DEFAULT_ROTATION_PATH.read_text())["roles"]["worker"]["events"]
+    assert [e["bucket_key"] for e in events] == [f"{provider}::{a}", f"{provider}::{b}"]
+
+
+@pytest.mark.parametrize("reason", ["low_quota", "cooldown"])
+def test_parallel_accounts_skip(parallel_accounts, ao, pool, reason):
+    _, a, b = parallel_accounts
+    if reason == "low_quota":
+        ao.rows[0]["gauges"][0]["remaining_pct"] = 4
+        ao.save()
+    else:
+        key = f"{ao.row['channel']}|{ao.row['model']}|{a}"
+        write_json(pool.DEFAULT_COOLDOWN_PATH, {key: {"until": time.time() + 600}})
+    result = run_pool_cli(["rotation", "--dashboard", "--json", "--steps", "4"])
+    assert result.returncode == 0, result.stderr
+    role = json.loads(result.stdout)["roles"]["worker"]
+    assert [(r["resolved_account"], r["skip_reason"]) for r in role["current"]] == [(a, reason), (b, None)]
+    assert [p["resolved_account"] for p in role["next_picks"]] == [b] * 4
+    picked = run_pool_cli(["pick", "--role", "worker", "--json", "--peek"])
+    assert picked.returncode == 0 and json.loads(picked.stdout)["resolved_account"] == b
+
+
+def test_parallel_accounts_strict_and_editor(parallel_accounts, ao, pool):
+    _, a, b = parallel_accounts
+    strict = dict(ao.row, account=b, weight=3)
+    for rows in ([ao.row, strict], [strict, ao.row]):
+        write_json(ao.pools, {"pools": {"worker": rows}})
+        entries, _, _ = pool.routing_inputs(ao.pools)
+        auto, fixed = sorted(entries["worker"], key=lambda r: r["binding_mode"])
+        assert auto["resolved_account"] == a and auto["merged_indices"] == [rows.index(ao.row)]
+        assert (fixed["binding_mode"], fixed["resolved_account"], fixed["weight"]) == ("strict", b, 3)
+        assert fixed["merged_indices"] == [0, 1]
+        raw, _, _ = pool.routing_inputs(ao.pools, merge=False)
+        editor = pool.pools_payload(ao.pools, async_catalog=True)["roles"]["worker"]
+        assert [r["index"] for r in editor] == [0, 1]
+        assert [r["account"] for r in editor] == [r["account"] for r in raw["worker"]]
+    pinned = run_pool_cli(["pick", "--role", "worker", "--peek", "--json", "--account", "主号"])
+    assert pinned.returncode == 0, pinned.stderr
+    chosen = json.loads(pinned.stdout)
+    assert chosen["binding_mode"] == "strict" and chosen["resolved_account"] == a
+
+
+def test_parallel_accounts_list(parallel_accounts, ao, pool):
+    provider, a, b = parallel_accounts
+    ao.accounts.extend([dict(execution("c"), provider=ao.row["harness"], alias="private-c"),
+                        dict(execution("d"), provider=ao.row["harness"], signedIn=False)])
+    write_json(ao.pools, {"pools": {"worker": [ao.row, dict(ao.row, account=b, enabled=False)]}})
+    pick = run_pool_cli(["pick", "--role", "worker", "--json"])
+    assert pick.returncode == 0 and json.loads(pick.stdout)["resolved_account"] == a
+    text = run_pool_cli(["list"])
+    data = run_pool_cli(["list", "--json"])
+    for result in (text, data):
+        assert result.returncode == 0, result.stderr
+        assert not re.search(r"private-|external_ref|@|[a-f0-9]{16}", result.stdout, re.IGNORECASE)
+    listing = json.loads(data.stdout)
+    assert [r["account"] for r in listing["roles"]["worker"]] == ["default", b]
+    assert listing["channel_accounts"] == widget.routing.channel_accounts(pool.account_buckets())
+    summary, roles = text.stdout.split("[worker]")
+    assert "[accounts]" in summary and ao.row["channel"] in summary
+    first = next(line for line in summary.splitlines() if a in line)
+    assert f"主号({a})" in first and "*" in first and "paired" in first and f"{provider}=80.0%" in first
+    if provider == "agy-gemini":
+        assert "agy-claude=72.0%" in first
+    assert "unpaired" in summary and "auth_blocked" in summary
+    lines = [line for line in roles.splitlines() if ao.row["model"] in line]
+    assert len(lines) == 3 and "disabled" in lines[2]
+    for line, acct, pct, used in zip(lines, ("主号", b), (80, 60), (1, 0)):
+        assert f"acct={acct}" in line and f"used={used}" in line and "score=" in line
+        assert f"{pct}.0%" in line and "ready" in line
+    ao.rows[0]["gauges"][0]["remaining_pct"] = 4
+    ao.save()
+    assert "low-quota(4%, auto-skip)" in run_pool_cli(["list"]).stdout
+
+
+def test_parallel_accounts_single_keeps_list_order(ao):
+    write_json(ao.pools, {"pools": {"worker": [dict(ao.row, enabled=False), ao.row]}})
+    result = run_pool_cli(["list"])
+    assert result.returncode == 0, result.stderr
+    disabled, enabled = [line for line in result.stdout.splitlines() if ao.row["model"] in line]
+    assert "disabled" in disabled and "ready" in enabled
+
+
+def test_parallel_accounts_duplicate_alias(ao):
+    ao.accounts.append(execution("c"))
+    for account in ao.accounts:
+        account["alias"] = "same"
+    ao.rows[0]["gauges"][0]["remaining_pct"] = 80
+    ao.rows.append(quota("c", 70))
+    ao.save()
+    result = run_pool_cli(["list"])
+    assert result.returncode == 0, result.stderr
+    lines = [line for line in result.stdout.splitlines() if ao.row["model"] in line]
+    ordered = [ao.key("a"), *sorted([ao.key("b"), ao.key("c")])]
+    assert len(lines) == 3
+    for key, line in zip(ordered, lines):
+        assert "acct=" in line and key in line
+
+
+def test_parallel_accounts_unpaired_status(ao, pool):
+    ao.accounts[0]["signedIn"] = False
+    ao.accounts[1].pop("claim_digest")
+    pool.account_buckets()
+    rows = [dict(ao.row, account=ao.key(name)) for name in ("a", "b")]
+    write_json(ao.pools, {"pools": {"worker": rows}})
+    result = run_pool_cli(["list"])
+    assert result.returncode == 0, result.stderr
+    blocked, unpaired = [line for line in result.stdout.splitlines() if ao.row["model"] in line]
+    assert "auth_blocked" in blocked and "unpaired" in unpaired

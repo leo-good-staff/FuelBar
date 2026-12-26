@@ -2845,6 +2845,17 @@ def _prune_role_events(
     ]
 
 
+def _other_role_window_events(rotation_state, current_role, now, window_sec) -> list[dict]:
+    return [
+        event
+        for role, state in (rotation_state or {}).get("roles", {}).items()
+        if role != current_role and isinstance(state, dict) and isinstance(state.get("events"), list)
+        for event in state["events"]
+        if isinstance(event, dict) and event.get("model")
+        and type(event.get("ts")) in (int, float) and now - window_sec <= event["ts"] <= now + 5.0
+    ]
+
+
 def read_ao_action(action, params, timeout):
     try:
         result = subprocess.run([AO_BIN, "call", action, "--input", json.dumps(params), "--json"],
@@ -3090,6 +3101,43 @@ def _calendar_month_duration_sec(reset_at: float) -> float:
     return max(28 * 86400.0, (end - start).total_seconds())
 
 
+def _pacing_window(rec, period, ts):
+    rem, reset = rec.get(period + "_remaining_pct"), rec.get(period + "_reset_at")
+    if (rem is None or reset is None) and rec.get("cycle_period") == period:
+        rem, reset = rec.get("cycle_remaining_pct"), rec.get("cycle_reset_at")
+    if type(rem) not in (int, float) or not 0 <= rem <= 100:
+        return None
+    if type(reset) not in (int, float) or not ts < reset < math.inf:
+        return None
+    try:
+        duration = 7 * 86400.0 if period == "weekly" else _calendar_month_duration_sec(reset)
+    except (OverflowError, ValueError, OSError):
+        return None
+    seconds = reset - ts
+    return rem, seconds, min(1.0, seconds / duration)
+
+
+def monthly_weekly_equiv_pct(rec, now):
+    """纯月包滚动周预算剩余百分比。有原生周窗或无有效月窗时不折算。"""
+    if not isinstance(rec, dict) or _pacing_window(rec, "weekly", now):
+        return None
+    monthly = _pacing_window(rec, "monthly", now)
+    if not monthly:
+        return None
+    rem, _, left = monthly
+    time_rem_pct = left * 100.0
+    floor_pct = max(0.0, time_rem_pct - 25.0)
+    span_pct = max(1e-6, min(25.0, time_rem_pct))
+    return max(0.0, min(100.0, (float(rem) - floor_pct) / span_pct * 100.0))
+
+
+def _weekly_budget_low(rec, now, config, provider, use_pacing):
+    if not use_pacing or not config["enabled"] or provider in config["deficit_guard_disabled_providers"]:
+        return False
+    pct = monthly_weekly_equiv_pct(rec, now)
+    return pct is not None and pct <= QUOTA_LOW_THRESHOLD_PCT
+
+
 def compute_pacing(rec, now=None, provider=None, *, use_pacing=True):
     return _runway_pacing(rec, now, load_pacing_config(), provider, use_pacing=use_pacing)
 
@@ -3110,19 +3158,10 @@ def _runway_pacing(rec, now, config, provider, *, use_pacing=True):
 
     windows = []
     for period in ("weekly", "monthly"):
-        rem, reset = rec.get(period + "_remaining_pct"), rec.get(period + "_reset_at")
-        if (rem is None or reset is None) and rec.get("cycle_period") == period:
-            rem, reset = rec.get("cycle_remaining_pct"), rec.get("cycle_reset_at")
-        if type(rem) not in (int, float) or not 0 <= rem <= 100:
+        window = _pacing_window(rec, period, ts)
+        if not window:
             continue
-        if type(reset) not in (int, float) or not ts < reset < math.inf:
-            continue
-        try:
-            duration = 7 * 86400.0 if period == "weekly" else _calendar_month_duration_sec(reset)
-        except (OverflowError, ValueError, OSError):
-            continue
-        seconds = reset - ts
-        left = min(1.0, seconds / duration)
+        rem, seconds, left = window
         rho = min(3.0, (rem / 100.0) / max(left, TL_FLOOR))
         windows.append((rho, rem, seconds, left))
     if not windows:
@@ -3146,6 +3185,8 @@ def _runway_pacing(rec, now, config, provider, *, use_pacing=True):
     result.update(rho=rho, mult=mult, long_rem_pct=rem, days_left=round(seconds / 86400, 2),
                   surplus_pct=round(rem - left * 100, 1), state=state, boost_tier=tier,
                   label=f"ρ={rho:.2f} {label}")
+    if _weekly_budget_low(rec, ts, config, provider or rec.get("provider"), use_pacing):
+        result["label"] += "·周额耗尽"
     return result
 
 
@@ -3221,7 +3262,8 @@ def _bucket_key(entry):
     return entry.get("bucket_key") or f"{quota_provider_for_entry(entry)}::{account}"
 
 
-def _rotation_rows(entries, events, active, quotas, now, use_pacing, *, survivors=None, cooldowns=None):
+def _rotation_rows(entries, events, active, quotas, now, use_pacing, *,
+                   survivors=None, cooldowns=None, cross_role_events=None):
     """Count legacy and bound events together, including load from inactive siblings."""
     by_key = {e["candidate_key"]: _bucket_key(e) for e in entries if e.get("candidate_key")}
     by_model = {e["model"]: quota_provider_for_entry(e) for e in entries}
@@ -3255,6 +3297,10 @@ def _rotation_rows(entries, events, active, quotas, now, use_pacing, *, survivor
             bucket_used[bucket] += 1
             if latest is None or event["ts"] >= latest[0]:
                 latest = (event["ts"], bucket, key)
+    for event in cross_role_events or ():
+        bucket = event.get("bucket_key") or attribute(routing.state_key(event), event.get("provider"))
+        if bucket:
+            bucket_used[bucket] += 1
     for key, count in active.items():
         if key != "unattributed":
             bucket = attribute(key)
@@ -3271,6 +3317,8 @@ def _rotation_rows(entries, events, active, quotas, now, use_pacing, *, survivor
         pacing = _runway_pacing(view, now, config, provider, use_pacing=use_pacing)
         weight = float(entry.get("weight", 1))
         skip = routing.skip_reason(view, routing.lookup(cooldowns or {}, entry))
+        if skip is None and _weekly_budget_low(view, now, config, provider, use_pacing):
+            skip = "low_quota"
         if survivors is not None or (entry.get("enabled", True) and skip in (None, "low_quota")):
             weights[bucket] = max(weights.get(bucket, 0), weight)
         pct = view.get("remaining_pct")
@@ -3387,14 +3435,20 @@ def _select_candidate_unlocked(
         return float(val) if val is not None else None
 
     # Gate 1 (already filtered above): enabled + not in cooldown
-    # Gate 2: Low-quota guard — skip models with known remaining <= 5% when healthier ones exist
+    # Gate 2: Actual low quota and a spent monthly plan's weekly budget both allow fallback.
     pool_after_guard = candidates
     if use_quota and quotas:
-        healthy = [e for e in candidates if (entry_pct(e) is None or float(entry_pct(e)) > QUOTA_LOW_THRESHOLD_PCT)]
-        skipped = [
-            {"model": e["model"], "provider": quota_provider_for_entry(e), "remaining_pct": entry_pct(e)}
-            for e in candidates if e not in healthy
-        ]
+        config = load_pacing_config()
+        healthy, skipped = [], []
+        for entry in candidates:
+            provider = quota_provider_for_entry(entry)
+            view = routing.quota(entry, provider, quotas)
+            pct = view.get("remaining_pct")
+            if ((pct is not None and float(pct) <= QUOTA_LOW_THRESHOLD_PCT)
+                    or _weekly_budget_low(view, ts_now, config, provider, use_pacing)):
+                skipped.append({"model": entry["model"], "provider": provider, "remaining_pct": pct})
+            else:
+                healthy.append(entry)
         pool_after_guard = healthy if healthy else candidates
         meta["quota_routing"] = True
         meta["low_quota_skipped"] = exhausted + (skipped if healthy else [])
@@ -3409,8 +3463,10 @@ def _select_candidate_unlocked(
         rstate = (rotation_state or {}).get("roles", {}).get(role, {})
         window_sec = max(60.0, float(window_minutes) * 60.0)
         events = _prune_role_events(rstate, ts_now, window_sec)
-        rows, latest = _rotation_rows(pools[role], events, active_counts or {}, quotas if use_quota else {},
-                                      ts_now, use_pacing, survivors=pool_after_guard)
+        rows, latest = _rotation_rows(
+            pools[role], events, active_counts or {}, quotas if use_quota else {},
+            ts_now, use_pacing, survivors=pool_after_guard,
+            cross_role_events=_other_role_window_events(rotation_state, role, ts_now, window_sec))
         last_bucket = latest[1] if latest else rstate.get("last_bucket_key")
         last_model = latest[2] if latest else rstate.get("last_candidate_key") or rstate.get("last_model")
         buckets = {}
@@ -3580,6 +3636,28 @@ def select_candidate(
             fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
 
 
+def _account_label(key, alias):
+    return f"{alias}({key})" if alias else key
+
+
+def _print_channel_accounts(channels):
+    print("\n[accounts]")
+    for channel, members in channels.items():
+        for member in sorted(members, key=lambda m: (not m["is_default"], m["account_key"])):
+            name = _account_label(member["account_key"], member["alias"])
+            marker = "*" if member["is_default"] else " "
+            buckets = member["buckets"]
+            if member["auth_state"] == "auth_blocked":
+                state = "auth_blocked"
+            else:
+                state = "paired" if any(v["paired"] for v in buckets.values()) else "unpaired"
+            readings = []
+            for provider, view in buckets.items():
+                pct = view["remaining_pct"]
+                readings.append(f"{provider}={pct:.1f}%" if pct is not None else f"{provider}=-")
+            print(f"  {marker} {channel} {name} {state} {' '.join(readings)}")
+
+
 def cmd_list(args: argparse.Namespace) -> int:
     pools_path = resolve_pools_path(args.pools)
     if getattr(args, "schema", False):
@@ -3587,7 +3665,8 @@ def cmd_list(args: argparse.Namespace) -> int:
         return 0
     cooldowns = load_cooldowns(DEFAULT_COOLDOWN_PATH)
     use_pacing = use_quota = not getattr(args, "no_quota", False)
-    pools, quotas, source = routing_inputs(pools_path, use_quota=use_quota, merge=False)
+    buckets = account_buckets()
+    pools, quotas, source = routing_inputs(pools_path, use_quota=use_quota, merge=False, buckets=buckets)
     use_quota = use_quota or routing.has_account_quotas(quotas)
     window_min = float(getattr(args, "window_min", ROTATION_DEFAULT_WINDOW_MIN) or ROTATION_DEFAULT_WINDOW_MIN)
     rot_state = _load_rotation_state()
@@ -3597,14 +3676,23 @@ def cmd_list(args: argparse.Namespace) -> int:
 
     roles = [args.role] if args.role else list(pools.keys())
     out: dict[str, Any] = {**source, "pools_file": str(pools_path), "window_minutes": window_min, "roles": {}}
+    if use_quota and buckets:
+        out["channel_accounts"] = routing.channel_accounts(buckets)
+    eligible = Counter(key.split("::")[0] for key, view in buckets.items() if view["recommendation_eligible"])
     for r in roles:
         if r not in pools:
             print(f"Error: unknown role '{fp.redact_error(r)}' (available: {', '.join(pools.keys())})", file=sys.stderr)
             return 2
         rstate = rot_state.get("roles", {}).get(r, {})
         events = _prune_role_events(rstate, now, window_sec)
-        rows, _ = _rotation_rows(pools[r], events, active_counts, quotas if use_quota else {},
-                                 now, use_pacing, cooldowns=cooldowns)
+        entries = pools[r]
+        if not args.json and any(e.get("enabled", True) and e.get("binding_mode") == "auto"
+                                 and eligible[quota_provider_for_entry(e)] >= 2 for e in entries):
+            entries = routing.candidates(entries, buckets, quota_provider_for_entry)
+            entries.extend(e for e in pools[r] if not e.get("enabled", True))
+        rows, _ = _rotation_rows(
+            entries, events, active_counts, quotas if use_quota else {}, now, use_pacing, cooldowns=cooldowns,
+            cross_role_events=_other_role_window_events(rot_state, r, now, window_sec))
         items = []
         for row in rows:
             entry = row["entry"]
@@ -3626,6 +3714,8 @@ def cmd_list(args: argparse.Namespace) -> int:
                 "used_in_window": used,
                 "active_running": act,
                 "rotation_score": score,
+                "bucket_used": row["bucket_used"],
+                "skip_reason": row["skip_reason"],
                 "enabled": bool(entry.get("enabled", True)),
                 "quota_remaining_pct": qpct,
                 "quota_reset_local": qrec.get("reset_local", "-") if qrec else "-",
@@ -3638,6 +3728,8 @@ def cmd_list(args: argparse.Namespace) -> int:
         print(json.dumps(out, indent=2, ensure_ascii=False))
     else:
         print(f"Pools file: {pools_path} (rotation window: {window_min:g}m, score = effective_weight / (1 + bucket_used + bucket_active))")
+        if "channel_accounts" in out:
+            _print_channel_accounts(out["channel_accounts"])
         for r, items in out["roles"].items():
             print(f"\n[{r}]")
             for it in items:
@@ -3649,13 +3741,17 @@ def cmd_list(args: argparse.Namespace) -> int:
                     status = f"cooldown({it['cooldown_remaining_sec']}s: {it['cooldown_reason']})"
                 elif qpct is not None and float(qpct) <= QUOTA_LOW_THRESHOLD_PCT:
                     status = f"low-quota({qpct:g}%, auto-skip)"
+                elif qpct is not None and it["skip_reason"] == "low_quota":
+                    status = f"low-quota(week<={QUOTA_LOW_THRESHOLD_PCT:g}%, auto-skip)"
                 else:
-                    status = "ready"
+                    status = it["skip_reason"] or "ready"
                 eff_val = f"{it['effort']}+fast" if (it["effort"] and it["fast"]) else (it["effort"] or ("fast" if it["fast"] else ""))
                 eff = f" effort={eff_val:<11}" if eff_val else " " * 19
                 u_str = f"used={it['used_in_window']}" + (f"+{it['active_running']}act" if it["active_running"] else "")
+                key = it.get("resolved_account", "default")
+                acct = f" acct={_account_label(key, it.get('account_alias'))}" if key != "default" else ""
                 print(
-                    f"  - {it['model']:<28} channel={it['channel']:<14}{eff} family={it['family']:<9} "
+                    f"  - {it['model']:<28} channel={it['channel']:<14}{acct}{eff} family={it['family']:<9} "
                     f"w={it['weight']} {u_str:<7} score={it['rotation_score']:>4g}  {q_str}  {status}"
                 )
     return 0
@@ -6145,10 +6241,12 @@ def dashboard_quotas():
             for p, row in daemon_quotas(_daemon_snapshot_v2_path(), now).items()}
 
 
-def routing_inputs(path, *, dashboard=False, cache_only=False, use_quota=True, merge=True, role=None, account=None):
+def routing_inputs(path, *, dashboard=False, cache_only=False, use_quota=True, merge=True, role=None, account=None,
+                   buckets=None):
     raw = path.read_bytes()
     pools = json.loads(raw)["pools"]
-    buckets = account_buckets()
+    if buckets is None:
+        buckets = account_buckets()
     bound = any(r.get("account") not in (None, "default") for rows in pools.values() for r in rows)
     if role and role not in pools:
         raise ValueError("UNKNOWN_ROLE")
@@ -6231,8 +6329,9 @@ def cmd_rotation(args: argparse.Namespace) -> int:
         rstate = sim_state.setdefault("roles", {}).setdefault(r, {})
         rstate["events"] = _prune_role_events(rstate, now, window_sec)
 
-        rows, _ = _rotation_rows(pools[r], rstate["events"], active_counts, quotas if use_quota else {},
-                                 now, use_pacing, cooldowns=cooldowns)
+        rows, _ = _rotation_rows(
+            pools[r], rstate["events"], active_counts, quotas if use_quota else {}, now, use_pacing, cooldowns=cooldowns,
+            cross_role_events=_other_role_window_events(sim_state, r, now, window_sec))
         snap = []
         for row in rows:
             e = row["entry"]
