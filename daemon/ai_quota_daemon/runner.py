@@ -155,7 +155,10 @@ def _fetch_once(plugin: ProviderPlugin, home: Path, timeout: float, batch: Accou
 
 
 def _is_timeout(results: Sequence[ChannelResult]) -> bool:
-    return any(res.status == "timeout" for res in results)
+    return any(
+        res.status == "timeout" or any(a.error_code == "timeout" for a in res.accounts or ())
+        for res in results
+    )
 
 
 def _run_plugin(

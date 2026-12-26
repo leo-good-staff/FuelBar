@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import contextlib
 from dataclasses import replace
 import os
@@ -147,6 +148,8 @@ def _build_account_quota(
 
 
 def _account_from_reading(member: dict[str, Any], cid: str, reading: dict[str, Any], round_num: int = 0) -> AccountQuota:
+    if "stale_by_channel" in reading:
+        return reading["stale_by_channel"][cid]
     ch_gauges = (reading.get("gauges_by_channel") or {}).get(cid) or []
     ch_err = reading.get("error_code")
     if ch_err is None and not ch_gauges:
@@ -729,6 +732,7 @@ class AccountBatch:
         if default is not None:
             res.status, res.error_code = default.status, default.error_code
             res.gauges, res.updated_at = list(default.gauges), default.updated_at
+            res.credits = default.credits
         res.accounts, res.accounts_error = accounts, accounts_error
         res.target_account, res.default_account = target_key, default_key
         res.preserve_round = preserve_round
@@ -851,7 +855,14 @@ class AccountBatch:
             self.isolation_state[plugin.provider_id] = False
             return [self._invalid_registry_result(cid) for cid in plugin.channel_ids]
 
-        iso_ok, canary_err = adapter.check_isolation_canary(timeout, home=self.home)
+        active_targets = [m for m in targets if m.get("state") != "account_missing"]
+        with ThreadPoolExecutor(max_workers=min(5, 1 + max(1, len(active_targets)))) as pool:
+            canary = pool.submit(adapter.check_isolation_canary, timeout, home=self.home)
+            probes = {
+                m["account_key"]: pool.submit(adapter.fetch_account, m, self.home, timeout)
+                for m in active_targets
+            }
+            iso_ok, canary_err = canary.result()
         self.isolation_state[plugin.provider_id] = bool(iso_ok)
         if not iso_ok:
             if canary_err == "isolation_unverified":
@@ -880,7 +891,7 @@ class AccountBatch:
             if m.get("state") == "account_missing":
                 raw_outcomes[key] = {"error_code": "account_missing", "identity_verified": False}
                 continue
-            outcome = adapter.fetch_account(m, self.home, timeout)
+            outcome = probes[key].result()
             raw_outcomes[key] = outcome
             claim = outcome.get("claim_digest")
             if outcome.get("consistent_identity") and valid_claim_digest(claim):
@@ -890,6 +901,7 @@ class AccountBatch:
         replacements: dict[str, dict[str, Any]] = {}
         state_updates: dict[str, dict[str, Any]] = {}
         final_readings: dict[str, dict[str, Any]] = {}
+        transient: dict[str, str] = {}
         conflict_seen = False
 
         for m in targets:
@@ -899,6 +911,8 @@ class AccountBatch:
                 continue
             if not out.get("consistent_identity"):
                 err = out.get("error_code") or "identity_unknown"
+                if err in ("timeout", "network"):
+                    transient[key] = err
                 status = "auth_required" if err == "auth_blocked" else ("timeout" if err == "timeout" else "unknown")
                 state_updates[key] = {"state": "auth_blocked" if err == "auth_blocked" else "unknown", "identity_verified": False}
                 final_readings[key] = {"status": status, "error_code": err, "identity_verified": False, "claim_digest": None}
@@ -934,6 +948,15 @@ class AccountBatch:
         if replacements:
             return self._commit_replacements(plugin, reg_path, replacements, state_updates, final_readings)
 
+        # A later probe can reveal a conflicting owner or a login replacement.
+        if iso_ok is True and not conflict_seen and transient:
+            snapshot = load_snapshot(self.home)
+            for key, err in transient.items():
+                stale = self._stale_accounts(plugin, member_by_key[key], snapshot, err)
+                if stale:
+                    final_readings[key] = {"stale_by_channel": stale}
+                    del state_updates[key]
+
         if state_updates:
             try:
                 with edit_local_members(reg_path, home=self.home) as reg:
@@ -955,6 +978,35 @@ class AccountBatch:
             )
             for cid in plugin.channel_ids
         ]
+
+    def _stale_accounts(
+        self, plugin, member: dict[str, Any], snapshot: SnapshotV2 | None, error: str,
+    ) -> dict[str, AccountQuota]:
+        claim = member.get("claim_digest")
+        if (member.get("state") != "active" or member.get("identity_verified") is not True
+                or not valid_claim_digest(claim) or snapshot is None):
+            return {}
+        directory = resolve_locator_path(member["locator"], self.home)
+        if directory is None or not directory.is_dir():
+            return {}
+        if claim not in directory_view(plugin.provider_id, directory).candidates:
+            return {}
+
+        current = public_member(member)
+        current.pop("state")
+        now = utc_iso()
+        stale = {}
+        for cid in plugin.channel_ids:
+            prev = self._find_prev_account(snapshot, cid, member["account_key"])
+            if (prev is None or prev.gen != member["gen"] or prev.identity_verified is not True
+                    or prev.claim_digest != claim):
+                return {}
+            # GaugeWindow normalizes reset times to the same UTC format as utc_iso.
+            gauges = [g for g in prev.gauges if g.resets_at is None or g.resets_at > now]
+            if not gauges:
+                return {}
+            stale[cid] = replace(prev, **current, status="stale", error_code=error, gauges=gauges)
+        return stale
 
     @staticmethod
     def _find_prev_account(snapshot: SnapshotV2 | None, cid: str, key: str) -> AccountQuota | None:

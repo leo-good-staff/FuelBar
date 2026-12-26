@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -14,12 +15,15 @@ import time
 
 import pytest
 
+from ai_quota_daemon.account_registry import read_local_members
+from ai_quota_daemon.account_runtime import AccountBatch
 from ai_quota_daemon.base import ChannelResult, ProviderPlugin
 from ai_quota_daemon.cli import main
+from ai_quota_daemon.config import update_daemon_config
 from ai_quota_daemon.providers.antigravity import AntigravityProvider
 from ai_quota_daemon.providers.codex import CodexProvider
 from ai_quota_daemon.runner import run_daemon, run_refresh
-from ai_quota_daemon.schema import AccountQuota, ChannelQuota, GaugeWindow, SnapshotV2, utc_iso
+from ai_quota_daemon.schema import AccountQuota, ChannelQuota, CreditsInfo, GaugeWindow, SnapshotV2, utc_iso
 from ai_quota_daemon.store import acquire_refresh_lock, load_snapshot, merge_channel_results, save_snapshot, snapshot_path
 
 
@@ -165,11 +169,8 @@ def _write_agy_multi_stub(path: Path, state_file: Path) -> Path:
             first = Path(os.environ["PATH"].split(os.pathsep)[0])
             browser = {{"browser": os.environ.get("BROWSER"), "first": str(first),
                 "modes": [stat.S_IMODE(p.stat().st_mode) for p in (first, first / "open", first / "xdg-open")]}}
-            if profile.get("returncode") or "/usage" in args:
-                for opener in ("open", "xdg-open"):
-                    subprocess.run([opener, "https://accounts.google.com/"], check=True)
         with open(STATE["args_log"], "a", encoding="utf-8") as fh:
-            fh.write(json.dumps({{**browser, "args": args, "gemini_dir": gemini_dir,
+            fh.write(json.dumps({{**browser, "pid": os.getpid(), "args": args, "gemini_dir": gemini_dir,
                 "force_file": os.environ.get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE"),
                 "gemini_home": os.environ.get("GEMINI_HOME")}}) + "\\n")
         if STATE.get("legacy") and "usage" in args:
@@ -185,6 +186,11 @@ def _write_agy_multi_stub(path: Path, state_file: Path) -> Path:
         if profile.get("sleep_sec"):
             time.sleep(profile["sleep_sec"])
         if profile.get("returncode", 0):
+            if STATE.get("try_open"):
+                for opener in STATE.get("openers", ("open", "xdg-open")):
+                    subprocess.run([opener, "https://accounts.google.com/"], check=False)
+                if STATE.get("await_login"):
+                    subprocess.run(["sleep", "30"])
             sys.stderr.write(profile.get("stderr", "not logged in") + "\\n")
             raise SystemExit(profile["returncode"])
         sys.stdout.write(json.dumps(profile["payload"]))
@@ -993,6 +999,156 @@ def verified_agy(agy_env, capsys):
     return channels
 
 
+@pytest.mark.parametrize("isolated", [True, False])
+def test_batch_probes_in_parallel_but_requires_canary(agy_env, verified_agy, monkeypatch, isolated):
+    home = agy_env["home"]
+    plugin = AntigravityProvider()
+    expected = [a["account_key"] for a in verified_agy["agy-gemini"]["accounts"]]
+    probed = []
+
+    def canary(timeout, home):
+        time.sleep(0.25)
+        return (True, None) if isolated else (False, "isolation_unverified")
+
+    def fetch(member, home, timeout):
+        probed.append(member["account_key"])
+        time.sleep(0.35)
+        return {
+            "consistent_identity": True, "claim_digest": member["claim_digest"],
+            "gauges_by_channel": {cid: [GaugeWindow("周", 10080, 42)] for cid in plugin.channel_ids},
+            "updated_at": utc_iso(),
+        }
+
+    monkeypatch.setattr(plugin.account_adapter, "check_isolation_canary", canary)
+    monkeypatch.setattr(plugin.account_adapter, "fetch_account", fetch)
+    batch = AccountBatch(home, refresh=True)
+    started = time.monotonic()
+    results = batch.fetch(plugin, 2.0)
+    elapsed = time.monotonic() - started
+    assert sorted(probed) == sorted(expected)
+    assert elapsed < 0.60
+    for result in results:
+        assert [a.account_key for a in result.accounts] == expected
+        if isolated:
+            assert all(a.identity_verified and a.gauges[0].remaining_pct == 42 for a in result.accounts)
+        else:
+            assert result.accounts_error == "isolation_unverified" and not result.gauges
+            assert all(not a.identity_verified and not a.gauges for a in result.accounts)
+    members, err = read_local_members(home, plugin.provider_id)
+    assert not err and all(m["identity_verified"] is isolated for m in members)
+
+
+@pytest.mark.parametrize("error,default", [("network", True), ("timeout", False)])
+def test_transient_account_preserves_verified_windows_and_retries(agy_env, verified_agy, monkeypatch, error, default):
+    home = agy_env["home"]
+    plugin = AntigravityProvider()
+    snapshot = load_snapshot(home)
+    previous = {}
+    for channel in snapshot.channels:
+        if channel.id in plugin.channel_ids:
+            acc = next(a for a in channel.accounts if a.is_default is default)
+            acc.updated_at = utc_iso(time.time() - 120)
+            acc.credits = CreditsInfo(10, 3, 7)
+            previous[channel.id] = acc
+    save_snapshot(snapshot, home)
+    fetch = plugin.account_adapter.fetch_account
+
+    def interrupt(member, home, timeout):
+        if member["is_default"] is default:
+            return {"consistent_identity": False, "error_code": error}
+        return fetch(member, home, timeout)
+
+    monkeypatch.setattr(plugin.account_adapter, "fetch_account", interrupt)
+    update_daemon_config(home, provider_retries={"antigravity": 2})
+    delays = []
+    run_refresh(home, plugins=[plugin], lock_checker=lambda: False, sleep_fn=delays.append)
+    assert delays == ([3.0, 3.0] if error == "timeout" else [])
+    for channel in load_snapshot(home).channels:
+        if channel.id not in previous:
+            continue
+        old = previous[channel.id]
+        acc = next(a for a in channel.accounts if a.account_key == old.account_key)
+        assert (acc.status, acc.error_code, acc.identity_verified) == ("stale", error, True)
+        assert acc.claim_digest == old.claim_digest and acc.claim_digest
+        assert (acc.gauges, acc.updated_at, acc.credits) == (old.gauges, old.updated_at, old.credits)
+        assert next(a for a in channel.accounts if a.account_key != old.account_key).status == "ok"
+        if default:
+            assert channel.status == "stale" and channel.credits == acc.credits and channel.gauges == acc.gauges
+        else:
+            assert channel.status == "ok"
+    members, err = read_local_members(home, plugin.provider_id)
+    assert not err and all(m["state"] == "active" and m["identity_verified"] for m in members)
+
+
+def test_codex_transient_account_keeps_only_unexpired_windows(codex_env, capsys, monkeypatch):
+    home = codex_env["home"]
+    plugin = CodexProvider()
+    profile = codex_env["state"]["profiles"][str(codex_env["dir_b"].resolve())]["account"]
+    auth = {"chatgpt_account_id": profile["account_id"], "organizations": [{"id": profile["org_id"]}]}
+    token = _jwt({"https://api.openai.com/auth": auth})
+    (codex_env["dir_b"] / "auth.json").write_text(json.dumps({"tokens": {"id_token": token}}))
+    _, key = _register_ab(codex_env, capsys)
+    snapshot = run_refresh(home, plugins=[plugin], lock_checker=lambda: False)
+    channel = next(c for c in snapshot.channels if c.id == "codex")
+    previous = next(a for a in channel.accounts if a.account_key == key)
+    weekly, short = previous.gauges
+    previous.gauges = [weekly, replace(short, resets_at=utc_iso(time.time() - 60))]
+    save_snapshot(snapshot, home)
+    monkeypatch.setattr(plugin.account_adapter, "fetch_account",
+                        lambda *args: {"consistent_identity": False, "error_code": "network"})
+    result = run_refresh(home, plugins=[plugin], account=key, lock_checker=lambda: False)
+    updated = next(c for c in result.channels if c.id == "codex")
+    acc = next(a for a in updated.accounts if a.account_key == key)
+    assert acc.status == "stale" and acc.gauges == [weekly] and acc.updated_at == previous.updated_at
+    assert updated.round == channel.round
+
+
+@pytest.mark.parametrize("case", [
+    "auth_blocked", "signed_out", "switched", "generation", "digest", "expired", "conflict", "replacement",
+])
+def test_transient_account_requires_current_identity_and_both_channels(agy_env, verified_agy, monkeypatch, case):
+    home = agy_env["home"]
+    plugin = AntigravityProvider()
+    snapshot = load_snapshot(home)
+    claude = next(c for c in snapshot.channels if c.id == "agy-claude")
+    original = next(a for a in claude.accounts if a.is_default)
+    if case == "signed_out":
+        agy_env["token_a"].unlink()
+    elif case == "switched":
+        _write_agy_token(agy_env["dir_a"], agy_env["email_b"], "subject-beta")
+    elif case == "generation":
+        original.gen += 1
+    elif case == "digest":
+        original.claim_digest = next(a.claim_digest for a in claude.accounts if not a.is_default)
+    elif case == "expired":
+        original.gauges = [replace(g, resets_at=utc_iso(time.time() - 60)) for g in original.gauges]
+    elif case in ("conflict", "replacement"):
+        subject = "subject-alpha" if case == "conflict" else "subject-new"
+        _write_agy_token(agy_env["dir_b"], agy_env["email_a"], subject)
+        agy_env["state"]["profiles"][str(agy_env["dir_b"].resolve())]["log_text"] = ""
+        agy_env["save_state"]()
+    save_snapshot(snapshot, home)
+    fetch = plugin.account_adapter.fetch_account
+
+    def interrupt(member, home, timeout):
+        if member["is_default"]:
+            return {"consistent_identity": False, "error_code": "auth_blocked" if case == "auth_blocked" else "network"}
+        return fetch(member, home, timeout)
+
+    monkeypatch.setattr(plugin.account_adapter, "fetch_account", interrupt)
+    results = AccountBatch(home, refresh=True).fetch(plugin, 5.0)
+    for channel in results:
+        acc = next(a for a in channel.accounts if a.account_key == original.account_key)
+        assert not acc.gauges and not acc.identity_verified and acc.claim_digest is None
+        assert acc.updated_at is None and acc.credits is None
+        if case == "auth_blocked":
+            assert acc.status == "auth_required" and acc.error_code == "auth_blocked"
+        elif case == "conflict":
+            assert any(a.error_code == "identity_unknown" for a in channel.accounts)
+        elif case == "replacement":
+            assert any(a.error_code == "account_missing" for a in channel.accounts)
+
+
 class _FastCodex(CodexProvider):
     def detect(self, home):
         return True
@@ -1075,6 +1231,37 @@ def test_agy_isolation_failed_canary_stays_unverified_after_partial_poll(agy_env
         if channel.id in verified_agy:
             assert channel.accounts_error == "isolation_unverified"
             assert not channel.gauges and all(not a.gauges for a in channel.accounts)
+
+
+@pytest.mark.parametrize("probe,opener", [("account", "open"), ("canary", "xdg-open"), ("anonymous", "open")])
+def test_agy_browser_request_stops_probe_and_reaps_group(agy_env, verified_agy, probe, opener):
+    agy_env["state"].update(try_open=True, openers=[opener], await_login=probe != "anonymous",
+                            profiles={}, canary={"returncode": 2, "stderr": "unknown flag"})
+    agy_env["save_state"]()
+    agy_env["args_log"].unlink()
+    provider = AntigravityProvider()
+    home = agy_env["home"]
+    entry = {"locator": {"kind": "gemini_dir", "path": str(agy_env["dir_a"])}}
+    started = time.monotonic()
+    if probe == "account":
+        result = provider.account_adapter.fetch_account(entry, home, 2.0)
+        assert result == {"consistent_identity": False, "error_code": "auth_blocked"}
+    elif probe == "canary":
+        assert provider.account_adapter.check_isolation_canary(2.0, home=home) == (True, None)
+    else:
+        assert all(r.status == "auth_required" for r in provider.fetch(home, 2.0))
+    assert time.monotonic() - started < 1.5
+    call, = map(json.loads, agy_env["args_log"].read_text().splitlines())
+    assert "--print" not in call["args"] and "/usage" not in call["args"]
+    group = call["pid"]
+    for _ in range(50):
+        try:
+            os.killpg(group, 0)
+        except ProcessLookupError:
+            break
+        time.sleep(0.01)
+    else:
+        pytest.fail("quota probe left its process group alive")
 
 
 @pytest.mark.parametrize("legacy", [False, True])

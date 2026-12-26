@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import base64
 from collections.abc import Iterator, Mapping
+from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager
+from functools import cache
 import json
 import math
 import os
@@ -13,6 +15,7 @@ import re
 import signal
 import subprocess
 import tempfile
+import time
 from typing import Any
 
 from ..account_registry import (
@@ -276,23 +279,37 @@ def _agy_env(gemini_dir: Path | None) -> dict[str, str]:
     return env
 
 
+@cache
+def _browser_shim_source() -> tempfile.TemporaryDirectory:
+    """Reuse the script inode to avoid macOS first-execution latency on every poll."""
+    source = tempfile.TemporaryDirectory(prefix="ai-quota-opener-")
+    script = Path(source.name) / "open"
+    script.write_text('#!/bin/sh\n: > "$AI_QUOTA_BROWSER_BLOCKED" 2>/dev/null || true\nexit 1\n', encoding="utf-8")
+    script.chmod(0o755)
+    return source
+
+
 @contextmanager
 def _no_browser_env(base_env: Mapping[str, str]) -> Iterator[dict[str, str]]:
     """Keep quota probes, including legacy slash commands, from launching a browser."""
     with tempfile.TemporaryDirectory(prefix="ai-quota-nobrowser-") as directory:
         shim_dir = Path(directory)
         shim_dir.chmod(0o700)
+        sentinel = shim_dir / "browser_blocked"
+        source = _browser_shim_source()
         for name in ("open", "xdg-open"):
-            shim = shim_dir / name
-            shim.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
-            shim.chmod(0o755)
+            (shim_dir / name).hardlink_to(Path(source.name) / "open")
         env = dict(base_env)
+        env["AI_QUOTA_BROWSER_BLOCKED"] = str(sentinel)
         env["PATH"] = directory + os.pathsep + (env.get("PATH") or os.defpath)
         env["BROWSER"] = "/usr/bin/true"
         yield env
 
 
-def _run_agy_usage(command: list[str], env: Mapping[str, str], timeout: float) -> tuple[int, str, str]:
+def _run_agy_usage(command: list[str], env: Mapping[str, str], timeout: float) -> tuple[int, str, str] | None:
+    """Drain both pipes during the probe. A blocked browser request returns None."""
+    sentinel = Path(env["AI_QUOTA_BROWSER_BLOCKED"])
+    sentinel.unlink(missing_ok=True)
     proc = subprocess.Popen(
         [*command, "--output-format", "json"],
         stdin=subprocess.DEVNULL,
@@ -303,11 +320,24 @@ def _run_agy_usage(command: list[str], env: Mapping[str, str], timeout: float) -
         env=env,
         start_new_session=True,
     )
-    try:
-        out, err = proc.communicate(timeout=timeout)
-    except BaseException:
-        _reap_process(proc)
-        raise
+    deadline = time.monotonic() + timeout
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        try:
+            io = pool.submit(proc.communicate, timeout=timeout)
+            while not io.done() and not sentinel.exists():
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise subprocess.TimeoutExpired(command, timeout)
+                wait([io], timeout=min(0.05, remaining))
+            # Check even on immediate exit: the shim itself returns nonzero.
+            if sentinel.exists():
+                wait([io], timeout=min(0.05, max(0, deadline - time.monotonic())))
+                _reap_process(proc)
+                return None
+            out, err = io.result()
+        except BaseException:
+            _reap_process(proc)
+            raise
     combined = _strip_ansi(f"{err}\n{out}").casefold() if proc.returncode else ""
     return proc.returncode, out, combined
 
@@ -334,7 +364,10 @@ def _run_isolated_agy(
     try:
         with _no_browser_env(_agy_env(gemini_dir)) as env:
             for args in attempts:
-                rc, out, combined = _run_agy_usage([*command, *args], env, timeout)
+                result = _run_agy_usage([*command, *args], env, timeout)
+                if result is None:
+                    break
+                rc, out, combined = result
                 if rc == 0 or not any(keyword in combined for keyword in _UNKNOWN_FLAG_KEYWORDS):
                     break
             else:
@@ -345,6 +378,8 @@ def _run_isolated_agy(
                 log_text = log_path.read_text(encoding="utf-8", errors="replace")
         except OSError:
             pass
+        if result is None:
+            return {"error_code": "auth_blocked", "log_text": log_text}
         if rc != 0:
             if any(keyword in combined for keyword in _AUTH_KEYWORDS):
                 return {"error_code": "auth_blocked", "log_text": log_text}
@@ -578,10 +613,13 @@ class AntigravityProvider(ProviderPlugin):
         try:
             with _no_browser_env(os.environ) as env:
                 env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
-                rc, out, combined = _run_agy_usage([str(agy_bin), "usage"], env, timeout)
-                if rc != 0 and any(keyword in combined for keyword in _UNKNOWN_FLAG_KEYWORDS):
-                    rc, out, combined = _run_agy_usage([str(agy_bin), "-p", "/usage"], env, timeout)
+                result = _run_agy_usage([str(agy_bin), "usage"], env, timeout)
+                if result and result[0] != 0 and any(keyword in result[2] for keyword in _UNKNOWN_FLAG_KEYWORDS):
+                    result = _run_agy_usage([str(agy_bin), "-p", "/usage"], env, timeout)
 
+            if result is None:
+                return self._pair_failure("auth_required", "auth_required")
+            rc, out, combined = result
             if rc != 0:
                 if any(kw in combined for kw in _AUTH_KEYWORDS):
                     return self._pair_failure("auth_required", "auth_required")
