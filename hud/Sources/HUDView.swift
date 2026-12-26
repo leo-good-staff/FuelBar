@@ -9,6 +9,22 @@ enum HUDPage: Equatable {
 }
 
 final class HUDState: ObservableObject {
+    @Published var capsuleScalePct: Int {
+        didSet { defaults.set(capsuleScalePct, forKey: "aiqh.capsuleScalePct") }
+    }
+    @Published var capsuleVisibleWidth: CGFloat = NSScreen.main?.visibleFrame.width ?? 1440
+
+    var maxCapsuleScalePct: Int {
+        CapsuleLayout.maxCapsuleScalePct(visibleWidth: capsuleVisibleWidth)
+    }
+
+    var capsuleMetrics: CapsuleMetrics {
+        let pct = CapsuleScale.clamped(capsuleScalePct, maximum: maxCapsuleScalePct)
+        // The slider's upper bound is at least 100%, even on a screen narrower than the baseline.
+        let fit = CapsuleLayout.fittingScale(visibleWidth: capsuleVisibleWidth)
+        return CapsuleMetrics(scale: min(CGFloat(pct) / 100, fit))
+    }
+
     @Published var collapsed: Bool {
         didSet {
             if collapsed { leaveOverview() }
@@ -63,6 +79,7 @@ final class HUDState: ObservableObject {
     init(defaults d: UserDefaults = .standard) {
         defaults = d
         overview = OverviewSession(defaults: d)
+        capsuleScalePct = d.object(forKey: "aiqh.capsuleScalePct") as? Int ?? CapsuleScale.defaultPct
         self.collapsed = d.bool(forKey: "aiqh.collapsed")
         // v2 default: pinned to the desktop-icon level like a native widget;
         // tapping the pin switches to always-on-top floating.
@@ -168,6 +185,7 @@ private struct ExpandedHUDSurface: ViewModifier {
 struct SpinningRefreshButton: View {
     let isRefreshing: Bool
     var helpText: String? = nil
+    var scale: CGFloat = 1
     let action: () -> Void
 
     var body: some View {
@@ -182,8 +200,8 @@ struct SpinningRefreshButton: View {
             }
                 .id(isRefreshing)
                 .transition(.identity)
-                .font(.system(size: 11, weight: .medium))
-                .frame(width: 18, height: 18)
+                .font(.system(size: 11 * scale, weight: .medium))
+                .frame(width: 18 * scale, height: 18 * scale)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -263,6 +281,8 @@ struct HUDRootView: View {
                     model: daemonSettingsModel,
                     icons: icons,
                     periodColors: periodColors,
+                    capsuleScalePct: $state.capsuleScalePct,
+                    maxScalePct: state.maxCapsuleScalePct,
                     onBack: { state.activePage = .overview },
                     onLayoutChange: state.onLayoutChange
                 )
@@ -1250,31 +1270,34 @@ struct CollapsedCapsule: View {
     var periodColors = PeriodColorStore()
 
     var body: some View {
-        HStack(spacing: 4) {
+        let metrics = state.capsuleMetrics
+        let scale = metrics.scale
+        HStack(spacing: 4 * scale) {
             if loader.aoAvailable {
                 Circle()
                     .fill(QuotaColors.watchdogColor(loader.ao?.watchdogState, online: loader.aoOnline))
-                    .frame(width: 6, height: 6)
+                    .frame(width: 6 * scale, height: 6 * scale)
                     .help(RolePoolFormatter.watchdogLabels(snapshot: loader.aoOnline ? loader.ao : nil).detail)
             }
-            CapsuleRings(loader: loader, overview: state.overview, icons: icons, periodColors: periodColors, state: state)
-            Spacer(minLength: 2)
-            SpinningRefreshButton(isRefreshing: loader.manualRefreshing) { state.onRefresh() }
+            CapsuleRings(loader: loader, overview: state.overview, icons: icons, periodColors: periodColors,
+                         state: state, metrics: metrics)
+            Spacer(minLength: 2 * scale)
+            SpinningRefreshButton(isRefreshing: loader.manualRefreshing, scale: scale) { state.onRefresh() }
                 .accessibilityLabel("刷新全部渠道")
             Button(action: { state.onToggleCollapse() }) {
                 Image(systemName: "chevron.down")
-                    .font(.system(size: 10, weight: .medium))
+                    .font(.system(size: 10 * scale, weight: .medium))
                     .foregroundStyle(.secondary)
-                    .frame(width: 16, height: 16)
+                    .frame(width: 16 * scale, height: 16 * scale)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .help("展开")
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, CapsuleLayout.padding)
-        .frame(width: CapsuleLayout.size.width)
-        .frame(minHeight: HUDWindowLayout.collapsedSize.height)
+        .padding(.horizontal, 12 * scale)
+        .padding(.vertical, metrics.padding)
+        .frame(width: metrics.size.width)
+        .frame(minHeight: metrics.size.height)
         .background {
             GeometryReader { proxy in
                 Color.clear.onChange(of: proxy.size.height, initial: true) { _, _ in state.onLayoutChange() }
@@ -1285,11 +1308,11 @@ struct CollapsedCapsule: View {
                 VisualEffectBackground()
                 HUDPalette.backingTint
             }
-            .clipShape(RoundedRectangle(cornerRadius: CapsuleLayout.radius, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: metrics.radius, style: .continuous))
         )
         .overlay(
-            RoundedRectangle(cornerRadius: CapsuleLayout.radius, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.5)
+            RoundedRectangle(cornerRadius: metrics.radius, style: .continuous)
+                .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.5 * scale)
         )
     }
 }

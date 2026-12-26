@@ -256,7 +256,8 @@ struct CapsuleRingsTests {
         }
         let sample = HStack(spacing: 0) {
             ForEach(ids, id: \.self) { id in
-                ChannelIcon(channelID: id, icons: icons, defaultIcon: id == "plugin" ? plugin : nil)
+                ChannelIcon(channelID: id, icons: icons, defaultIcon: id == "plugin" ? plugin : nil,
+                            size: opening / 2)
                     .frame(width: side, height: side)
                     .frame(width: 40, height: 32)
             }
@@ -336,6 +337,25 @@ struct CapsuleRingsTests {
             daemonSettingsModel: DaemonSettingsModel(
                 store: DaemonConfigStore(fileURL: dir.appendingPathComponent("daemon.json")), snapshotURL: nil), icons: icons, periodColors: colors)
         let size = CGSize(width: 368, height: 52)
+        let initial = NSHostingView(rootView: root).fittingSize
+        check(abs(initial.width - 423.2) < 1, "default capsule at 115%, got \(initial)")
+        check(state.capsuleScalePct == 115, "missing preference defaults to 115%")
+        state.capsuleScalePct = 245
+        check(defaults.integer(forKey: "aiqh.capsuleScalePct") == 245 &&
+              HUDState(defaults: defaults).capsuleScalePct == 245, "scale persists immediately")
+        state.capsuleVisibleWidth = 800
+        check(state.maxCapsuleScalePct == 210 && state.capsuleMetrics.scale == 2.1,
+              "800pt screen reserves both margins and rounds down to five percent")
+        check(state.capsuleMetrics.size.width <= 784, "capsule stays inside narrow screen")
+        state.capsuleVisibleWidth = 320
+        check(state.maxCapsuleScalePct == 100 && state.capsuleMetrics.size.width <= 304,
+              "a screen smaller than the baseline still fits the capsule with margins")
+        state.capsuleVisibleWidth = 1728
+        check(state.maxCapsuleScalePct == 250 && state.capsuleMetrics.scale == 2.45,
+              "returning to a wider screen restores the preference")
+        state.capsuleScalePct = 50
+        check(state.capsuleMetrics.scale == 0.8, "minimum is 80%")
+        state.capsuleScalePct = 100
         check(CapsuleLayout.hitHeight >= 42 && CapsuleLayout.slot >= 40 &&
               CapsuleLayout.diameter == 32 && CapsuleLayout.line == 2 && CapsuleLayout.icon == 16,
               "reserve room for a one-line quota caption in every hit target without resizing icons")
@@ -386,6 +406,12 @@ struct CapsuleRingsTests {
             let gauges: [[String: Any]] = pct.map { [["period": period, "remaining_pct": $0]] } ?? []
             return ["id": id, "detected": true, "gauges": gauges, "status": status]
         }
+        func preview(_ name: String) throws {
+            guard let path = ProcessInfo.processInfo.environment["HUD_TEST_PREVIEW"],
+                  let image = host.bitmapImageRepForCachingDisplay(in: host.bounds) else { return }
+            host.cacheDisplay(in: host.bounds, to: image)
+            try image.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path + name + ".png"))
+        }
         func render(_ rows: [[String: Any]], _ name: String, timed: Bool = false, paused: Bool = false, registry: [[String: Any]] = []) async throws -> [String] {
             anchor = CGPoint(x: panel.frame.minX, y: panel.frame.maxY)
             var snapshot: [String: Any] = ["schema_version": 2, "channels": rows, "auto_refresh": ["enabled": !paused]]
@@ -414,11 +440,7 @@ struct CapsuleRingsTests {
             check(ax.first?.accessibilityFrame?().width == 6 && ax.last?.accessibilityFrame?().width == 16,
                   "watchdog and arrow \(name)")
             check(tipSlots(host).isEmpty, "no native slot tooltips \(name)")
-            if let path = ProcessInfo.processInfo.environment["HUD_TEST_PREVIEW"],
-               let image = host.bitmapImageRepForCachingDisplay(in: host.bounds) {
-                host.cacheDisplay(in: host.bounds, to: image)
-                try image.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: path + name + ".png"))
-            }
+            try preview(name)
             return items.compactMap { $0.accessibilityLabel?() }
         }
         check(nodes().contains { $0.accessibilityValue?() as String? == "加载中…" } &&
@@ -462,7 +484,8 @@ struct CapsuleRingsTests {
             let tip = image.colorAt(x: tinyX, y: Int(3 * scale))?.usingColorSpace(.sRGB)
             check((tip?.saturationComponent ?? 0) > 0.15, "visible 0.2% tip at noon \(suffix)")
             for (slot, expected) in zip(slots, [3, 2, 1, 0, 0]) {
-                let x = Int((slot.midX - panel.frame.minX + 2) * scale)
+                // Sample all three tracks just outside the 14pt brand mark.
+                let x = Int((slot.midX - panel.frame.minX + 7) * scale)
                 var bands = 0, colored = false
                 for y in 0..<Int(14 * scale) {
                     let color = image.colorAt(x: x, y: y)?.usingColorSpace(.sRGB)
@@ -472,6 +495,12 @@ struct CapsuleRingsTests {
                 }
                 check(bands == expected, "separate arcs \(suffix): expected \(expected), got \(bands)")
             }
+        }
+        if ProcessInfo.processInfo.environment["HUD_TEST_PREVIEW"] != nil {
+            state.capsuleScalePct = 115
+            try await Task.sleep(for: .milliseconds(80))
+            try preview("brands-115")
+            state.capsuleScalePct = 100
         }
         let native = ["codex", "agy-claude", "agy-gemini", "kimi", "workbuddy", "minimax", "alibabatokenplan"]
         let plugin = "M 0 0;L 16 0;L 16 16;L 0 16;Z;M 4 4;L 12 4;L 12 12;L 4 12;Z"
@@ -1015,6 +1044,34 @@ struct CapsuleRingsTests {
         check(card.ignoresMouseEvents && !card.canBecomeKey && !card.canBecomeMain && !card.isKeyWindow &&
               !panel.isKeyWindow && !NSApp.isActive, "nonactivating passive card")
         try capture("periods")
+        for (pct, width, slot, stripWidth, diameter) in [
+            (80, 294, 32, 227, 26), (115, 423, 46, 327, 37), (150, 552, 60, 426, 48)
+        ] {
+            state.capsuleScalePct = pct
+            try await Task.sleep(for: .milliseconds(80))
+            let metrics = state.capsuleMetrics
+            check(metrics.diameter == CGFloat(diameter) &&
+                  metrics.iconSide(layers: 1) > 8 && metrics.iconSide(layers: 2) > 8,
+                  "scaled ring and legible brand at \(pct)%")
+            if pct == 115 {
+                check((13...16.5).contains(metrics.iconSide(layers: 1)) &&
+                      (13...16.5).contains(metrics.iconSide(layers: 2)), "brand size at 115%")
+            }
+            let frames = nodes().compactMap { $0.accessibilityFrame?() }.filter { $0.width == CGFloat(slot) }
+            let area = panel.convertToScreen(hover.convert(hover.bounds, to: nil))
+            try preview("capsule-\(pct)")
+            check(host.fittingSize.width == CGFloat(width) && panel.frame.width == CGFloat(width) &&
+                  area.width == CGFloat(stripWidth) && frames.count == 7 && panel.frame.contains(area),
+                  "mounted widths at \(pct)%: \(panel.frame), \(area), \(frames)")
+            for (index, frame) in frames.enumerated() {
+                check(abs(frame.minX - area.minX - CGFloat(index * slot)) < 0.5, "scaled slot \(index) at \(pct)%")
+                panel.sendEvent(event(CGFloat(index * slot + 1)))
+                check(matches(all[index]), "scaled hover \(index) at \(pct)%")
+            }
+            panel.sendEvent(event(17, y: hover.isFlipped ? 18 : hover.bounds.height - 18))
+        }
+        state.capsuleScalePct = 100
+        try await Task.sleep(for: .milliseconds(80))
         // Exercise the label row in window coordinates, including the first/last glyphs.
         let labelY: CGFloat = hover.isFlipped ? 39 : 17
         for x: CGFloat in [1, 39, 40, 240, 279] {
@@ -1168,6 +1225,14 @@ struct CapsuleRingsTests {
         check(matches(two[6]), "stationary 7 to 8")
         check(hover.visibleRect.contains(hover.bounds), "overflow fully reachable")
         try capture("overflow")
+        state.capsuleScalePct = 115
+        try await Task.sleep(for: .milliseconds(80))
+        panel.sendEvent(event(326))
+        check(matches(two[6]) && nodes().contains { $0.accessibilityFrame?().width == 51 },
+              "last point of the scaled overflow slot")
+        panel.sendEvent(event(270))
+        state.capsuleScalePct = 100
+        try await Task.sleep(for: .milliseconds(80))
         var extra = timedRows
         extra.append(["id": "south", "name": "南星", "detected": true, "gauges": [
             ["period": "周", "remaining_pct": 23, "resets_at": stamp(17, 21)],
@@ -1239,6 +1304,40 @@ struct CapsuleRingsTests {
         check(panel.acceptsMouseMovedEvents == priorMoved, "restore mouse movement policy")
         check(showing() == nil && panel.capsuleHover == nil, "dismiss and detach on expand")
         check(!state.collapsed && panel.allowsToolTipsWhenApplicationIsInactive == prior, "expand and restore panel default")
+
+        state.capsuleVisibleWidth = 800
+        state.capsuleScalePct = 115
+        state.activePage = .daemonSettings
+        try await Task.sleep(for: .milliseconds(120))
+        func displays(_ text: String) -> Bool {
+            nodes().contains { $0.accessibilityRole?() == .staticText && $0.accessibilityValue?() as String? == text }
+        }
+        func pressScale(_ label: String) async throws {
+            let button = nodes().first { $0.accessibilityLabel?() == label }
+            check(button?.accessibilityPerformPress?() == true, "press \(label)")
+            try await Task.sleep(for: .milliseconds(60))
+        }
+        check(host.fittingSize.width == 356 && displays("外部胶囊尺寸") && displays("115%"), "compact scale settings")
+        try preview("settings")
+        try await pressScale("放大外部胶囊")
+        check(displays("120%") && defaults.integer(forKey: "aiqh.capsuleScalePct") == 120, "step saves immediately")
+        try await pressScale("缩小外部胶囊")
+        check(displays("115%"), "step back")
+        state.capsuleScalePct = 245
+        try await Task.sleep(for: .milliseconds(60))
+        check(displays("210%") && state.capsuleScalePct == 245, "settings show the limit without changing preference")
+        try await pressScale("缩小外部胶囊")
+        check(displays("205%") && state.capsuleScalePct == 205, "step from displayed limit")
+        try await pressScale("重置外部胶囊尺寸")
+        check(displays("115%") && state.capsuleScalePct == 115, "reset in settings")
+        guard let slider = nodes().first(where: { $0.accessibilityRole?() == .slider }) else {
+            check(false, "missing scale slider")
+            return
+        }
+        _ = slider.accessibilityPerformIncrement?()
+        try await Task.sleep(for: .milliseconds(60))
+        check(displays("120%") && state.capsuleScalePct == 120, "slider uses five percent steps")
+        check(defaults.integer(forKey: "aiqh.capsuleScalePct") == 120, "slider persists before saving collection settings")
     }
 
     static func main() async throws {

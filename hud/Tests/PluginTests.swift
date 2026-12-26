@@ -104,7 +104,7 @@ struct PluginTests {
         let labels = nodes.compactMap { $0.accessibilityLabel?() }
         precondition(labels.contains("选择 north 图标") && labels.contains("选择 south 图标"))
         precondition(labels.contains(rings[0].help) && labels.contains(rings[1].help))
-        let values = nodes.compactMap { node -> String? in node.accessibilityValue?() as String? }
+        let values = nodes.filter { $0.accessibilityRole?() == .staticText }.compactMap { $0.accessibilityValue?() as String? }
         precondition(["北星", "南星", "季", "日", "37%", "17%"].allSatisfy(values.contains))
         let image = host.bitmapImageRepForCachingDisplay(in: host.bounds)!
         host.cacheDisplay(in: host.bounds, to: image)

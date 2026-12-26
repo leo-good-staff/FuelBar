@@ -1,7 +1,8 @@
 import SwiftUI
 
 enum CapsuleLayout {
-    static let size = CGSize(width: stripWidth + 62 + 18 + 4, height: 52) // Refresh button + spacing
+    static let baseSize = CGSize(width: stripWidth + 62 + 18 + 4, height: 52) // Refresh button + spacing
+    static let size = baseSize
     static let radius = size.height / 2
     static let capacity = 7
     static let slot: CGFloat = 40
@@ -14,6 +15,46 @@ enum CapsuleLayout {
     static let line: CGFloat = 2
     static let pitch = line + 1
     static let icon: CGFloat = 16
+
+    static func fittingScale(visibleWidth: CGFloat) -> CGFloat {
+        max(0, visibleWidth - 16) / baseSize.width
+    }
+
+    static func maxCapsuleScalePct(visibleWidth: CGFloat) -> Int {
+        let raw = fittingScale(visibleWidth: visibleWidth) * 100
+        let step = CapsuleScale.step
+        return max(100, min(CapsuleScale.maximum, Int(floor(raw / CGFloat(step))) * step))
+    }
+}
+
+struct CapsuleMetrics {
+    let scale: CGFloat
+
+    init(scale: CGFloat = 1) { self.scale = scale }
+
+    var size: CGSize {
+        CGSize(width: (CapsuleLayout.baseSize.width * scale).rounded(),
+               height: (CapsuleLayout.baseSize.height * scale).rounded())
+    }
+    var radius: CGFloat { size.height / 2 }
+    var padding: CGFloat { CapsuleLayout.padding * scale }
+    var slot: CGFloat { (CapsuleLayout.slot * scale).rounded() }
+    var overflowSlot: CGFloat { slot + (4 * scale).rounded() }
+    var stripWidth: CGFloat { CGFloat(CapsuleLayout.capacity - 1) * slot + overflowSlot }
+    var diameter: CGFloat { (CapsuleLayout.diameter * scale).rounded() }
+    var line: CGFloat { max(2, CapsuleLayout.line * scale) }
+    var pitch: CGFloat { line + max(1, scale) }
+
+    func hitHeight(timed: Bool) -> CGFloat {
+        ((timed ? CapsuleLayout.timedHitHeight : CapsuleLayout.hitHeight) * scale).rounded()
+    }
+
+    func iconSide(layers: Int) -> CGFloat {
+        let opening = max(0, diameter - 2 * (CGFloat(layers - 1) * pitch + line))
+        // Half the opening leaves space around the corners even with three tracks.
+        let side = (opening / 2).rounded()
+        return layers < 3 ? min(opening / sqrt(2), max(9, side)) : side
+    }
 }
 
 struct CapsuleRing: Identifiable, Equatable {
@@ -103,7 +144,12 @@ struct CapsuleRing: Identifiable, Equatable {
     let channels: [Channel]
     var id: String? { channels.count == 1 ? channels.first?.id : nil }
     var overflow: Int { channels.count > 1 ? channels.count : 0 }
-    var width: CGFloat { overflow > 0 ? CapsuleLayout.overflowSlot : CapsuleLayout.slot }
+    let width: CGFloat
+
+    init(channels: [Channel], metrics: CapsuleMetrics = CapsuleMetrics()) {
+        self.channels = channels
+        width = channels.count > 1 ? metrics.overflowSlot : metrics.slot
+    }
     var remaining: Double? { channels.compactMap(\.remaining).min() }
     // Keep custom periods in their declared slots. Sort only the known windows,
     // leaving the full channel (and its original tie order) intact for hover.
@@ -138,7 +184,7 @@ struct CapsuleRing: Identifiable, Equatable {
     var help: String { channels.map { $0.help(folded: overflow > 0) }.joined(separator: "\n") }
 
     static func project(widget: WidgetSnapshot?, layout: OverviewLayout, ao: AOSnapshot?, aoOnline: Bool,
-                        periodColors: PeriodColorStore? = nil) -> [Self] {
+                        periodColors: PeriodColorStore? = nil, metrics: CapsuleMetrics = CapsuleMetrics()) -> [Self] {
         let cards = OverviewCards(widget, ao: false)
         let ordered = layout.project(cards.ids).flatMap(\.cards)
         let channels = ordered.compactMap { id -> Channel? in
@@ -151,8 +197,10 @@ struct CapsuleRing: Identifiable, Equatable {
                            credits: credits == "" ? nil : credits, isStale: card.isStale, alert: reading.alert)
         }
         let visible = channels.count > CapsuleLayout.capacity ? CapsuleLayout.capacity - 1 : channels.count
-        var slots = channels.prefix(visible).map { Self(channels: [$0]) }
-        if visible < channels.count { slots.append(Self(channels: Array(channels.dropFirst(visible)))) }
+        var slots = channels.prefix(visible).map { Self(channels: [$0], metrics: metrics) }
+        if visible < channels.count {
+            slots.append(Self(channels: Array(channels.dropFirst(visible)), metrics: metrics))
+        }
         return slots
     }
 }
@@ -162,14 +210,15 @@ struct CapsuleCaption: View {
     let percent: String?
     var periodColor: Color = .secondary
     var valueColor: Color = .primary
+    var scale: CGFloat = 1
 
     var body: some View {
         // Compare intrinsic widths, never a truncated string. Two-digit legacy hours
         // can need the last variant when combined with a value like "<100%".
         ViewThatFits(in: .horizontal) {
-            label.font(.system(size: 10, weight: .semibold).width(.condensed)).fixedSize()
-            label.font(.system(size: 10, weight: .semibold).width(.compressed)).fixedSize()
-            label.font(.system(size: 9, weight: .semibold).width(.compressed)).fixedSize()
+            label.font(.system(size: 10 * scale, weight: .semibold).width(.condensed)).fixedSize()
+            label.font(.system(size: 10 * scale, weight: .semibold).width(.compressed)).fixedSize()
+            label.font(.system(size: 9 * scale, weight: .semibold).width(.compressed)).fixedSize()
         }
         .monospacedDigit()
         .foregroundStyle(.primary)
@@ -188,40 +237,42 @@ struct CapsuleRings: View {
     let icons: ChannelIconStore
     @ObservedObject var periodColors = PeriodColorStore()
     var state: HUDState? = nil
+    var metrics = CapsuleMetrics()
 
     var body: some View {
+        let scale = metrics.scale
         let rings = CapsuleRing.project(widget: loader.widget, layout: overview.savedLayout,
-                                        ao: loader.ao, aoOnline: loader.aoOnline, periodColors: periodColors)
+                                        ao: loader.ao, aoOnline: loader.aoOnline, periodColors: periodColors, metrics: metrics)
         let timed = rings.contains { $0.resetTime != nil }
-        let height = timed ? CapsuleLayout.timedHitHeight : CapsuleLayout.hitHeight
+        let height = metrics.hitHeight(timed: timed)
         HStack(spacing: 0) {
             if rings.isEmpty {
                 Text(loader.widget == nil ? "加载中…" : "暂无渠道")
-                    .font(.system(size: 11, weight: .medium))
+                    .font(.system(size: 11 * scale, weight: .medium))
             }
             ForEach(rings) { ring in
                 let reading = QuotaDisplay(ring.remaining)
-                VStack(spacing: timed ? 1 : 2) {
+                VStack(spacing: (timed ? 1 : 2) * scale) {
                     symbol(ring, reading)
                         .overlay(alignment: .topTrailing) {
                             if let alert = ring.alert {
                                 Circle().fill(QuotaColors.alertColor(alert))
-                                    .frame(width: 6, height: 6)
-                                    .overlay(Circle().stroke(Color(nsColor: .windowBackgroundColor), lineWidth: 1.5))
-                                    .offset(x: 1, y: -1)
+                                    .frame(width: 6 * scale, height: 6 * scale)
+                                    .overlay(Circle().stroke(Color(nsColor: .windowBackgroundColor), lineWidth: 1.5 * scale))
+                                    .offset(x: scale, y: -scale)
                             }
                         }
                     if ring.overflow == 0 {
                         CapsuleCaption(title: ring.title, percent: reading.percent,
                                        periodColor: ring.channels.first?.limitingPeriod?.color ?? .secondary,
-                                       valueColor: reading.capsuleTextColor)
-                            .frame(width: ring.width - 2, height: timed ? 11 : 14)
+                                       valueColor: reading.capsuleTextColor, scale: scale)
+                            .frame(width: ring.width - 2 * scale, height: (timed ? 11 : 14) * scale)
                         if timed {
                             Text(verbatim: ring.resetTime ?? "")
-                                .font(.system(size: 10, weight: .medium).monospacedDigit())
+                                .font(.system(size: 10 * scale, weight: .medium).monospacedDigit())
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
-                                .frame(height: 11)
+                                .frame(height: 11 * scale)
                         }
                     }
                 }
@@ -235,10 +286,10 @@ struct CapsuleRings: View {
                 }, loader: loader, state: state)
             }
         }
+        .frame(width: metrics.stripWidth, height: height, alignment: .leading)
         .background(alignment: .leading) {
             // Keep the tracking area stable across 7 ↔ 8. Only occupied slots respond.
             CapsuleHover(rings: rings, icons: icons)
-                .frame(width: CapsuleLayout.stripWidth, height: height)
                 .accessibilityHidden(true)
         }
     }
@@ -246,32 +297,29 @@ struct CapsuleRings: View {
     @ViewBuilder private func symbol(_ ring: CapsuleRing, _ reading: QuotaDisplay) -> some View {
         if ring.overflow > 0 {
             Text("+\(ring.overflow)")
-                .font(.system(size: 13, weight: .semibold).monospacedDigit())
+                .font(.system(size: 13 * metrics.scale, weight: .semibold).monospacedDigit())
                 .foregroundStyle(reading.color)
                 .opacity(ring.isStale ? 0.6 : 1)
                 .lineLimit(1).minimumScaleFactor(0.6)
-                .frame(width: CapsuleLayout.overflowSlot - 8, height: CapsuleLayout.diameter)
+                .frame(width: ring.width - 8 * metrics.scale, height: metrics.diameter)
         } else {
             let layers = ring.layers
-            let line = CapsuleLayout.line
+            let line = metrics.line
             let count = max(1, layers.count) // No gauges: one dashed unknown track.
-            let opening = CapsuleLayout.diameter - 2 * (CGFloat(count - 1) * CapsuleLayout.pitch + line)
-            // Fit the entire square by its diagonal, leaving about 1pt at each corner.
-            let icon = min(CapsuleLayout.icon, ((opening - 2) / sqrt(2)).rounded())
+            let iconSide = metrics.iconSide(layers: count)
             ZStack {
                 ForEach(0..<count, id: \.self) { index in
                     let period = layers.isEmpty ? nil : layers[index]
                     QuotaArc(reading: QuotaDisplay(period?.remaining), sweep: 1, line: line,
                              tint: period?.color)
-                        .padding(line / 2 + CGFloat(index) * CapsuleLayout.pitch)
+                        .padding(line / 2 + CGFloat(index) * metrics.pitch)
                         .rotationEffect(.degrees(-90))
                         .opacity(ring.isStale ? 0.48 : 1)
                 }
                 ChannelIcon(channelID: ring.id, icons: icons, isStale: ring.isStale,
-                            defaultIcon: ring.channels.first?.icon)
-                    .frame(width: icon, height: icon)
+                            defaultIcon: ring.channels.first?.icon, size: iconSide)
             }
-            .frame(width: CapsuleLayout.diameter, height: CapsuleLayout.diameter)
+            .frame(width: metrics.diameter, height: metrics.diameter)
         }
     }
 }

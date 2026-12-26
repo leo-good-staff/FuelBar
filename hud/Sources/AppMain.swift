@@ -176,6 +176,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.resizeToFit(animated: true)
             }
             .store(in: &cancellables)
+        state.$capsuleScalePct
+            .removeDuplicates()
+            .dropFirst()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                guard let self, self.state.collapsed else { return }
+                self.resizeToFit(animated: false)
+            }
+            .store(in: &cancellables)
         state.$pinnedToDesktop
             .dropFirst()
             .receive(on: RunLoop.main)
@@ -477,12 +486,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func resizeToFit(animated: Bool) {
         guard !trackingMove, !state.overview.pressed, let screen = activeScreen() else { return }
         let safe = safeRect(screen)
+        if state.capsuleVisibleWidth != safe.width { state.capsuleVisibleWidth = safe.width }
         state.overview.setSafe(safe)
         let target: CGSize
         if state.collapsed {
-            target = hostingView.fittingSize
+            let size = state.capsuleMetrics.size
+            target = CGSize(width: size.width, height: hostingView.fittingSize.height)
             if position.top == nil, let origin = position.legacy {
-                position.top = CGPoint(x: origin.x, y: origin.y + HUDWindowLayout.collapsedSize.height)
+                position.top = CGPoint(x: origin.x, y: origin.y + size.height)
             }
         } else if state.activePage == .overview {
             target = state.overview.plan.size

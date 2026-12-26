@@ -227,11 +227,24 @@ extension DaemonProviderMeta {
     }
 }
 
+enum CapsuleScale {
+    static let defaultPct = 115
+    static let minimum = 80
+    static let maximum = 250
+    static let step = 5
+
+    static func clamped(_ pct: Int, maximum: Int) -> Int {
+        min(max(minimum, pct), maximum)
+    }
+}
+
 /// Native collection-settings page for the 356pt HUD card.
 struct DaemonSettingsView: View {
     @ObservedObject var model: DaemonSettingsModel
     @ObservedObject var icons = ChannelIconStore()
     var periodColors = PeriodColorStore()
+    var capsuleScalePct: Binding<Int> = .constant(CapsuleScale.defaultPct)
+    var maxScalePct = CapsuleScale.maximum
     @State private var showPeriodChannels = false
     @State private var iconError: String?
     let onBack: () -> Void
@@ -240,15 +253,16 @@ struct DaemonSettingsView: View {
     private var providerHeight: CGFloat {
         if showPeriodChannels { return 86 }
         if model.loadError != nil || model.message != nil { return 180 }
-        // Keep the original two-lane viewport. Each additional visible row uses 28pt.
+        // Reserve 8pt for the scale row after tightening section spacing.
         let editing = model.renaming != nil || model.deleting != nil
         let rows = model.pollingLanes.count > 3 ? 3 : model.pollingLanes.count + (editing ? 1 : 0)
-        return 356 - 28 * CGFloat(max(0, rows - 2))
+        return 348 - 28 * CGFloat(max(0, rows - 2))
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 6) {
             header
+            capsuleSize
             intervalSection
             ViewThatFits(in: .vertical) {
                 providerSection.fixedSize(horizontal: false, vertical: true)
@@ -288,6 +302,36 @@ struct DaemonSettingsView: View {
             .help("打开 daemon-config.json")
         }
         .buttonStyle(.plain)
+    }
+
+    private var capsuleSize: some View {
+        let pct = CapsuleScale.clamped(capsuleScalePct.wrappedValue, maximum: maxScalePct)
+        let step = CapsuleScale.step
+        let slider = Binding<Double>(
+            get: { Double(pct) },
+            set: { capsuleScalePct.wrappedValue = Int($0.rounded()) }
+        )
+        return HStack(spacing: 6) {
+            sectionTitle("外部胶囊尺寸")
+            Button("缩小外部胶囊", systemImage: "minus") {
+                capsuleScalePct.wrappedValue = max(CapsuleScale.minimum, pct - step)
+            }
+            .disabled(pct <= CapsuleScale.minimum)
+            Slider(value: slider, in: Double(CapsuleScale.minimum)...Double(maxScalePct), step: Double(step))
+                .accessibilityLabel("外部胶囊尺寸")
+                .accessibilityValue("\(pct)%")
+            Button("放大外部胶囊", systemImage: "plus") {
+                capsuleScalePct.wrappedValue = min(maxScalePct, pct + step)
+            }
+            .disabled(pct >= maxScalePct)
+            Text(verbatim: "\(pct)%").monospacedDigit().frame(width: 38, alignment: .trailing)
+            Button("重置") { capsuleScalePct.wrappedValue = CapsuleScale.defaultPct }
+                .accessibilityLabel("重置外部胶囊尺寸")
+                .foregroundStyle(Color.accentColor)
+        }
+        .labelStyle(.iconOnly)
+        .buttonStyle(.plain)
+        .frame(height: 18)
     }
 
     private var intervalSection: some View {

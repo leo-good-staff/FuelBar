@@ -257,7 +257,7 @@ struct PeriodColorsTests {
         func visibleLabels() -> [String] {
             let nodes = (host.accessibilityChildren() ?? []).map { $0 as AnyObject }
             return nodes.compactMap { $0.accessibilityLabel?() }
-                + nodes.compactMap { $0.accessibilityValue?() as String? }
+                + nodes.filter { $0.accessibilityRole?() == .staticText }.compactMap { $0.accessibilityValue?() as String? }
         }
         func subset(_ count: Int) -> Meta {
             Meta(id: "fixture", displayName: "样例", channelIDs: channels.prefix(count).map(\.id),
