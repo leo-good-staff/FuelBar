@@ -60,6 +60,33 @@ enum AccountOperationError: LocalizedError, Equatable {
     }
 }
 
+extension AccountDirectory {
+    var identityHints: [AccountIdentityHint] {
+        members.map {
+            AccountIdentityHint(
+                id: $0.id,
+                alias: $0.name.alias,
+                email: $0.email,
+                organization: $0.name.organization,
+                isDefault: $0.is_default == true,
+                removed: $0.removed
+            )
+        }
+    }
+}
+
+extension AOSnapshot {
+    func applyingAccountDirectories(_ directories: [String: AccountDirectory]) -> AOSnapshot {
+        applyingAccountHints(directories.mapValues(\.identityHints))
+    }
+}
+
+extension AOPoolsPayload {
+    func applyingAccountDirectories(_ directories: [String: AccountDirectory]) -> AOPoolsPayload {
+        applyingAccountHints(directories.mapValues(\.identityHints))
+    }
+}
+
 /// Prefer the standalone snapshot. The bridge is optional and only owns routing in v2.
 final class DataLoader: ObservableObject {
     // Clearing a revoked snapshot must not re-enable legacy fallback on the next poll.
@@ -70,15 +97,21 @@ final class DataLoader: ObservableObject {
                 lastSnapshotHadAccounts = widget.channels.contains {
                     !$0.accounts.isEmpty || $0.accountIssue != nil || $0.selectedKey != nil
                 }
-                if needsDirectoryRefresh(widget, previous: oldValue) {
-                    Task(priority: .utility) { @MainActor in
+                let refreshActive = needsDirectoryRefresh(widget, previous: oldValue)
+                Task(priority: .utility) { @MainActor in
+                    if refreshActive {
                         _ = await self.accountDirectories(for: self.activeAccountProviders)
                     }
+                    self.prewarmRoutingDirectoriesIfNeeded(ao: self.ao, pools: self.pools)
                 }
             } else {
                 pendingAccountReads.values.forEach { $0.cancel() }
                 pendingAccountReads.removeAll()
                 cachedAccountDirectories.removeAll()
+                routingPrewarmAttempted.removeAll()
+                Task { @MainActor [weak self] in
+                    self?.reprojectRouting()
+                }
             }
         }
     }
@@ -106,6 +139,7 @@ final class DataLoader: ObservableObject {
     @Published private(set) var updatingAccount: String?
     @Published private(set) var cachedAccountDirectories: [String: AccountDirectory] = [:]
     private var pendingAccountReads: [String: Task<AccountDirectory, Error>] = [:]
+    private var routingPrewarmAttempted: Set<String> = []
     @Published private var accountErrors: [String: [String: String]] = [:]
     func accountError(channel: String, key: String) -> String? {
         accountErrors[channel]?[key]
@@ -666,8 +700,89 @@ final class DataLoader: ObservableObject {
         if afterWrite {
             pendingAccountReads.removeValue(forKey: directory.providerID)?.cancel()
         }
+        routingPrewarmAttempted.remove(directory.providerID)
         if cachedAccountDirectories[directory.providerID] != directory {
             cachedAccountDirectories[directory.providerID] = directory
+            reprojectRouting()
+        }
+    }
+
+    @MainActor private func reprojectRouting() {
+        if let ao {
+            let projected = ao.applyingAccountDirectories(cachedAccountDirectories)
+            if self.ao != projected { self.ao = projected }
+        }
+        if let pools {
+            let projected = pools.applyingAccountDirectories(cachedAccountDirectories)
+            if self.pools != projected { self.pools = projected }
+        }
+    }
+
+    static func routingDirectoryProviders(
+        widget: WidgetSnapshot?,
+        ao: AOSnapshot?,
+        pools: AOPoolsPayload?
+    ) -> [String] {
+        var needed = Set<String>()
+        func consider(channel: String?, provider: String? = nil) {
+            guard let id = AOSnapshotParser.directoryProviderID(channel: channel, provider: provider) else { return }
+            needed.insert(id)
+        }
+        for channel in widget?.channels ?? [] {
+            consider(channel: channel.id)
+        }
+        if let ao {
+            for list in [ao.candidates] + ao.rotationRoles.values.map(\.candidates) {
+                var keysByChannel: [String: Set<String>] = [:]
+                for candidate in list {
+                    let ch = candidate.channel ?? candidate.provider
+                    if let key = AccountText.key(candidate.resolvedAccount) ?? AccountText.key(candidate.quotaAccountKey),
+                       key != "default" {
+                        keysByChannel[ch, default: []].insert(key)
+                    }
+                }
+                for candidate in list {
+                    let ch = candidate.channel ?? candidate.provider
+                    if candidate.quotaAccountKey != nil
+                        || candidate.accountLabel != nil
+                        || (keysByChannel[ch]?.count ?? 0) >= 2 {
+                        consider(channel: candidate.channel, provider: candidate.provider)
+                    }
+                }
+            }
+        }
+        if let pools {
+            for (channel, accounts) in pools.channelAccounts ?? [:] {
+                if accounts.count >= 2 || accounts.contains(where: { $0.quotaAccountKey != nil }) {
+                    consider(channel: channel)
+                }
+            }
+            for rows in pools.roles.values {
+                for row in rows where row.quotaAccountKey != nil || (row.account != nil && row.account != "default") {
+                    consider(channel: row.channel)
+                }
+            }
+        }
+        return ["codex", "antigravity"].filter { needed.contains($0) }
+    }
+
+    @MainActor private func prewarmRoutingDirectoriesIfNeeded(ao: AOSnapshot?, pools: AOPoolsPayload?) {
+        guard FileManager.default.isExecutableFile(atPath: accountTool) else { return }
+        let targetIDs = Self.routingDirectoryProviders(widget: widget, ao: ao, pools: pools).filter { providerID in
+            cachedAccountDirectories[providerID] == nil &&
+            pendingAccountReads[providerID] == nil &&
+            !routingPrewarmAttempted.contains(providerID)
+        }
+        guard !targetIDs.isEmpty else { return }
+        routingPrewarmAttempted.formUnion(targetIDs)
+        let providers = targetIDs.map { id in
+            activeProviderRegistry.first(where: { $0.id == id })
+                ?? DaemonProviderMeta(id: id, displayName: id.capitalized, channelIDs: [id],
+                                      defaultLane: "fast", defaultTimeout: 15, defaultRetries: 0, detected: true)
+        }
+        Task(priority: .utility) { @MainActor [weak self] in
+            guard let self else { return }
+            _ = await self.accountDirectories(for: providers)
         }
     }
 
@@ -909,7 +1024,11 @@ final class DataLoader: ObservableObject {
     @MainActor func loadPools() async {
         let generation = poolGeneration
         let loaded = await fetchPools(poolsURL)
-        if generation == poolGeneration { pools = loaded }
+        if generation == poolGeneration {
+            let projected = loaded.map { $0.applyingAccountDirectories(cachedAccountDirectories) }
+            pools = projected
+            prewarmRoutingDirectoriesIfNeeded(ao: ao, pools: projected)
+        }
     }
 
     private func fetchPools(_ url: URL) async -> AOPoolsPayload? {
@@ -983,7 +1102,9 @@ final class DataLoader: ObservableObject {
                 return "未确认保存结果，请刷新后检查"
             }
             poolGeneration += 1
-            self.pools = updated
+            let projected = updated.applyingAccountDirectories(cachedAccountDirectories)
+            self.pools = projected
+            prewarmRoutingDirectoriesIfNeeded(ao: self.ao, pools: projected)
             loadAOSnapshot()
             return nil
         } catch {
@@ -1029,7 +1150,9 @@ final class DataLoader: ObservableObject {
                 let obj = try JSONSerialization.jsonObject(with: data)
                 guard let root = obj as? [String: Any] else { throw URLError(.cannotParseResponse) }
                 let parsed = AOSnapshotParser.parse(root)
-                self.ao = parsed
+                let projected = parsed.applyingAccountDirectories(self.cachedAccountDirectories)
+                self.ao = projected
+                self.prewarmRoutingDirectoriesIfNeeded(ao: projected, pools: self.pools)
                 self.recordAOResult(success: true)
                 await self.loadPools()
                 if self.widget?.autoRefreshEnabled == nil && !self.togglingAutoRefresh {

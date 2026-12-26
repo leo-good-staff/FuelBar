@@ -20,13 +20,9 @@ struct OverviewAccount {
             ? members.first : members.first { $0.id == snapshotName?.key }
         count = accounts.count
         index = selected
-        func readable(_ value: String?) -> String? {
-            guard let value, !value.lowercased().hasPrefix("acc_") else { return nil }
-            return value
-        }
-        alias = readable(member?.name.alias) ?? readable(snapshotName?.alias)
-        email = readable(member?.email)
-        organization = readable(member?.name.organization) ?? readable(snapshotName?.organization)
+        alias = AccountText.readable(member?.name.alias) ?? AccountText.readable(snapshotName?.alias)
+        email = AccountText.readable(member?.email)
+        organization = AccountText.readable(member?.name.organization) ?? AccountText.readable(snapshotName?.organization)
     }
 
     var menuLabel: String {
@@ -34,15 +30,10 @@ struct OverviewAccount {
     }
 
     func compactAccountLabel(maxPrefix: Int) -> String? {
-        func shortened(_ text: String) -> String {
-            text.count > maxPrefix ? String(text.prefix(maxPrefix)) + "..." : text
+        if let label = AccountText.compactLabel(alias: alias, email: email,
+                                                organization: organization, maxPrefix: maxPrefix) {
+            return label
         }
-        if let alias { return shortened(alias) }
-        if let email {
-            let local = email.prefix { $0 != "@" }
-            return local.count < email.count ? String(local.prefix(maxPrefix)) + "..." : shortened(email)
-        }
-        if let organization { return shortened(organization) }
         guard count > 1, let index else { return nil }
         return "账号\(index + 1)"
     }

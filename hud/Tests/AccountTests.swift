@@ -83,6 +83,7 @@ struct AccountTests {
     static func main() async throws {
         NSApplication.shared.setActivationPolicy(.prohibited)
         candidateAccountLabelRegressions()
+        try routingReadableAccountLabelRegressions()
         try overviewLabels()
         let identityFailures = existingAccountRows()
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -97,6 +98,8 @@ struct AccountTests {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [AccountFixture.self]
         try await directoryUpdates(in: dir.appendingPathComponent("updates"), session: URLSession(configuration: config))
+        try await routingPrewarmRegressions(in: dir.appendingPathComponent("routing-prewarm"),
+                                            session: URLSession(configuration: config))
         try await accountPresentation(in: dir.appendingPathComponent("presentation"),
                                       session: URLSession(configuration: config))
         let revokedFailures = try await revokedSnapshots(in: dir, session: URLSession(configuration: config))
@@ -273,6 +276,7 @@ struct AccountTests {
             (account([first, second], key: "acc_a"), "账号1"),
             (account([first, second]), "账号2"),
             (account([first, second], [["account_key": "acc_b", "alias": "acc_b"]]), "账号2"),
+            (account([first, second], [["account_key": "acc_b", "alias": "aoa_alpha1", "org_name": "AOA_org99"]]), "账号2"),
             (account([second], [first]), nil), (account([], [first, named]), nil), (account([]), nil)
         ]
         for (item, expected) in cases {
@@ -802,7 +806,10 @@ struct AccountTests {
         let candidates = ["acc_b","acc_c"].map { ["model":"sol","resolved_account":$0,"account_alias":"研发",
                                                    "org_name":"东区","candidate_key":"ao-codex|sol|" + $0] }
         let routing = AOSnapshotParser.parse(["rotation":["candidates":candidates]])
-        check(Set(routing.candidates.compactMap(\.accountLabel)).count == 2, "candidate names")
+        let candidateLabels = routing.candidates.compactMap(\.accountLabel)
+        check(Set(candidateLabels) == ["研发 · 账号1", "研发 · 账号2"] &&
+              candidateLabels.allSatisfy { !$0.lowercased().contains("acc_") && !$0.lowercased().contains("aoa_") },
+              "candidate names")
         try FileManager.default.removeItem(at: file)
         try FileManager.default.createDirectory(at: file, withIntermediateDirectories: false)
         check(card([b,c]).minRemaining == nil, "unreadable choice")
@@ -816,8 +823,8 @@ struct AccountTests {
         let duplicateNames = try JSONDecoder().decode(AOPoolsPayload.self, from: Data(twins.utf8))
         let options = duplicateNames.channelAccounts!["ao-agy"]!
         check(options.map { $0.title(provider:"agy-gemini", among: options) } ==
-              ["研发 · 东区 · acc_a · 0%", "研发 · 东区 · acc_b · 0%"], "equal quota menu")
-        check(duplicateNames.bindingLabel(duplicateNames.roles["worker"]![1]) == "固定 研发 · 东区 · acc_a",
+              ["研发 · 账号1 · 0%", "研发 · 账号2 · 0%"], "equal quota menu")
+        check(duplicateNames.bindingLabel(duplicateNames.roles["worker"]![1]) == "固定 研发 · 账号1",
               "fixed summary")
         let revision = Array(repeating:"abc01234", count:8).joined(separator:"-")
         let modern = poolsJSON.replacingOccurrences(of: "rev1", with: revision)
@@ -893,24 +900,232 @@ struct AccountTests {
         precondition(parse([aliased])[0].accountLabel == "个人", "alias remains visible")
         var organized = automatic
         organized["org_name"] = "工作室"
-        precondition(parse([organized])[0].accountLabel == "aoa_000000000001 · 工作室",
-                     "organization remains visible")
+        precondition(parse([organized])[0].accountLabel == "工作室",
+                     "organization remains visible without raw key")
 
         var strict = automatic
         strict["binding_mode"] = "strict"
-        precondition(parse([strict])[0].accountLabel == "aoa_000000000001",
-                     "strict binding remains visible")
+        precondition(parse([strict])[0].accountLabel == "账号1",
+                     "strict binding hides raw key")
         var fixed = automatic
         fixed["account"] = "aoa_000000000001"
-        precondition(parse([fixed])[0].accountLabel == "aoa_000000000001",
-                     "fixed account remains visible")
+        precondition(parse([fixed])[0].accountLabel == "账号1",
+                     "fixed account hides raw key")
 
         var second = automatic
         second["model"] = "gpt-6.3-neon"
         second["resolved_account"] = "aoa_000000000002"
         let multiple = parse([automatic, second])
-        precondition(Set(multiple.compactMap(\.accountLabel)) == ["aoa_000000000001", "aoa_000000000002"],
-                     "multiple accounts remain distinguishable")
+        precondition(multiple.compactMap(\.accountLabel) == ["账号1", "账号2"],
+                     "multiple accounts remain distinguishable without raw keys")
+    }
+
+    static func routingReadableAccountLabelRegressions() throws {
+        typealias Row = [String: Any]
+        let agyDirectoryData = try JSONSerialization.data(withJSONObject: [
+            "provider_id": "antigravity",
+            "accounts": [
+                ["account_key": "acc_alpha1", "email": "alpha.dev99@example.com"],
+                ["account_key": "acc_beta2", "email": "beta.work88@example.com"],
+            ],
+        ])
+        let agyDirectory = try JSONDecoder().decode(AccountDirectory.self, from: agyDirectoryData)
+        let codexDirectoryData = try JSONSerialization.data(withJSONObject: [
+            "provider_id": "codex",
+            "accounts": [
+                ["account_key": "acc_codex1", "alias": "主工作号abcdefgh", "email": "usr10042@example.com"],
+                ["account_key": "acc_codex2", "email": "usr10043@example.com"],
+            ],
+        ])
+        let codexDirectory = try JSONDecoder().decode(AccountDirectory.self, from: codexDirectoryData)
+        let singleCodexData = try JSONSerialization.data(withJSONObject: [
+            "provider_id": "codex",
+            "accounts": [
+                ["account_key": "acc_codex1", "email": "usr10042@example.com"],
+            ],
+        ])
+        let singleCodexDirectory = try JSONDecoder().decode(AccountDirectory.self, from: singleCodexData)
+
+        let rawRows: [Row] = [
+            ["model": "gemini-helium-xhigh", "provider": "agy-gemini", "channel": "ao-agy",
+             "account": "default", "resolved_account": "aoa_alpha1", "quota_account_key": "acc_alpha1",
+             "account_alias": "AOA_alpha1", "binding_mode": "auto"],
+            ["model": "gemini-helium-xhigh", "provider": "agy-gemini", "channel": "ao-agy",
+             "account": "default", "resolved_account": "aoa_beta2", "quota_account_key": "acc_beta2",
+             "org_name": "ACC_beta2", "binding_mode": "auto"],
+            ["model": "gpt-6.3-astra", "provider": "codex", "channel": "ao-codex",
+             "account": "default", "resolved_account": "aoa_cx1", "quota_account_key": "acc_codex1",
+             "binding_mode": "auto"],
+            ["model": "gpt-6.3-astra", "provider": "codex", "channel": "ao-codex",
+             "account": "default", "resolved_account": "aoa_cx2", "quota_account_key": "acc_codex2",
+             "binding_mode": "auto"],
+            ["model": "k3.1-pro", "provider": "kimi-code", "channel": "ao-kimi",
+             "account": "default", "resolved_account": "aoa_kimi1", "binding_mode": "auto"],
+        ]
+        let parsed = AOSnapshotParser.parse([
+            "rotation": ["candidates": rawRows],
+            "rotation_roles": ["worker": ["role": "worker", "state": "ok", "candidates": rawRows]],
+        ])
+        precondition(parsed.candidates.map(\.accountLabel) == ["账号1", "账号2", "账号1", "账号2", nil],
+                     "fallback labels before directory loads must hide internal keys")
+        precondition(parsed.candidates[0].resolvedAccount == "aoa_alpha1" &&
+                     parsed.candidates[0].quotaAccountKey == "acc_alpha1",
+                     "candidate stores resolvedAccount and quotaAccountKey")
+
+        let projected = parsed.applyingAccountDirectories([
+            "antigravity": agyDirectory,
+            "codex": codexDirectory,
+        ])
+        let expected = ["alpha.de...", "beta.wor...", "主工作号abcd...", "usr10043...", nil]
+        precondition(projected.candidates.map(\.accountLabel) == expected,
+                     "projected rotation candidates got \(projected.candidates.map(\.accountLabel))")
+        precondition(projected.pool(for: "worker")?.candidates.map(\.accountLabel) == expected,
+                     "projected role pool candidates must match")
+
+        // Unpaired candidates without quota_account_key must never guess an email even when directory exists.
+        let unpairedRows: [Row] = [
+            ["model": "gemini-helium-xhigh", "provider": "agy-gemini", "channel": "ao-agy",
+             "account": "default", "resolved_account": "aoa_alpha1", "binding_mode": "auto"],
+            ["model": "gemini-helium-xhigh", "provider": "agy-gemini", "channel": "ao-agy",
+             "account": "default", "resolved_account": "aoa_beta2", "binding_mode": "auto"],
+        ]
+        let unpaired = AOSnapshotParser.parse(["rotation": ["candidates": unpairedRows]])
+            .applyingAccountDirectories(["antigravity": agyDirectory])
+        precondition(unpaired.candidates.map(\.accountLabel) == ["账号1", "账号2"],
+                     "unpaired candidates must not guess directory email")
+
+        // Single automatic candidate hides label even when matched to a single-member directory.
+        let singleCodex = AOSnapshotParser.parse(["rotation": ["candidates": [
+            ["model": "gpt-6.3-astra", "provider": "codex", "channel": "ao-codex",
+             "account": "default", "resolved_account": "aoa_cx1", "quota_account_key": "acc_codex1",
+             "binding_mode": "auto"],
+        ]]]).applyingAccountDirectories(["codex": singleCodexDirectory])
+        precondition(singleCodex.candidates[0].accountLabel == nil,
+                     "single-member directory must not add redundant account label")
+
+        // Single candidate matched to a multi-member directory stays readable.
+        let singleInMultiDir = AOSnapshotParser.parse(["rotation": ["candidates": [
+            ["model": "gemini-helium-xhigh", "provider": "agy-gemini", "channel": "ao-agy",
+             "account": "default", "resolved_account": "aoa_alpha1", "quota_account_key": "acc_alpha1",
+             "binding_mode": "auto"],
+        ]]]).applyingAccountDirectories(["antigravity": agyDirectory])
+        precondition(singleInMultiDir.candidates[0].accountLabel == "alpha.de...",
+                     "single candidate matching multi-member directory shows compact email prefix")
+
+        // Pools payload: channel_accounts + role entry with optional quota_account_key.
+        let poolJSON = #"""
+        {"ok":true,"revision":"rev1","pools_path":"/fixture/one",
+         "channels":[{"channel":"ao-agy","models":["gemini-helium-xhigh"]}],
+         "roles":{"worker":[
+           {"index":0,"channel":"ao-agy","model":"gemini-helium-xhigh","account":"aoa_alpha1",
+            "quota_account_key":"acc_alpha1","weight":1,"enabled":true,"fast":false,
+            "effort_mode":"none","allowed_efforts":[],"supports_fast":false,"effort_hint":""},
+           {"index":1,"channel":"ao-agy","model":"gemini-helium-xhigh","account":"aoa_orphan9",
+            "quota_account_key":"acc_beta2","weight":1,"enabled":true,"fast":false,
+            "effort_mode":"none","allowed_efforts":[],"supports_fast":false,"effort_hint":""}
+         ]},
+         "model_capabilities":{"ao-agy":{"gemini-helium-xhigh":{
+           "quota_provider":"agy-gemini","effort_mode":"none","allowed_efforts":[],"supports_fast":false,"effort_hint":""}}},
+         "channel_accounts":{"ao-agy":[
+           {"account_key":"aoa_alpha1","quota_account_key":"acc_alpha1","is_default":true,
+            "alias":"aoa_alpha1","exec_scope":"native_selectable","runtime_lock_basis":"platform_native_lock",
+            "runtime_lock_verified":true,"exec_verified":true,
+            "buckets":{"agy-gemini":{"remaining_pct":65,"status":"measured"}}},
+           {"account_key":"aoa_beta2","is_default":false,
+            "exec_scope":"native_selectable","runtime_lock_basis":"platform_native_lock",
+            "runtime_lock_verified":true,"exec_verified":true,
+            "buckets":{"agy-gemini":{"remaining_pct":40,"status":"measured"}}}
+         ]}}
+        """#
+        let rawPools = try JSONDecoder().decode(AOPoolsPayload.self, from: Data(poolJSON.utf8))
+        let rawOptions = rawPools.channelAccounts!["ao-agy"]!
+        precondition(rawOptions.map { $0.title(provider: "agy-gemini", among: rawOptions) } ==
+                     ["账号1 · 65%", "账号2 · 40%"],
+                     "unprojected pools must use deterministic slot labels")
+        precondition(rawPools.bindingLabel(rawPools.roles["worker"]![0]) == "固定 账号1" &&
+                     rawPools.bindingLabel(rawPools.roles["worker"]![1]) == "固定 账号3",
+                     "unprojected pool bindings must hide raw keys")
+
+        let projectedPools = rawPools.applyingAccountDirectories(["antigravity": agyDirectory])
+        let projectedOptions = projectedPools.channelAccounts!["ao-agy"]!
+        precondition(projectedOptions.map { $0.title(provider: "agy-gemini", among: projectedOptions) } ==
+                     ["alpha.de... · 65%", "账号2 · 40%"],
+                     "only quota_account_key-matched pool option gets email prefix")
+        precondition(projectedPools.bindingLabel(projectedPools.roles["worker"]![0]) == "固定 alpha.de..." &&
+                     projectedPools.bindingLabel(projectedPools.roles["worker"]![1]) == "固定 beta.wor...",
+                     "pool role bindings resolve matched directory emails")
+        precondition(projectedOptions[0].quotaAccountKey == "acc_alpha1" &&
+                     projectedOptions[1].quotaAccountKey == nil,
+                     "pool account parses optional quota_account_key")
+    }
+
+    static func routingPrewarmRegressions(in dir: URL, session: URLSession) async throws {
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let tool = dir.appendingPathComponent("daemon")
+        let script = #"""
+        #!/bin/sh
+        if [ "$1 $2 $3 $4" = "accounts list --provider antigravity" ]; then
+          echo '{"provider_id":"antigravity","accounts":[{"account_key":"acc_alpha1","email":"alpha.dev99@example.com"},{"account_key":"acc_beta2","email":"beta.work88@example.com"}]}'
+          exit 0
+        fi
+        exit 2
+        """#
+        try Data(script.utf8).write(to: tool)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: tool.path)
+
+        let savedPreview = AccountFixture.preview
+        let savedPayload = AccountFixture.payload
+        defer {
+            AccountFixture.preview = savedPreview
+            AccountFixture.payload = savedPayload
+        }
+        AccountFixture.preview = #"""
+        {"rotation":{"role":"worker","state":"ok","candidates":[
+          {"model":"gemini-helium-xhigh","provider":"agy-gemini","channel":"ao-agy",
+           "account":"default","resolved_account":"aoa_alpha1","quota_account_key":"acc_alpha1","binding_mode":"auto"},
+          {"model":"gemini-helium-xhigh","provider":"agy-gemini","channel":"ao-agy",
+           "account":"default","resolved_account":"aoa_beta2","quota_account_key":"acc_beta2","binding_mode":"auto"}
+        ]}}
+        """#
+        AccountFixture.payload = #"""
+        {"ok":true,"revision":"rev-prewarm","pools_path":"/fixture/prewarm",
+         "channels":[{"channel":"ao-agy","models":["gemini-helium-xhigh"]}],
+         "roles":{"worker":[
+           {"index":0,"channel":"ao-agy","model":"gemini-helium-xhigh","account":"aoa_alpha1",
+            "quota_account_key":"acc_alpha1","weight":1,"enabled":true,"fast":false,
+            "effort_mode":"none","allowed_efforts":[],"supports_fast":false,"effort_hint":""}
+         ]},
+         "model_capabilities":{"ao-agy":{"gemini-helium-xhigh":{
+           "quota_provider":"agy-gemini","effort_mode":"none","allowed_efforts":[],"supports_fast":false,"effort_hint":""}}},
+         "channel_accounts":{"ao-agy":[
+           {"account_key":"aoa_alpha1","quota_account_key":"acc_alpha1","is_default":true,
+            "exec_scope":"native_selectable","runtime_lock_basis":"platform_native_lock",
+            "runtime_lock_verified":true,"exec_verified":true,
+            "buckets":{"agy-gemini":{"remaining_pct":70,"status":"measured"}}},
+           {"account_key":"aoa_beta2","quota_account_key":"acc_beta2","is_default":false,
+            "exec_scope":"native_selectable","runtime_lock_basis":"platform_native_lock",
+            "runtime_lock_verified":true,"exec_verified":true,
+            "buckets":{"agy-gemini":{"remaining_pct":35,"status":"measured"}}}
+         ]}}
+        """#
+        let loader = DataLoader(quotaURL: dir.appendingPathComponent("missing-quota.json"),
+                                manualSnapshotURL: dir.appendingPathComponent("missing-manual"),
+                                pacingConfigURL: dir.appendingPathComponent("missing-pacing.json"),
+                                injectedSession: session, accountTool: tool.path)
+        defer { loader.stop() }
+        loader.loadAOSnapshot()
+        for _ in 0..<150 {
+            let aoLabels = loader.ao?.candidates.compactMap(\.accountLabel) ?? []
+            let poolOptions = loader.pools?.channelAccounts?["ao-agy"] ?? []
+            let poolTitles = poolOptions.map { $0.title(provider: "agy-gemini", among: poolOptions) }
+            if aoLabels == ["alpha.de...", "beta.wor..."] &&
+               poolTitles == ["alpha.de... · 70%", "beta.wor... · 35%"] &&
+               loader.pools?.bindingLabel(loader.pools!.roles["worker"]![0]) == "固定 alpha.de..." {
+                return
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        fatalError("FAIL expected AO routing prewarm and reprojection, got ao=\(String(describing: loader.ao?.candidates.map(\.accountLabel))) pools=\(String(describing: loader.pools?.channelAccounts?["ao-agy"]?.map { $0.title(provider: "agy-gemini", among: loader.pools!.channelAccounts!["ao-agy"]!) }))")
     }
 
     static func refreshTimeoutRegressions(dir: URL, loader: DataLoader) async throws {

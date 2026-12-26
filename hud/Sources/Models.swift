@@ -90,6 +90,39 @@ enum AccountText {
         return s
     }
 
+    /// Internal synthetic identifiers must never be rendered as user-facing names.
+    static func isInternalKey(_ value: String) -> Bool {
+        let lowered = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lowered.hasPrefix("acc_") || lowered.hasPrefix("aoa_")
+    }
+
+    static func readable(_ raw: String?) -> String? {
+        guard let value = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !value.isEmpty,
+              !isInternalKey(value) else { return nil }
+        return value
+    }
+
+    /// Compact account prefix matching Overview outer cards:
+    /// alias -> email local-part prefix -> organization.
+    static func compactLabel(
+        alias: String?,
+        email: String?,
+        organization: String?,
+        maxPrefix: Int = 8
+    ) -> String? {
+        func shortened(_ text: String) -> String {
+            text.count > maxPrefix ? String(text.prefix(maxPrefix)) + "..." : text
+        }
+        if let alias = readable(alias) { return shortened(alias) }
+        if let email = readable(email) {
+            let local = email.prefix { $0 != "@" }
+            return local.count < email.count ? String(local.prefix(maxPrefix)) + "..." : shortened(email)
+        }
+        if let organization = readable(organization) { return shortened(organization) }
+        return nil
+    }
+
     /// Human-readable origin of an account directory or local credential store.
     static func source(_ raw: Any?) -> String? {
         guard let s = DaemonProviderMeta.text(raw, limit: 80),
@@ -100,6 +133,15 @@ enum AccountText {
     }
 }
 
+struct AccountIdentityHint: Equatable {
+    let id: String
+    let alias: String?
+    let email: String?
+    let organization: String?
+    let isDefault: Bool
+    let removed: Bool
+}
+
 struct AccountName: Equatable {
     let key: String
     let alias: String?
@@ -107,8 +149,8 @@ struct AccountName: Equatable {
 
     init(_ key: String, alias: Any?, organization: Any?) {
         self.key = AccountText.key(key) ?? "无效账号"
-        self.alias = AccountText.safe(alias)
-        self.organization = AccountText.safe(organization)
+        self.alias = AccountText.readable(AccountText.safe(alias))
+        self.organization = AccountText.readable(AccountText.safe(organization))
     }
 
     private var title: String {
@@ -398,6 +440,12 @@ struct CandidatePacing: Equatable {
 
 struct AOCandidate: Equatable, Identifiable {
     var candidateKey: String?
+    var resolvedAccount: String?
+    var quotaAccountKey: String?
+    var account: String?
+    var bindingMode: String?
+    var accountAlias: String?
+    var orgName: String?
     var accountLabel: String?
     var id: String { candidateKey ?? model }
     let model: String
@@ -522,6 +570,36 @@ struct AOSnapshot: Equatable {
 
     func pool(for role: String) -> RoleRotationPool? {
         rotationRoles[role]
+    }
+
+    func applyingAccountHints(_ hints: [String: [AccountIdentityHint]]) -> AOSnapshot {
+        let updatedCandidates = AOSnapshotParser.resolveCandidateLabels(candidates, hints: hints)
+        var updatedRoles: [String: RoleRotationPool] = [:]
+        for (role, pool) in rotationRoles {
+            updatedRoles[role] = RoleRotationPool(
+                role: pool.role,
+                state: pool.state,
+                candidates: AOSnapshotParser.resolveCandidateLabels(pool.candidates, hints: hints),
+                previewModels: pool.previewModels,
+                omittedCount: pool.omittedCount
+            )
+        }
+        return AOSnapshot(
+            nextModel: nextModel,
+            nextModelRemaining: nextModelRemaining,
+            watchdogState: watchdogState,
+            codexAlignment: codexAlignment,
+            alerts: alerts,
+            channelAlerts: channelAlerts,
+            autoRefreshEnabled: autoRefreshEnabled,
+            bailianCredits: bailianCredits,
+            kimiMonthlyResetAt: kimiMonthlyResetAt,
+            candidates: updatedCandidates,
+            previewModels: previewModels,
+            nextBoostPreview: nextBoostPreview,
+            rotationRoles: updatedRoles,
+            agyWeeklyFallback: agyWeeklyFallback
+        )
     }
 }
 
@@ -1367,34 +1445,205 @@ enum AOSnapshotParser {
         )
     }
 
-    private static func parseCandidates(_ value: Any?) -> [AOCandidate] {
-        let rows = (value as? [Any] ?? []).compactMap { $0 as? [String: Any] }
-        let names = rows.map { row -> AccountName? in
-            guard let key = AccountText.key(row["resolved_account"]), key != "default" else { return nil }
-            return AccountName(key, alias: row["account_alias"], organization: row["org_name"])
+    static func directoryProviderID(channel: String?, provider: String? = nil) -> String? {
+        for raw in [channel, provider] {
+            guard let key = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                  !key.isEmpty else { continue }
+            switch key {
+            case "ao-codex", "codex":
+                return "codex"
+            case "ao-agy", "agy-gemini", "agy-claude", "antigravity":
+                return "antigravity"
+            default:
+                continue
+            }
         }
-        let peers = names.compactMap { $0 }
-        var accountKeysByChannel: [String: Set<String>] = [:]
-        for (row, name) in zip(rows, names) {
-            guard let name else { continue }
-            let channel = text(row["channel"]) ?? text(row["provider"]) ?? ""
-            accountKeysByChannel[channel, default: []].insert(name.key)
+        return nil
+    }
+
+    fileprivate static func matchedHint(
+        quotaAccountKey: String?,
+        channel: String?,
+        provider: String? = nil,
+        hints: [String: [AccountIdentityHint]]
+    ) -> AccountIdentityHint? {
+        guard let quotaKey = AccountText.key(quotaAccountKey),
+              let providerID = directoryProviderID(channel: channel, provider: provider),
+              let members = hints[providerID] else { return nil }
+        return members.first { !$0.removed && $0.id == quotaKey }
+    }
+
+    fileprivate static func orderedDistinctKeys(_ entries: [(key: String, isDefault: Bool)]) -> [String] {
+        var defaultKeys: [String] = []
+        var otherKeys: [String] = []
+        var seen = Set<String>()
+        for entry in entries where entry.isDefault {
+            if seen.insert(entry.key).inserted { defaultKeys.append(entry.key) }
         }
-        return zip(rows, names).compactMap { row, name in
-            guard var candidate = parseCandidate(row) else { return nil }
-            if let name {
-                let channel = text(row["channel"]) ?? text(row["provider"]) ?? ""
-                let hasDisplayName = name.alias != nil || name.organization != nil
-                let isExplicitlyBound = text(row["binding_mode"]) == "strict"
-                    || (text(row["account"]).map { $0 != "default" } ?? false)
-                let needsDistinction = (accountKeysByChannel[channel]?.count ?? 0) >= 2
-                candidate.accountLabel = hasDisplayName || isExplicitlyBound || needsDistinction
-                    ? name.label(among: peers) : nil
+        for entry in entries where !entry.isDefault {
+            if seen.insert(entry.key).inserted { otherKeys.append(entry.key) }
+        }
+        return defaultKeys + otherKeys
+    }
+
+    fileprivate struct DisplayIdentity {
+        let key: String
+        let base: String?
+        let emailCompact: String?
+        let orgCompact: String?
+        let slot: Int
+    }
+
+    fileprivate static func disambiguatedLabels(for items: [DisplayIdentity]) -> [String] {
+        var keysByBase: [String: Set<String>] = [:]
+        var emailsByBase: [String: [String: String]] = [:]
+        var orgsByBase: [String: [String: String]] = [:]
+        for item in items {
+            guard let base = item.base else { continue }
+            keysByBase[base, default: []].insert(item.key)
+            if let email = item.emailCompact, email != base {
+                emailsByBase[base, default: [:]][item.key] = email
+            }
+            if let org = item.orgCompact, org != base {
+                orgsByBase[base, default: [:]][item.key] = org
+            }
+        }
+        func uniqueValue(_ value: String?, in map: [String: String]?) -> String? {
+            guard let value, let map else { return nil }
+            let matches = map.values.filter { $0 == value }.count
+            return matches == 1 ? value : nil
+        }
+        return items.map { item in
+            let fallback = "账号\(item.slot)"
+            guard let base = item.base else { return fallback }
+            guard (keysByBase[base]?.count ?? 0) > 1 else {
+                return AccountText.isInternalKey(base) ? fallback : base
+            }
+            let suffix = uniqueValue(item.emailCompact, in: emailsByBase[base])
+                ?? uniqueValue(item.orgCompact, in: orgsByBase[base])
+                ?? fallback
+            let label = "\(base) · \(suffix)"
+            return AccountText.isInternalKey(label) ? fallback : label
+        }
+    }
+
+    private static func nonDefaultKey(_ value: String?) -> String? {
+        guard let key = AccountText.key(value), key != "default" else { return nil }
+        return key
+    }
+
+    private static func candidateIdentityKey(_ candidate: AOCandidate) -> String? {
+        nonDefaultKey(candidate.resolvedAccount)
+            ?? nonDefaultKey(candidate.quotaAccountKey)
+            ?? nonDefaultKey(candidate.account)
+    }
+
+    private static func candidateChannelKey(_ candidate: AOCandidate) -> String {
+        text(candidate.channel) ?? text(candidate.provider) ?? ""
+    }
+
+    static func resolveCandidateLabels(
+        _ candidates: [AOCandidate],
+        hints: [String: [AccountIdentityHint]] = [:]
+    ) -> [AOCandidate] {
+        struct ResolvedMeta {
+            let channelKey: String
+            let identityKey: String?
+            let member: AccountIdentityHint?
+            let alias: String?
+            let email: String?
+            let organization: String?
+            let base: String?
+            let hasMultiDirectory: Bool
+            let isExplicitlyBound: Bool
+        }
+        let metadata = candidates.map { candidate -> ResolvedMeta in
+            let channelKey = candidateChannelKey(candidate)
+            let identityKey = candidateIdentityKey(candidate)
+            let providerID = directoryProviderID(channel: candidate.channel, provider: candidate.provider)
+            let member = matchedHint(quotaAccountKey: candidate.quotaAccountKey,
+                                     channel: candidate.channel,
+                                     provider: candidate.provider,
+                                     hints: hints)
+            let alias = AccountText.readable(candidate.accountAlias) ?? AccountText.readable(member?.alias)
+            let email = AccountText.readable(member?.email)
+            let organization = AccountText.readable(candidate.orgName) ?? AccountText.readable(member?.organization)
+            let base = AccountText.compactLabel(alias: alias, email: email,
+                                                organization: organization, maxPrefix: 8)
+            let hasMultiDirectory = providerID.map { (hints[$0]?.filter { !$0.removed }.count ?? 0) >= 2 } ?? false
+            let isExplicitlyBound = candidate.bindingMode == "strict"
+                || (text(candidate.account).map { $0 != "default" } ?? false)
+            return ResolvedMeta(
+                channelKey: channelKey,
+                identityKey: identityKey,
+                member: member,
+                alias: alias,
+                email: email,
+                organization: organization,
+                base: base,
+                hasMultiDirectory: hasMultiDirectory,
+                isExplicitlyBound: isExplicitlyBound
+            )
+        }
+
+        var rawEntriesByChannel: [String: [(key: String, isDefault: Bool)]] = [:]
+        var firstMetaByChannelKey: [String: [String: ResolvedMeta]] = [:]
+        for meta in metadata {
+            guard let identityKey = meta.identityKey else { continue }
+            rawEntriesByChannel[meta.channelKey, default: []].append(
+                (key: identityKey, isDefault: meta.member?.isDefault == true)
+            )
+            if firstMetaByChannelKey[meta.channelKey]?[identityKey] == nil {
+                firstMetaByChannelKey[meta.channelKey, default: [:]][identityKey] = meta
+            }
+        }
+
+        var labelsByChannelKey: [String: [String: String]] = [:]
+        var distinctCountByChannel: [String: Int] = [:]
+        for (channelKey, entries) in rawEntriesByChannel {
+            let orderedKeys = orderedDistinctKeys(entries)
+            distinctCountByChannel[channelKey] = orderedKeys.count
+            let items = orderedKeys.enumerated().map { idx, key -> DisplayIdentity in
+                let meta = firstMetaByChannelKey[channelKey]?[key]
+                return DisplayIdentity(
+                    key: key,
+                    base: meta?.base,
+                    emailCompact: AccountText.compactLabel(alias: nil, email: meta?.email,
+                                                           organization: nil, maxPrefix: 8),
+                    orgCompact: AccountText.compactLabel(alias: nil, email: nil,
+                                                         organization: meta?.organization, maxPrefix: 8),
+                    slot: idx + 1
+                )
+            }
+            let labels = disambiguatedLabels(for: items)
+            var mapping: [String: String] = [:]
+            for (item, label) in zip(items, labels) {
+                mapping[item.key] = label
+            }
+            labelsByChannelKey[channelKey] = mapping
+        }
+
+        return zip(candidates, metadata).map { original, meta in
+            var candidate = original
+            let hasExplicitAliasOrOrg = meta.alias != nil || meta.organization != nil
+            let needsDistinction = (distinctCountByChannel[meta.channelKey] ?? 0) >= 2
+            let shouldShow = hasExplicitAliasOrOrg
+                || meta.isExplicitlyBound
+                || needsDistinction
+                || (meta.member != nil && meta.hasMultiDirectory)
+            if let identityKey = meta.identityKey {
+                candidate.accountLabel = shouldShow ? labelsByChannelKey[meta.channelKey]?[identityKey] : nil
             } else {
-                candidate.accountLabel = AccountText.safe(row["account_alias"])
+                candidate.accountLabel = hasExplicitAliasOrOrg ? meta.base : nil
             }
             return candidate
         }
+    }
+
+    private static func parseCandidates(_ value: Any?, hints: [String: [AccountIdentityHint]] = [:]) -> [AOCandidate] {
+        let rows = (value as? [Any] ?? []).compactMap { $0 as? [String: Any] }
+        let parsed = rows.compactMap(parseCandidate)
+        return resolveCandidateLabels(parsed, hints: hints)
     }
 
     private static func parseCandidate(_ row: [String: Any]) -> AOCandidate? {
@@ -1428,6 +1677,12 @@ enum AOSnapshotParser {
             fast: row["fast"] as? Bool ?? false
         )
         candidate.candidateKey = text(row["candidate_key"])
+        candidate.resolvedAccount = AccountText.key(row["resolved_account"])
+        candidate.quotaAccountKey = AccountText.key(row["quota_account_key"])
+        candidate.account = text(row["account"])
+        candidate.bindingMode = text(row["binding_mode"])
+        candidate.accountAlias = AccountText.readable(AccountText.safe(row["account_alias"]))
+        candidate.orgName = AccountText.readable(AccountText.safe(row["org_name"]))
         return candidate
     }
 
@@ -1632,8 +1887,8 @@ struct ExecutionCapability: Decodable, Equatable {
     }
 }
 
-struct PoolAccount: Decodable, Identifiable {
-    struct Bucket: Decodable {
+struct PoolAccount: Decodable, Identifiable, Equatable {
+    struct Bucket: Decodable, Equatable {
         let remaining_pct: Double?
         let status: String?
         let error_code: String?
@@ -1647,16 +1902,21 @@ struct PoolAccount: Decodable, Identifiable {
     }
 
     let id: String
+    let quotaAccountKey: String?
     let name: AccountName
     let isDefault: Bool
     let capability: ExecutionCapability
     let buckets: [String: Bucket]
     let authState: String?
+    var resolvedAlias: String? = nil
+    var resolvedEmail: String? = nil
+    var resolvedOrganization: String? = nil
 
-    enum CodingKeys: String, CodingKey { case account_key, alias, org_name, is_default, buckets, auth_state }
+    enum CodingKeys: String, CodingKey { case account_key, quota_account_key, alias, org_name, is_default, buckets, auth_state }
     init(from decoder: Decoder) throws {
         let fields = try decoder.container(keyedBy: CodingKeys.self)
         id = try fields.decode(String.self, forKey: .account_key)
+        quotaAccountKey = AccountText.key(try fields.decodeIfPresent(String.self, forKey: .quota_account_key))
         name = AccountName(id, alias: try fields.decodeIfPresent(String.self, forKey: .alias),
                            organization: try fields.decodeIfPresent(String.self, forKey: .org_name))
         isDefault = try fields.decodeIfPresent(Bool.self, forKey: .is_default) ?? false
@@ -1673,9 +1933,57 @@ struct PoolAccount: Decodable, Identifiable {
         return capability.canPin ? nil : "\(capability.label)，未验证全程锁定与执行，不能固定账号"
     }
 
+    fileprivate var readableAlias: String? {
+        AccountText.readable(name.alias) ?? AccountText.readable(resolvedAlias)
+    }
+
+    fileprivate var readableEmail: String? {
+        AccountText.readable(resolvedEmail)
+    }
+
+    fileprivate var readableOrganization: String? {
+        AccountText.readable(name.organization) ?? AccountText.readable(resolvedOrganization)
+    }
+
+    fileprivate var compactBaseLabel: String? {
+        AccountText.compactLabel(alias: readableAlias, email: readableEmail,
+                                 organization: readableOrganization, maxPrefix: 8)
+    }
+
+    fileprivate static func displayLabels(for accounts: [PoolAccount]) -> [String] {
+        let orderedKeys = AOSnapshotParser.orderedDistinctKeys(
+            accounts.map { (key: $0.id, isDefault: $0.isDefault) }
+        )
+        var slotByKey: [String: Int] = [:]
+        for (idx, key) in orderedKeys.enumerated() { slotByKey[key] = idx + 1 }
+        let items = accounts.enumerated().map { idx, account in
+            AOSnapshotParser.DisplayIdentity(
+                key: account.id,
+                base: account.compactBaseLabel,
+                emailCompact: AccountText.compactLabel(alias: nil, email: account.readableEmail,
+                                                       organization: nil, maxPrefix: 8),
+                orgCompact: AccountText.compactLabel(alias: nil, email: nil,
+                                                     organization: account.readableOrganization, maxPrefix: 8),
+                slot: slotByKey[account.id] ?? (idx + 1)
+            )
+        }
+        return AOSnapshotParser.disambiguatedLabels(for: items)
+    }
+
     func title(provider: String?, among peers: [PoolAccount] = []) -> String {
+        let list: [PoolAccount]
+        if peers.isEmpty {
+            list = [self]
+        } else if peers.contains(where: { $0.id == id }) {
+            list = peers
+        } else {
+            list = peers + [self]
+        }
+        let labels = Self.displayLabels(for: list)
+        let idx = list.firstIndex { $0.id == id } ?? 0
+        let display = idx < labels.count ? labels[idx] : "账号1"
         let quota = provider.flatMap { buckets[$0]?.label } ?? "未知"
-        return "\(name.label(among: peers.map(\.name))) · \(quota)"
+        return "\(display) · \(quota)"
     }
 }
 
@@ -1693,23 +2001,29 @@ struct AOModelCapability: Decodable, Equatable {
     }
 }
 
-struct AOChannelSchema: Decodable {
+struct AOChannelSchema: Decodable, Equatable {
     let channel: String
     let models: [String]
 }
 
-struct AOPoolRoleEntry: Decodable, Identifiable {
+struct AOPoolRoleEntry: Decodable, Identifiable, Equatable {
     let index: Int
     let channel, model: String
     let effort, tier, note: String?
     let account: String?
+    let quotaAccountKey: String?
     let accountName: AccountName?
     let weight: Double
     let enabled, fast: Bool
     let capability: AOModelCapability
+    var resolvedAlias: String? = nil
+    var resolvedEmail: String? = nil
+    var resolvedOrganization: String? = nil
     var id: Int { index }
 
-    enum CodingKeys: String, CodingKey { case index, channel, model, effort, tier, note, weight, enabled, fast, account, account_alias, org_name }
+    enum CodingKeys: String, CodingKey {
+        case index, channel, model, effort, tier, note, weight, enabled, fast, account, account_alias, org_name, quota_account_key
+    }
     init(from decoder: Decoder) throws {
         let fields = try decoder.container(keyedBy: CodingKeys.self)
         index = try fields.decode(Int.self, forKey: .index)
@@ -1722,15 +2036,33 @@ struct AOPoolRoleEntry: Decodable, Identifiable {
         enabled = try fields.decode(Bool.self, forKey: .enabled)
         fast = try fields.decode(Bool.self, forKey: .fast)
         account = try fields.decodeIfPresent(String.self, forKey: .account)
+        quotaAccountKey = AccountText.key(try fields.decodeIfPresent(String.self, forKey: .quota_account_key))
         accountName = try account.map {
             AccountName($0, alias: try fields.decodeIfPresent(String.self, forKey: .account_alias),
                         organization: try fields.decodeIfPresent(String.self, forKey: .org_name))
         }
         capability = try AOModelCapability(from: decoder)
     }
+
+    fileprivate var readableAlias: String? {
+        AccountText.readable(accountName?.alias) ?? AccountText.readable(resolvedAlias)
+    }
+
+    fileprivate var readableEmail: String? {
+        AccountText.readable(resolvedEmail)
+    }
+
+    fileprivate var readableOrganization: String? {
+        AccountText.readable(accountName?.organization) ?? AccountText.readable(resolvedOrganization)
+    }
+
+    fileprivate var compactBaseLabel: String? {
+        AccountText.compactLabel(alias: readableAlias, email: readableEmail,
+                                 organization: readableOrganization, maxPrefix: 8)
+    }
 }
 
-struct AOPoolsPayload: Decodable {
+struct AOPoolsPayload: Decodable, Equatable {
     let ok: Bool
     let revision: String?
     let roles: [String: [AOPoolRoleEntry]]
@@ -1747,13 +2079,83 @@ struct AOPoolsPayload: Decodable {
         poolsPath != nil || channelAccounts != nil || roles.values.contains { $0.contains { $0.account != nil } }
     }
 
+    func applyingAccountHints(_ hints: [String: [AccountIdentityHint]]) -> AOPoolsPayload {
+        let updatedAccounts = channelAccounts.map { map in
+            map.reduce(into: [String: [PoolAccount]]()) { out, entry in
+                let (channel, list) = entry
+                out[channel] = list.map { account in
+                    var copy = account
+                    let match = AOSnapshotParser.matchedHint(
+                        quotaAccountKey: account.quotaAccountKey,
+                        channel: channel,
+                        hints: hints
+                    )
+                    copy.resolvedAlias = AccountText.readable(match?.alias)
+                    copy.resolvedEmail = AccountText.readable(match?.email)
+                    copy.resolvedOrganization = AccountText.readable(match?.organization)
+                    return copy
+                }
+            }
+        }
+        let updatedRoles = roles.reduce(into: [String: [AOPoolRoleEntry]]()) { out, entry in
+            let (role, list) = entry
+            out[role] = list.map { row in
+                var copy = row
+                let match = AOSnapshotParser.matchedHint(
+                    quotaAccountKey: row.quotaAccountKey,
+                    channel: row.channel,
+                    hints: hints
+                )
+                copy.resolvedAlias = AccountText.readable(match?.alias)
+                copy.resolvedEmail = AccountText.readable(match?.email)
+                copy.resolvedOrganization = AccountText.readable(match?.organization)
+                return copy
+            }
+        }
+        return AOPoolsPayload(
+            ok: ok,
+            revision: revision,
+            roles: updatedRoles,
+            channels: channels,
+            channelAccounts: updatedAccounts,
+            poolsPath: poolsPath,
+            modelCapabilities: modelCapabilities
+        )
+    }
+
+    private func orderedOrphanKeys(for channel: String, excluding known: Set<String>) -> [String] {
+        var keys: [String] = []
+        var seen = Set<String>()
+        for roleKey in roles.keys.sorted() {
+            for row in roles[roleKey] ?? [] where row.channel == channel {
+                guard let key = row.account, key != "default", !known.contains(key),
+                      AccountText.key(key) != nil, seen.insert(key).inserted else { continue }
+                keys.append(key)
+            }
+        }
+        return keys
+    }
+
     func bindingLabel(_ row: AOPoolRoleEntry) -> String? {
         let options = channelAccounts?[row.channel] ?? []
         guard let key = row.account, key != "default" else { return options.count > 1 ? "自动" : nil }
-        let otherRows = roles.values.joined().filter { $0.channel == row.channel && $0.account != "default" }
-        let names = options.map(\.name) + otherRows.compactMap(\.accountName)
-        let name = options.first { $0.id == key }?.name ?? row.accountName
-        return "固定 " + (name?.label(among: names) ?? "无效账号")
+        let labels = PoolAccount.displayLabels(for: options)
+        if let index = options.firstIndex(where: { $0.id == key }), index < labels.count {
+            return "固定 " + labels[index]
+        }
+        guard AccountText.key(key) != nil else { return "固定 无效账号" }
+        let orphanKeys = orderedOrphanKeys(for: row.channel, excluding: Set(options.map(\.id)))
+        let slot = (orphanKeys.firstIndex(of: key).map { options.count + $0 + 1 }) ?? (options.count + 1)
+        if let base = row.compactBaseLabel {
+            let collidesWithOption = options.contains { $0.compactBaseLabel == base }
+            let collidesWithOrphan = roles.values.joined().contains { other in
+                other.channel == row.channel && other.account != "default" && other.account != key &&
+                !options.contains(where: { $0.id == other.account }) && other.compactBaseLabel == base
+            }
+            let display = (collidesWithOption || collidesWithOrphan) ? "\(base) · 账号\(slot)" : base
+            return "固定 " + (AccountText.isInternalKey(display) ? "账号\(slot)" : display)
+        }
+        return "固定 账号\(slot)"
     }
 
     func pinError(channel: String, account: String?) -> String? {
