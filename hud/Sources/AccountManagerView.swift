@@ -9,7 +9,8 @@ struct AccountMenuItems: View {
         Text(channel.accountModeLabel)
         ForEach(channel.accounts) { item in
             let error = loader.accountError(channel: channel.id, key: item.id)
-            let name = [item.name.label(among: channel.accounts.map(\.name)), item.summary, error]
+            let account = loader.overviewAccount(for: channel, accountKey: item.id)
+            let name = [account.menuLabel, item.summary, error]
                 .compactMap { $0 }.joined(separator: " · ")
             Button { loader.selectAccount(item.id, channel: channel.id) } label: {
                 if item.id == channel.selectedKey { Label(name, systemImage: "checkmark") }

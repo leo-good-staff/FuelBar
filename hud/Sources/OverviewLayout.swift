@@ -38,7 +38,7 @@ struct OverviewLayout: Codable, Equatable {
     var membership: [CardID: UUID] = [:]
     var mergeProviderCards = true
 
-    private func partner(of id: CardID, among visible: [CardID]) -> CardID? {
+    func partner(of id: CardID, among visible: [CardID]) -> CardID? {
         guard mergeProviderCards else { return nil }
         let other: CardID
         switch id {

@@ -107,6 +107,8 @@ struct CapsuleRing: Identifiable, Equatable {
     struct Channel: Equatable, Identifiable {
         let id: String
         let name: String
+        let accountIndex: Int?
+        let accountCount: Int
         let periods: [Period]
         let icon: String?
         let credits: String?
@@ -184,7 +186,8 @@ struct CapsuleRing: Identifiable, Equatable {
     var help: String { channels.map { $0.help(folded: overflow > 0) }.joined(separator: "\n") }
 
     static func project(widget: WidgetSnapshot?, layout: OverviewLayout, ao: AOSnapshot?, aoOnline: Bool,
-                        periodColors: PeriodColorStore? = nil, metrics: CapsuleMetrics = CapsuleMetrics()) -> [Self] {
+                        periodColors: PeriodColorStore? = nil, metrics: CapsuleMetrics = CapsuleMetrics(),
+                        directories: [String: AccountDirectory] = [:]) -> [Self] {
         let cards = OverviewCards(widget, ao: false)
         let ordered = layout.project(cards.ids).flatMap(\.cards)
         let channels = ordered.compactMap { id -> Channel? in
@@ -193,7 +196,11 @@ struct CapsuleRing: Identifiable, Equatable {
             let card = reading.channel
             let credits = reading.credits?.compactText ?? card.subText
             let periods = card.gauges.map { Period($0, channelID: key, colors: periodColors) }
-            return Channel(id: key, name: card.displayName, periods: periods, icon: card.defaultIcon,
+            let provider = DataLoader.providerID(for: card, in: widget?.providerRegistry ?? [])
+            let account = OverviewAccount(channel: card, directory: provider.flatMap { directories[$0] })
+            let label = card.hasAccountMenu ? account.compactAccountLabel(maxPrefix: 12) : nil
+            return Channel(id: key, name: label.map { "\(card.name) · \($0)" } ?? card.name,
+                           accountIndex: account.index, accountCount: account.count, periods: periods, icon: card.defaultIcon,
                            credits: credits == "" ? nil : credits, isStale: card.isStale, alert: reading.alert)
         }
         let visible = channels.count > CapsuleLayout.capacity ? CapsuleLayout.capacity - 1 : channels.count
@@ -242,7 +249,8 @@ struct CapsuleRings: View {
     var body: some View {
         let scale = metrics.scale
         let rings = CapsuleRing.project(widget: loader.widget, layout: overview.savedLayout,
-                                        ao: loader.ao, aoOnline: loader.aoOnline, periodColors: periodColors, metrics: metrics)
+                                        ao: loader.ao, aoOnline: loader.aoOnline, periodColors: periodColors, metrics: metrics,
+                                        directories: loader.cachedAccountDirectories)
         let timed = rings.contains { $0.resetTime != nil }
         let height = metrics.hitHeight(timed: timed)
         HStack(spacing: 0) {
@@ -289,8 +297,17 @@ struct CapsuleRings: View {
         .frame(width: metrics.stripWidth, height: height, alignment: .leading)
         .background(alignment: .leading) {
             // Keep the tracking area stable across 7 ↔ 8. Only occupied slots respond.
-            CapsuleHover(rings: rings, icons: icons)
-                .accessibilityHidden(true)
+            CapsuleHover(rings: rings, icons: icons) { id, step in
+                let cards = OverviewCards(loader.widget, ao: false)
+                var targets = [id]
+                if let selected = cards.channels[id]?.selectedKey,
+                   case .channel(let other)? = overview.savedLayout.partner(of: .channel(id), among: cards.ids),
+                   cards.channels[other]?.selectedKey == selected {
+                    targets.append(other)
+                }
+                loader.cycleAccount(channels: targets, step: step)
+            }
+            .accessibilityHidden(true)
         }
     }
 

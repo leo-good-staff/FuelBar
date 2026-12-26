@@ -3,9 +3,14 @@ import SwiftUI
 struct CapsuleHover: NSViewRepresentable {
     let rings: [CapsuleRing]
     var icons: ChannelIconStore? = nil
+    var onCycleAccount: ((String, Int) -> Void)?
 
     func makeNSView(context: Context) -> CapsuleHoverView { CapsuleHoverView() }
-    func updateNSView(_ view: CapsuleHoverView, context: Context) { view.icons = icons; view.update(rings) }
+    func updateNSView(_ view: CapsuleHoverView, context: Context) {
+        view.icons = icons
+        view.onCycleAccount = onCycleAccount
+        view.update(rings)
+    }
     static func dismantleNSView(_ view: CapsuleHoverView, coordinator: ()) { view.dismiss() }
 }
 
@@ -13,6 +18,7 @@ struct CapsuleHover: NSViewRepresentable {
 // even when a snapshot removes or reorders channels underneath it.
 final class CapsuleHoverView: NSView {
     weak var icons: ChannelIconStore?
+    var onCycleAccount: ((String, Int) -> Void)?
     private var rings: [CapsuleRing] = []
     private var priorMouseMoved = false
     private var pointer: (screen: CGPoint, topLeft: CGPoint)?
@@ -56,10 +62,50 @@ final class CapsuleHoverView: NSView {
         dismiss()
     }
 
-    override func mouseEntered(with event: NSEvent) { mouseMoved(with: event) }
-    override func mouseExited(with event: NSEvent) { dismiss() }
+    override func mouseEntered(with event: NSEvent) {
+        if event.window === card {
+            pending?.cancel()
+            pending = nil
+        } else {
+            mouseMoved(with: event)
+        }
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        guard let card, card.isVisible, !card.ignoresMouseEvents, let window else { dismiss(); return }
+        if event.window === card {
+            let screen = card.convertPoint(toScreen: event.locationInWindow)
+            if !window.convertToScreen(convert(bounds, to: nil)).contains(screen) { dismiss() }
+            return
+        }
+        guard pending == nil else { return }
+        // Keep the last slot as the anchor while the pointer crosses the window gap.
+        pending = Task { [weak self] in
+            while !Task.isCancelled {
+                do { try await Task.sleep(for: .milliseconds(160)) } catch { return }
+                guard let self else { return }
+                let point = NSEvent.mouseLocation
+                if card.frame.contains(point) || window.convertToScreen(self.convert(self.bounds, to: nil)).contains(point) {
+                    self.pending = nil
+                    return
+                }
+                // No tracking events arrive if the pointer pauses in the gap and then moves away.
+                if !card.frame.insetBy(dx: -6, dy: -10).contains(point) {
+                    self.dismiss()
+                    return
+                }
+            }
+        }
+    }
+
     override func mouseMoved(with event: NSEvent) {
         guard let window, event.window === window else { return }
+        // HUDPanel also forwards moves in the padding outside the tracking area.
+        guard bounds.contains(convert(event.locationInWindow, from: nil)) else { mouseExited(with: event); return }
+        if card?.isVisible == true {
+            pending?.cancel()
+            pending = nil
+        }
         pointer = (window.convertPoint(toScreen: event.locationInWindow),
                    CGPoint(x: window.frame.minX, y: window.frame.maxY))
         reconcile(moved: true)
@@ -119,6 +165,9 @@ final class CapsuleHoverView: NSView {
                 if card == nil {
                     card = CapsuleCardPanel()
                     card?.icons = icons
+                    card?.onCycleAccount = onCycleAccount
+                    card?.contentView?.addTrackingArea(NSTrackingArea(rect: .zero,
+                        options: [.activeAlways, .inVisibleRect, .mouseEnteredAndExited], owner: self, userInfo: nil))
                     card?.prepare(ring, at: screenX, owner: window)
                 }
                 pending = Task { [weak self] in
@@ -138,7 +187,8 @@ final class CapsuleCardPanel: NSPanel {
     override var canBecomeMain: Bool { false }
     override var canBecomeKey: Bool { false }
     weak var icons: ChannelIconStore?
-    private let host = NSHostingView(rootView: CapsuleCard(ring: nil))
+    var onCycleAccount: ((String, Int) -> Void)?
+    private let host = DraggableHostingView(rootView: CapsuleCard(ring: nil))
 
     init() {
         super.init(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
@@ -147,6 +197,7 @@ final class CapsuleCardPanel: NSPanel {
         backgroundColor = .clear
         hasShadow = true
         hidesOnDeactivate = false
+        becomesKeyOnlyIfNeeded = true
         ignoresMouseEvents = true
         animationBehavior = .none
         isReleasedWhenClosed = false
@@ -157,7 +208,10 @@ final class CapsuleCardPanel: NSPanel {
     func prepare(_ ring: CapsuleRing, at x: CGFloat, owner: NSWindow) {
         guard let screen = owner.screen ?? NSScreen.main else { return }
         let changed = host.rootView.ring != ring
-        if changed { host.rootView = CapsuleCard(ring: ring, icons: icons) }
+        if changed {
+            ignoresMouseEvents = !ring.channels.contains { $0.accountCount > 1 }
+            host.rootView = CapsuleCard(ring: ring, icons: icons, onCycleAccount: onCycleAccount)
+        }
         let size = changed ? host.fittingSize : frame.size
         let target = Self.placement(size: size, anchor: x, owner: owner.frame, safe: screen.visibleFrame)
         if target != frame { setFrame(target, display: false) }
@@ -188,22 +242,38 @@ final class CapsuleCardPanel: NSPanel {
 struct CapsuleCard: View {
     let ring: CapsuleRing?
     var icons: ChannelIconStore? = nil
+    var onCycleAccount: ((String, Int) -> Void)?
 
     var body: some View {
         if let ring {
+            let interactive = ring.overflow == 0 && (ring.channels.first?.accountCount ?? 0) > 1 && onCycleAccount != nil
             VStack(alignment: .leading, spacing: 6) {
                 if ring.overflow > 0 {
                     Text("其他渠道 · \(ring.overflow)").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
                     Divider()
                 }
                 ForEach(ring.channels) { item in
-                    HStack(spacing: 5) {
+                    HStack(spacing: interactive ? 3 : 5) {
                         if let icons, let icon = item.icon {
                             ChannelIcon(channelID: item.id, icons: icons, defaultIcon: icon, size: 12)
                         }
                         marker(item.remaining)
                         Text(verbatim: item.name).fontWeight(.semibold).lineLimit(1).minimumScaleFactor(0.8)
                         Spacer(minLength: 2)
+                        if interactive, let onCycleAccount {
+                            HStack(spacing: 0) {
+                                Button { onCycleAccount(item.id, -1) } label: {
+                                    Image(systemName: "chevron.left").frame(width: 17, height: 18).contentShape(Rectangle())
+                                }
+                                .accessibilityLabel("上一个账号")
+                                Text("\((item.accountIndex ?? 0) + 1)/\(item.accountCount)").foregroundStyle(.secondary)
+                                Button { onCycleAccount(item.id, 1) } label: {
+                                    Image(systemName: "chevron.right").frame(width: 17, height: 18).contentShape(Rectangle())
+                                }
+                                .accessibilityLabel("下一个账号")
+                            }
+                            .font(.system(size: 10, weight: .medium).monospacedDigit()).buttonStyle(.plain).fixedSize()
+                        }
                         if item.isStale { badge("数据已过期", .secondary) }
                         if ring.overflow > 0, let alert = item.alert {
                             badge(alert.badge, alert.isError ? HUDPalette.pacingProtection : HUDPalette.credits)
@@ -222,13 +292,13 @@ struct CapsuleCard: View {
             .font(.system(size: 12))
             .monospacedDigit()
             .padding(.horizontal, 11).padding(.vertical, 9)
-            .frame(width: ring.overflow > 0 ? 288 : 228)
+            .frame(width: ring.overflow > 0 ? 288 : (interactive ? 252 : 228))
             .fixedSize(horizontal: false, vertical: true)
             .background { ZStack { VisualEffectBackground(); HUDPalette.backingTint } }
             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
             .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.13), lineWidth: 0.7))
-            .accessibilityHidden(true)
+            .accessibilityHidden(!interactive)
         }
     }
 

@@ -37,6 +37,15 @@ struct CapsuleRingsTests {
             return CapsuleRing.project(widget: widget, layout: layout, ao: ao, aoOnline: online)
         }
 
+        let members = [["account_key": "acc_a"], ["account_key": "acc_b", "alias": "acc_b"]]
+        for (offset, member) in members.enumerated() {
+            let row: [String: Any] = ["id": "codex", "name": "Codex", "detected": true,
+                                      "account_key": member["account_key"]!, "accounts": members]
+            let ring = rings(QuotaSnapshotV2Parser.parse(["channels": [row]]).channels)[0]
+            check(ring.channels.first?.name == "Codex · 账号\(offset + 1)" && !ring.help.contains("acc_"),
+                  "capsule hides account keys before directory arrives, account \(offset + 1)")
+        }
+
         let red = Color(red: 0.96, green: 0.38, blue: 0.34)
         let orange = Color(red: 0.95, green: 0.65, blue: 0.15)
         let green = Color(red: 0.20, green: 0.80, blue: 0.45)
@@ -1295,6 +1304,112 @@ struct CapsuleRingsTests {
         try await Task.sleep(for: .milliseconds(130))
         check(showing() == nil, "dismiss pending on hide")
         panel.orderFrontRegardless()
+
+        let listing = #"""
+        #!/bin/sh
+        [ "$1 $2 $3 $4" = "accounts list --provider antigravity" ] || exit 2
+        echo '{"provider_id":"antigravity","accounts":[{"account_key":"acc_a","email":"usr10042@example.com"},{"account_key":"acc_b","email":"usr10043@example.com"}]}'
+        """#
+        try Data(listing.utf8).write(to: daemon)
+        _ = try await loader.accounts(provider: "antigravity")
+        func pairedRow(_ id: String, _ title: String) -> [String: Any] {
+            var channel = row(id, 28)
+            channel["name"] = title
+            channel["account_key"] = "acc_a"
+            var accounts: [[String: Any]] = [
+                ["account_key": "acc_a", "gauges": channel["gauges"]!],
+                ["account_key": "acc_b", "gauges": [["period": "周", "remaining_pct": 73],
+                                                     ["period": "5h", "remaining_pct": 89]]]
+            ]
+            if id == "agy-claude" { accounts.append(["account_key": "acc_c"]) }
+            channel["accounts"] = accounts
+            return channel
+        }
+        let accountPair = [pairedRow("agy-gemini", "Gemini"), pairedRow("agy-claude", "Claude")]
+        let accountLabels = try await render(accountPair, "accounts")
+        guard let gemini = accountLabels.firstIndex(where: { $0.hasPrefix("Gemini · usr10042... · 28%") }) else {
+            check(false, "Gemini directory prefix in ring help and accessibility \(accountLabels)")
+            return
+        }
+        check(accountLabels.contains { $0.hasPrefix("Claude · usr10042... · 28%") } &&
+              !accountLabels.joined().contains("acc_"), "shared directory in both ring labels")
+        let geminiX = CGFloat(gemini) * CapsuleLayout.slot + 17
+        try await open(geminiX, "accounts")
+        // The separate hover window does not inherit the fixture's accessibility environment.
+        let accessible = NSHostingView(rootView: content.rootView.environment(\.accessibilityEnabled, true))
+        let samplePanel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
+                                  backing: .buffered, defer: false)
+        samplePanel.contentView = accessible
+        defer { samplePanel.contentView = nil }
+        func cardNodes() -> [AnyObject] {
+            accessible.rootView = content.rootView.environment(\.accessibilityEnabled, true)
+            samplePanel.setContentSize(accessible.fittingSize)
+            accessible.layoutSubtreeIfNeeded()
+            return (accessible.accessibilityChildren() ?? []).map { $0 as AnyObject }
+        }
+        func cardText() -> String {
+            cardNodes().compactMap { $0.accessibilityValue?() as String? }.joined(separator: "\n")
+        }
+        let firstAccount = cardText()
+        check(matches(accountLabels[gemini]) && firstAccount.contains("Gemini · usr10042...") &&
+              firstAccount.contains("1/2") && !firstAccount.contains("acc_"), "first account in mounted card \(firstAccount)")
+        check(!card.ignoresMouseEvents && content.acceptsFirstMouse(for: nil) && card.becomesKeyOnlyIfNeeded &&
+              !card.canBecomeKey && !card.canBecomeMain, "interactive card accepts first click without focus")
+        try capture("account-one")
+        owner.mouseExited(with: event(geminiX, y: -1))
+        panel.sendEvent(event(geminiX, y: -1))
+        check(showing() === card, "owner window padding does not close the card while crossing the gap")
+        func cardEvent(_ type: NSEvent.EventType, _ point: CGPoint) -> NSEvent {
+            NSEvent.mouseEvent(with: type, location: point, modifierFlags: [],
+                timestamp: now(), windowNumber: card.windowNumber, context: nil, eventNumber: 1,
+                clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0)!
+        }
+        let tracking = content.trackingAreas.first { $0.options.contains(.mouseEnteredAndExited) }?.owner as? NSView
+        tracking?.mouseEntered(with: cardEvent(.mouseMoved, CGPoint(x: 30, y: 15)))
+        try await Task.sleep(for: .milliseconds(210))
+        check(showing() === card, "card stays open while hovering away from the ring")
+        func clickArrow(_ label: String) {
+            guard let button = cardNodes().first(where: { $0.accessibilityLabel?() == label })?.accessibilityFrame?() else {
+                check(false, "missing \(label)")
+                return
+            }
+            let target = samplePanel.convertPoint(fromScreen: CGPoint(x: button.midX, y: button.midY))
+            check(samplePanel.frame.size == card.frame.size && content.bounds.contains(target), "button fits \(label)")
+            for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                NSApp.sendEvent(cardEvent(type, target))
+            }
+        }
+        clickArrow("下一个账号")
+        for _ in 0..<50 where content.rootView.ring?.channels.first?.accountIndex != 1 {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let secondAccount = cardText()
+        check(showing() === card && !card.isKeyWindow && !NSApp.isActive && secondAccount.contains("2/2") &&
+              secondAccount.contains("Gemini · usr10043...") && secondAccount.contains("73%") && secondAccount.contains("89%") &&
+              !secondAccount.contains("acc_") && !secondAccount.contains("28%"), "updated title, index and periods \(secondAccount)")
+        check(loader.widget?.channels.map(\.selectedKey) == ["acc_b", "acc_b"], "merged channels cycle together")
+        try capture("account-two")
+        state.overview.toggleMergeProviderCards()
+        clickArrow("上一个账号")
+        for _ in 0..<50 where content.rootView.ring?.channels.first?.accountIndex != 0 {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        check(loader.widget?.channels.map(\.selectedKey) == ["acc_a", "acc_b"] &&
+              cardText().contains("1/2"), "split cards cycle independently")
+        state.overview.toggleMergeProviderCards()
+        loader.selectAccount("acc_c", channel: "agy-claude")
+        for _ in 0..<50 where loader.widget?.channels.last?.selectedKey != "acc_c" {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        clickArrow("下一个账号")
+        for _ in 0..<50 where loader.widget?.channels.first?.selectedKey != "acc_b" {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        check(loader.widget?.channels.map(\.selectedKey) == ["acc_b", "acc_c"],
+              "different selections stay independent even when merged")
+        tracking?.mouseExited(with: cardEvent(.mouseMoved, CGPoint(x: -30, y: -30)))
+        check(showing() == nil, "exit interactive card away from owner")
+
         try await open(17, "expand")
         state.onToggleCollapse = { [weak state] in state?.collapsed = false }
         let expand = nodes().first { $0.accessibilityHelp?() == "展开" }

@@ -330,6 +330,33 @@ struct AccountTests {
         try await update("acc_b", "最终名", listed: "acc_b")
         _ = await stale.value
         precondition(loader.cachedAccountDirectories["codex"]?.members.first?.alias == "最终名")
+
+        let members = [["account_key": "acc_a", "alias": "acc_a", "email": "usr10042@example.com"],
+                       ["account_key": "acc_b", "alias": "团队", "email": "usr10043@example.com"],
+                       ["account_key": "acc_c", "org_name": "工作室"],
+                       ["account_key": "acc_d", "org_name": "acc_d", "email": "acc_d@example.com"]]
+        try JSONSerialization.data(withJSONObject: ["provider_id": "codex", "accounts": members])
+            .write(to: listing, options: .atomic)
+        _ = try await loader.accounts(provider: "codex")
+        let row: [String: Any] = ["id": "codex", "detected": true, "account_key": "acc_a",
+                                  "accounts": members.map { ["account_key": $0["account_key"]!,
+                                                             "gauges": [["period": "周", "remaining_pct": 28]]] }]
+        let card = QuotaSnapshotV2Parser.parse(["channels": [row]]).channels[0]
+        let menu = NSHostingView(rootView: VStack { AccountMenuItems(loader: loader, channel: card) }
+            .environment(\.accessibilityEnabled, true))
+        let panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
+                            backing: .buffered, defer: false)
+        panel.contentView = menu
+        defer { panel.contentView = nil }
+        panel.setContentSize(menu.fittingSize)
+        menu.layoutSubtreeIfNeeded()
+        let labels = (menu.accessibilityChildren() ?? []).compactMap { ($0 as AnyObject).accessibilityLabel?() }
+        let text = labels.joined(separator: "\n")
+        guard !text.lowercased().contains("acc_"),
+              ["usr10042@example.com", "团队", "工作室", "账号4"].allSatisfy({ text.contains("\($0) · 28%") }) else {
+            print("FAIL account menu labels", labels)
+            exit(1)
+        }
     }
 
     static func accountPresentation(in dir: URL, session: URLSession) async throws {

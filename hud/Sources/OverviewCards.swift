@@ -11,10 +11,10 @@ struct OverviewAccount {
     private let alias: String?
     private let organization: String?
 
-    init(channel: ChannelQuota, directory: AccountDirectory?) {
+    init(channel: ChannelQuota, directory: AccountDirectory?, accountKey: String? = nil) {
         let accounts = channel.accounts.filter { !$0.removed }
         let members = directory?.members.filter { !$0.removed } ?? []
-        let selected = accounts.firstIndex { $0.id == channel.selectedKey }
+        let selected = accounts.firstIndex { $0.id == (accountKey ?? channel.selectedKey) }
         let snapshotName = selected.map { accounts[$0].name }
         let member = channel.accounts.isEmpty && channel.accountIssue == nil && members.count == 1
             ? members.first : members.first { $0.id == snapshotName?.key }
@@ -25,8 +25,12 @@ struct OverviewAccount {
             return value
         }
         alias = readable(member?.name.alias) ?? readable(snapshotName?.alias)
-        email = member?.email
+        email = readable(member?.email)
         organization = readable(member?.name.organization) ?? readable(snapshotName?.organization)
+    }
+
+    var menuLabel: String {
+        alias ?? email ?? organization ?? "账号\((index ?? 0) + 1)"
     }
 
     func compactAccountLabel(maxPrefix: Int) -> String? {
@@ -34,7 +38,7 @@ struct OverviewAccount {
             text.count > maxPrefix ? String(text.prefix(maxPrefix)) + "..." : text
         }
         if let alias { return shortened(alias) }
-        if let email, !email.lowercased().hasPrefix("acc_") {
+        if let email {
             let local = email.prefix { $0 != "@" }
             return local.count < email.count ? String(local.prefix(maxPrefix)) + "..." : shortened(email)
         }

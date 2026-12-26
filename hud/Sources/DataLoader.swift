@@ -337,16 +337,16 @@ final class DataLoader: ObservableObject {
         return activeProviderRegistry.filter { $0.detected || !ids.isDisjoint(with: $0.channelIDs) }
     }
 
-    private func providerID(for channel: ChannelQuota) -> String? {
+    static func providerID(for channel: ChannelQuota, in registry: [DaemonProviderMeta]) -> String? {
         guard let key = DaemonProviderMeta.key(channel.id) else { return nil }
-        return DaemonProviderMeta.canonical(key, in: activeProviderRegistry)
+        return DaemonProviderMeta.canonical(key, in: registry.isEmpty ? DaemonProviderMeta.builtInDefaults : registry)
     }
 
     private func needsDirectoryRefresh(_ snapshot: WidgetSnapshot, previous: WidgetSnapshot?) -> Bool {
         guard let previous else { return true }
         var refresh = false
         for channel in snapshot.channels {
-            guard let provider = providerID(for: channel) else { continue }
+            guard let provider = Self.providerID(for: channel, in: snapshot.providerRegistry) else { continue }
             let old = previous.channels.first { $0.id == channel.id }
             let unchanged = old?.accounts.elementsEqual(channel.accounts) {
                 $0.id == $1.id && $0.name.alias == $1.name.alias
@@ -363,9 +363,9 @@ final class DataLoader: ObservableObject {
         return refresh
     }
 
-    func overviewAccount(for channel: ChannelQuota) -> OverviewAccount {
-        let directory = providerID(for: channel).flatMap { cachedAccountDirectories[$0] }
-        return OverviewAccount(channel: channel, directory: directory)
+    func overviewAccount(for channel: ChannelQuota, accountKey: String? = nil) -> OverviewAccount {
+        let directory = Self.providerID(for: channel, in: activeProviderRegistry).flatMap { cachedAccountDirectories[$0] }
+        return OverviewAccount(channel: channel, directory: directory, accountKey: accountKey)
     }
 
     static func manualRefreshTimeout(
