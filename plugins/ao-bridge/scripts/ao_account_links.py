@@ -62,7 +62,7 @@ def reconcile(previous, rows):
         active = (not blocked and row.get("state", "active") == "active"
                   and (row.get("signedIn") is True or state == "authorized" or row.get("identity_verified") is True)
                   and row.get("identity_verified", True) is True and row.get("identityVerified", True) is True)
-        proof = email_claim = None
+        proof = email_claim = account_claim = None
         explicit_subject = any(row.get(key) is not None for key in ("subjectId", "userId", "accountId"))
         if active and explicit_subject and subject and subject != ref and org:
             material = f"ao:v1\0{channel}\0{subject}\0{org}".encode()
@@ -75,6 +75,9 @@ def reconcile(previous, rows):
                 if channel == "ao-agy" and not org:
                     material = f"quota-claim:v1\0antigravity\0{email}\0".encode()
                     email_claim = "v1:" + hashlib.sha256(material).digest()[:16].hex("-", 4)
+                elif channel == "ao-codex" and org:
+                    material = f"quota-claim:v1\0codex\0{org}\0".encode()
+                    account_claim = "v1:" + hashlib.sha256(material).digest()[:16].hex("-", 4)
         changed = proof and prior.get("ao_identity_version") not in (None, proof)
         current[slot] = dict(channel=channel, external_ref=ref,
                              ao_account_key=prior.get("ao_account_key") or "aoa_" + secrets.token_hex(6),
@@ -88,6 +91,8 @@ def reconcile(previous, rows):
         if email_claim:
             # A daemon may use the JWT subject instead. Email is only an automatic match hint.
             current[slot]["email_claim_digest"] = email_claim
+        if account_claim:
+            current[slot]["account_claim_digest"] = account_claim
     for slot, member in members.items():
         if slot not in current:
             current[slot] = dict(member, state="offline" if rows is None else "account_missing",
@@ -126,14 +131,23 @@ def directory(data):
 def quota_version(row, provider=None):
     digest = version(row.get("claim_digest"))
     org = _identifier(row.get("org_id"))
-    allow_null_org = row.get("org_id") is None and provider in ("agy-gemini", "agy-claude")
+    allow_null_org = row.get("org_id") is None and provider in ("codex", "agy-gemini", "agy-claude")
     if (row.get("identity_verified") is True and digest and (org or allow_null_org)
             and type(row.get("gen")) is int):
         return {"claim_digest": digest, "org_id": org, "gen": row["gen"]}
 
 
 def _conflict(member, qv):
-    return any(member.get(k) and member[k] != qv[k] for k in ("claim_digest", "org_id"))
+    if member.get("claim_digest") and member["claim_digest"] != qv["claim_digest"]:
+        return True
+    if qv.get("org_id") is not None:
+        return bool(member.get("org_id") and member["org_id"] != qv["org_id"])
+    if member.get("org_id") is not None:
+        return not (
+            member.get("channel") == "ao-codex"
+            and version(member.get("account_claim_digest")) == qv["claim_digest"]
+        )
+    return False
 
 
 def pair(channel, members, quotas, links, unlinked, command=None):
@@ -150,6 +164,8 @@ def pair(channel, members, quotas, links, unlinked, command=None):
     e_claims = Counter(m.get("claim_digest") for m in members.values() if routing.current_member(m))
     e_email_claims = Counter(version(m.get("email_claim_digest")) for m in members.values()
                              if routing.current_member(m) and not version(m.get("claim_digest")))
+    e_account_claims = Counter(version(m.get("account_claim_digest")) for m in members.values()
+                               if routing.current_member(m) and not version(m.get("claim_digest")))
     q_claims = Counter(v["claim_digest"] for v in quotas.values() if v)
     by_claim = {v["claim_digest"]: key for key, v in quotas.items() if v}
     by_key = {x["ao_account_key"]: x for x in existing}
@@ -177,6 +193,9 @@ def pair(channel, members, quotas, links, unlinked, command=None):
         if not digest and channel == "ao-agy":
             digest = version(member.get("email_claim_digest"))
             unique = digest and e_email_claims[digest] == q_claims[digest] == 1 and not e_claims[digest]
+        elif not digest and channel == "ao-codex":
+            digest = version(member.get("account_claim_digest"))
+            unique = bool(digest and e_account_claims[digest] == q_claims[digest] == 1 and not e_claims[digest])
         link = by_key.get(e)
         if not link:
             if not unique or e in unlinked:

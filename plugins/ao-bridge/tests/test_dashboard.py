@@ -22,6 +22,7 @@ BINDING = {
     "merged_indices": {"type": "array", "items": {"type": "integer", "minimum": 0}},
     "account_alias": {"type": ["string", "null"]}, "org_name": {"type": ["string", "null"]},
     "bucket_key": {"type": "string", "pattern": "^.+::.+$"},
+    "quota_account_key": {"type": "string", "pattern": "^acc_[0-9a-f]{12}$"},
 }
 
 
@@ -68,9 +69,9 @@ CANDIDATE = closed({
             },
         },
     },
-}, optional=["pacing"])
+}, optional=["pacing", "quota_account_key"])
 PREVIEW = closed({**COMMON, "step": {"type": "integer", "minimum": 1},
-                  "tie_band_size": {"type": "integer", "minimum": 1}})
+                  "tie_band_size": {"type": "integer", "minimum": 1}}, optional=["quota_account_key"])
 ROLE = closed({
     "role": {"enum": ["worker", "planner", "reviewer"]}, "state": {"enum": ["ok", "all_blocked"]},
     "window_minutes": {"type": "number"}, "omitted_count": {"type": "integer", "minimum": 0},
@@ -204,3 +205,17 @@ def test_input_changes_and_idle_timeout(tmp_path, monkeypatch):
             assert len(calls) == i
         srv.refresh()
         assert len(calls) == 5
+
+
+def test_binding_forwards_only_valid_quota_account_key(monkeypatch):
+    config = ROOT / "MODEL-POOLS.example.json"
+    model = json.loads(config.read_text())["pools"]["worker"][0]["model"]
+    base = {
+        "candidate_key": f"ao-codex|{model}|aoa_00000000000a",
+        "account": "default",
+        "provider": "codex",
+    }
+    valid = bridge._binding({**base, "quota_account_key": "acc_0123456789ab"}, {model})
+    assert valid["quota_account_key"] == "acc_0123456789ab"
+    for bad in (None, "", "acc_a", "aoa_0123456789ab", "user" + "@example.invalid", "acc_" + "a" * 16):
+        assert "quota_account_key" not in bridge._binding({**base, "quota_account_key": bad}, {model})

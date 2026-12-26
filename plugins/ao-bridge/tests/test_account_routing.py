@@ -967,3 +967,75 @@ def test_dashboard_periodic_rebuilds_on_mid_build_account_links_unlink(multi, mo
         # Steady state: subsequent periodic tick does not rebuild.
         srv.refresh(periodic=True)
         assert len(calls) == 3
+
+
+def test_quota_account_key_flows_through_pools_and_snapshot(iso_home, monkeypatch, ao, pool):
+    import dashboard
+    import http.client
+    import threading
+
+    qkey_a, qkey_b = "acc_00000000000a", "acc_00000000000b"
+    ao.accounts[1].update(id="1a" * 16, alias="第二号")
+    ao.accounts.append(dict(execution("f"), provider="agy", id="agy-private-f"))
+    ao.accounts.append(dict(execution("u"), provider="codex", id="codex-unpaired"))
+    write_json(registry(), dict(version=1, members=[
+        dict(channel="ao-" + r["provider"], external_ref=r["id"], gen=1, ao_account_key="aoa_" + "0" * 11 + k)
+        for r, k in zip(ao.accounts, "abfc")
+    ]))
+    reset = time.time() + 7 * 86400
+    path = snapshot(
+        codex=[
+            member("a", 80, account_key=qkey_a, gauges=[dict(period="周", remaining_pct=80, resets_at=reset)]),
+            member("b", 60, account_key=qkey_b, alias="第二号", gauges=[dict(period="周", remaining_pct=60, resets_at=reset)]),
+        ],
+        **{"agy-gemini": [member("f", 70, account_key=qkey_a)], "agy-claude": [member("f", 50, account_key=qkey_b)]},
+    )
+    monkeypatch.setenv("AI_QUOTA_SNAPSHOT_FILE", str(path))
+    pools = iso_home / "pools.json"
+    row = dict(channel="ao-codex", model="gpt-6.2-sol", harness="codex")
+    write_json(pools, dict(version=1, pools=dict(worker=[row, dict(row, account="aoa_00000000000c")])))
+    monkeypatch.setenv("AI_QUOTA_POOLS", str(pools))
+    monkeypatch.setattr(dashboard, "alignment", lambda: "unknown")
+
+    buckets = pool.account_buckets()
+    assert buckets["codex::aoa_00000000000a"]["quota_account_key"] == qkey_a
+    assert buckets["codex::aoa_00000000000b"]["quota_account_key"] == qkey_b
+    assert buckets["codex::aoa_00000000000c"]["quota_account_key"] is None
+
+    import account_routing as routing
+    ch = routing.channel_accounts(buckets)
+    codex_q = {item["account_key"]: item["quota_account_key"] for item in ch["ao-codex"]}
+    assert codex_q == {"aoa_00000000000a": qkey_a, "aoa_00000000000b": qkey_b, "aoa_00000000000c": None}
+    # Conflicting quota_account_key across buckets of the same aoa_* stays None.
+    assert ch["ao-agy"][0]["quota_account_key"] is None
+
+    with dashboard.server(0) as srv:
+        thread = threading.Thread(target=srv.serve_forever)
+        thread.start()
+        try:
+            def fetch(endpoint):
+                conn = http.client.HTTPConnection("127.0.0.1", srv.server_port, timeout=3)
+                try:
+                    conn.request("GET", endpoint)
+                    resp = conn.getresponse()
+                    raw = resp.read().decode("utf-8")
+                    assert resp.status == 200 and "@" not in raw
+                    assert all(secret not in raw for secret in ("private-a", "agy-private-f", "codex-unpaired", "external_ref"))
+                    return json.loads(raw)
+                finally:
+                    conn.close()
+
+            pools_data = fetch("/v1/pools")
+            assert {x["account_key"]: x["quota_account_key"] for x in pools_data["channel_accounts"]["ao-codex"]} == codex_q
+            assert pools_data["roles"]["worker"][0]["quota_account_key"] == qkey_a
+            assert "quota_account_key" not in pools_data["roles"]["worker"][1]
+
+            snap_data = fetch("/v1/snapshot")
+            cands = {c["resolved_account"]: c for c in snap_data["rotation"]["candidates"]}
+            assert cands["aoa_00000000000a"]["quota_account_key"] == qkey_a
+            assert cands["aoa_00000000000b"]["quota_account_key"] == qkey_b
+            assert "quota_account_key" not in cands["aoa_00000000000c"]
+            assert [p["quota_account_key"] for p in snap_data["rotation"]["preview"][:2]] == [qkey_a, qkey_b]
+        finally:
+            srv.shutdown()
+            thread.join()

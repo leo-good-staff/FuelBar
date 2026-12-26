@@ -182,12 +182,11 @@ def test_apply_surplus_boost_all_providers_and_immutability(pool):
     assert b_high["fast"] is False
     assert m_high is not None and m_high["tier"] == "high"
 
-    # agy-gemini -> gemini-4-hydrogen-xhigh
+    # agy-gemini has no default cross-model boost (must not switch out of user pool)
     gem_entry = {"channel": "ao-agy", "harness": "agy", "model": "gemini-4-hydrogen-high", "family": "gemini"}
     b_gem, m_gem = pool.apply_surplus_boost(gem_entry, high_view("agy-gemini"), "worker", now=NOW)
-    assert b_gem["model"] == "gemini-4-hydrogen-xhigh"
-    assert "effort" not in b_gem
-    assert m_gem is not None and m_gem["to"]["model"] == "gemini-4-hydrogen-xhigh"
+    assert b_gem["model"] == "gemini-4-hydrogen-high"
+    assert m_gem is None
 
     # minimax -> effort="max"
     mm_entry = {"channel": "ao-kimi", "harness": "kimi", "model": "minimax/minimax-m4", "effort": "medium", "family": "minimax"}
@@ -247,6 +246,10 @@ def test_roles_entry_flag_and_env_toggles(pool, monkeypatch):
 
 def test_routing_prefers_weekly_surplus_over_monthly_deficit_and_tracks_base_model(pool, iso_home):
     pools = _worker_pools()
+    pools["worker"].insert(0, {
+        "channel": "ao-codex", "harness": "codex", "model": "gpt-6.3-astra",
+        "effort": "high", "fast": False, "family": "openai", "weight": 0, "enabled": True,
+    })
     quotas = {
         "codex": _view("codex", 43.0, period="weekly", reset_at=NOW + 2 * DAY, cycle_pct=43.0),
         "bailian": _view("bailian", 4.9, period="monthly", reset_at=NOW + 20 * DAY, cycle_pct=4.9),
@@ -360,7 +363,12 @@ def test_fetchers_populate_cycle_fields_and_last_ok_inherit(pool, iso_home, monk
 def test_cli_rotation_pick_spawn_and_bridge_snapshot_pacing(tmp_path, iso_home, monkeypatch, quota_fixtures, fp):
     # 准备包含周期字段的 v2 缓存 + pools 文件
     pools_file = tmp_path / "MODEL-POOLS.json"
-    pools_file.write_text(json.dumps({"version": 1, "pools": _worker_pools()}), encoding="utf-8")
+    cli_pools = _worker_pools()
+    cli_pools["worker"].insert(0, {
+        "channel": "ao-codex", "harness": "codex", "model": "gpt-6.3-astra",
+        "effort": "high", "fast": False, "family": "openai", "weight": 0, "enabled": True,
+    })
+    pools_file.write_text(json.dumps({"version": 1, "pools": cli_pools}), encoding="utf-8")
 
     write_codex_auth(iso_home, "acct-codex")
     write_kimi_creds(iso_home, "kimi-u")
@@ -1186,3 +1194,94 @@ def test_cross_role_ignores_invalid_timestamp(pool, budget_pool, shared_rotation
         budget_pool, "worker", {"gpt"}, set(), {}, rotation_state=shared_rotation,
         active_counts={}, use_quota=False, window_minutes=60)
     assert meta["bucket_used"] == 5
+
+
+def test_surplus_boost_pool_boundary_guard(pool, tmp_path, monkeypatch):
+    pacing_file = tmp_path / "quota-pacing.json"
+    monkeypatch.setenv("AO_POOL_PACING_CONFIG", str(pacing_file))
+    pacing_file.write_text(json.dumps({
+        "version": 2,
+        "surplus_boost_enabled": True,
+        "boost_rules": {
+            "agy-gemini": {
+                "high": {"model": "gemini-4-hydrogen-xhigh"},
+                "urgent": {"model": "gemini-4-hydrogen-xhigh"},
+            },
+            "codex": {
+                "urgent": {"model": "gpt-6.3-astra", "effort": "ultra", "fast": False},
+            },
+        },
+    }), encoding="utf-8")
+    now_real = time.time()
+    gem_view = _view("agy-gemini", 90.0, period="weekly", reset_at=now_real + 5 * DAY, cycle_pct=90.0)
+    codex_view = _view("codex", 43.0, period="weekly", reset_at=now_real + 2 * DAY, cycle_pct=43.0)
+    gem_entry = {"channel": "ao-agy", "harness": "agy", "model": "gemini-helium-xhigh", "family": "gemini", "weight": 2, "enabled": True}
+    codex_entry = {"channel": "ao-codex", "harness": "codex", "model": "gpt-6.2-sol", "effort": "high", "fast": False, "family": "openai", "weight": 3, "enabled": True}
+
+    # Stale quota-pacing.json cannot switch agy-gemini to an out-of-pool model.
+    b_gem, m_gem = pool.apply_surplus_boost(
+        gem_entry, gem_view, "worker", now=now_real, allowed_models={"gemini-helium-xhigh"}
+    )
+    assert b_gem["model"] == "gemini-helium-xhigh" and m_gem is None
+
+    # In-pool target model is still allowed when explicitly enabled in the role pool.
+    b_gem_ok, m_gem_ok = pool.apply_surplus_boost(
+        gem_entry, gem_view, "worker", now=now_real,
+        allowed_models={"gemini-helium-xhigh", "gemini-4-hydrogen-xhigh"},
+    )
+    assert b_gem_ok["model"] == "gemini-4-hydrogen-xhigh" and m_gem_ok is not None
+
+    # Codex strips out-of-pool model while preserving same-model effort/fast boost.
+    b_codex, m_codex = pool.apply_surplus_boost(
+        codex_entry, codex_view, "worker", now=now_real, allowed_models={"gpt-6.2-sol"}
+    )
+    assert (b_codex["model"], b_codex["effort"], b_codex["fast"]) == ("gpt-6.2-sol", "ultra", False)
+    assert m_codex is not None and m_codex["from"]["model"] == "gpt-6.2-sol" and m_codex["to"]["model"] == "gpt-6.2-sol"
+    b_codex_same, m_codex_same = pool.apply_surplus_boost(
+        {**codex_entry, "effort": "ultra"}, codex_view, "worker", now=now_real, allowed_models={"gpt-6.2-sol"}
+    )
+    assert b_codex_same["model"] == "gpt-6.2-sol" and m_codex_same is None
+
+    # Disabled pool entry must not unlock cross-model boost in select_candidate or rotation preview.
+    pools = {
+        "worker": [
+            {**gem_entry, "resolved_account": "default"},
+            {"channel": "ao-agy", "harness": "agy", "model": "gemini-4-hydrogen-xhigh", "family": "gemini", "weight": 1, "enabled": False, "resolved_account": "default"},
+        ]
+    }
+    chosen, _, _, _, meta = pool.select_candidate(
+        pools, "worker", set(), set(), {}, quotas={"agy-gemini": gem_view},
+        use_quota=True, use_rotation=True, active_counts={},
+    )
+    assert chosen["model"] == "gemini-helium-xhigh" and meta["pacing_boost"] is None
+
+    pools_codex = {
+        "worker": [
+            codex_entry,
+            {"channel": "ao-codex", "harness": "codex", "model": "gpt-6.3-astra", "family": "openai", "weight": 1, "enabled": False},
+        ]
+    }
+    chosen_c, _, _, _, meta_c = pool.select_candidate(
+        pools_codex, "worker", set(), set(), {}, quotas={"codex": codex_view},
+        use_quota=True, use_rotation=True, active_counts={},
+    )
+    assert (chosen_c["model"], chosen_c["effort"]) == ("gpt-6.2-sol", "ultra")
+    assert meta_c["pacing_boost"]["to"] == {"model": "gpt-6.2-sol", "effort": "ultra", "fast": False}
+
+    # cmd_rotation boost_preview and next_picks obey the same guard.
+    pools_file = tmp_path / "MODEL-POOLS.json"
+    pools_file.write_text(json.dumps({"version": 1, "pools": pools}), encoding="utf-8")
+    monkeypatch.setattr(pool, "routing_inputs", lambda *a, **kw: (pools, {"agy-gemini": gem_view}, {}))
+    monkeypatch.setattr(pool, "_fetch_active_ao_counts", lambda: {})
+    from argparse import Namespace
+    import io
+    buf = io.StringIO()
+    monkeypatch.setattr(pool.sys, "stdout", buf)
+    rc = pool.cmd_rotation(Namespace(
+        pools=str(pools_file), role="worker", steps=2, cache_only=True,
+        dashboard=True, json=True, window_min=60, no_quota=False, no_pacing=False,
+    ))
+    assert rc == 0
+    rot = json.loads(buf.getvalue())["roles"]["worker"]
+    assert rot["current"][0]["pacing"]["boost_preview"] is None
+    assert [p["model"] for p in rot["next_picks"]] == ["gemini-helium-xhigh", "gemini-helium-xhigh"]

@@ -2973,7 +2973,7 @@ DEFAULT_PACING_CONFIG = {
     "boost_rules": {
         "codex": {"high": {"effort": "ultra", "fast": False},
                   "urgent": {"model": "gpt-6.3-astra", "effort": "ultra", "fast": False}},
-        "agy-gemini": {"high": {"model": "gemini-4-hydrogen-xhigh"}, "urgent": {"model": "gemini-4-hydrogen-xhigh"}},
+        "agy-gemini": {},
         "minimax": {"high": {"effort": "max"}, "urgent": {"effort": "max"}},
         "kimi-code": {"high": {"model": "kimi-code/k3.1-pro", "effort": "max"},
                       "urgent": {"model": "kimi-code/k3.1-pro", "effort": "max"}},
@@ -3214,6 +3214,7 @@ def apply_surplus_boost(
     role: str,
     now: float | None = None,
     *, use_pacing: bool = True,
+    allowed_models: set[str] | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any] | None]:
     """长窗盈余时为 worker 候选升档思考级别/模型等级；绝不修改原 dict。"""
     base = dict(entry)
@@ -3237,6 +3238,11 @@ def apply_surplus_boost(
     rule = config["boost_rules"].get(prov, {}).get(tier)
     if not rule:
         return base, None
+    rule = dict(rule)
+    if "model" in rule and allowed_models is not None and rule["model"] not in allowed_models:
+        rule.pop("model")
+        if not rule:
+            return base, None
     boosted = {**base, **rule}
     keys = tuple(dict.fromkeys(("model", *rule)))
 
@@ -3482,7 +3488,13 @@ def _select_candidate_unlocked(
         anti_repeat_applied = avoided_bucket or avoided_model
         chosen_base = chosen_row["entry"]
         chosen_qview = routing.quota(chosen_base, chosen_row["provider"], quotas) if (use_quota and quotas) else None
-        chosen, boost_meta = apply_surplus_boost(chosen_base, chosen_qview, role, now=ts_now) if (use_pacing and chosen_qview) else (dict(chosen_base), None)
+        allowed_models = {
+            e["model"] for e in pools.get(role, ())
+            if e.get("enabled", True) and e.get("channel") == chosen_base.get("channel")
+        }
+        chosen, boost_meta = apply_surplus_boost(
+            chosen_base, chosen_qview, role, now=ts_now, allowed_models=allowed_models
+        ) if (use_pacing and chosen_qview) else (dict(chosen_base), None)
         meta.update({
             "rotation_routing": True,
             "window_minutes": float(window_minutes),
@@ -3540,7 +3552,14 @@ def _select_candidate_unlocked(
     chosen_base, chosen_pct, chosen_score = rng.choice(top_band)
     chosen_prov = quota_provider_for_entry(chosen_base)
     chosen_qview = routing.quota(chosen_base, chosen_prov, quotas)
-    chosen, boost_meta = apply_surplus_boost(chosen_base, chosen_qview, role, now=ts_now, use_pacing=use_pacing)
+    allowed_models = {
+        e["model"] for e in pools.get(role, ())
+        if e.get("enabled", True) and e.get("channel") == chosen_base.get("channel")
+    }
+    chosen, boost_meta = apply_surplus_boost(
+        chosen_base, chosen_qview, role, now=ts_now, use_pacing=use_pacing,
+        allowed_models=allowed_models,
+    )
     meta["base_model"] = chosen_base["model"]
     meta["chosen_weight_tier"] = chosen_tier_w
     meta["chosen_provider"] = chosen_prov
@@ -6344,7 +6363,13 @@ def cmd_rotation(args: argparse.Namespace) -> int:
             skip = row["skip_reason"]
             w, u, a = row["weight"], row["used_in_window"], row["active_running"]
             pacing = _public_pacing(row["pacing"])
-            _, boost_meta = apply_surplus_boost(e, qview, r, now=now, use_pacing=use_pacing)
+            allowed_models = {
+                entry["model"] for entry in pools.get(r, ())
+                if entry.get("enabled", True) and entry.get("channel") == e.get("channel")
+            }
+            _, boost_meta = apply_surplus_boost(
+                e, qview, r, now=now, use_pacing=use_pacing, allowed_models=allowed_models
+            )
             boost_preview = _boost_preview_tag(prov, e, boost_meta)
             raw_effort = e.get("effort")
             effort_val = raw_effort.strip() if isinstance(raw_effort, str) and raw_effort.strip() else None

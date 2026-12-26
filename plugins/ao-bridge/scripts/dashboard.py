@@ -62,6 +62,9 @@ _MODEL_ALLOWED_RE = re.compile(r"^[A-Za-z0-9._/:-]+$")
 _HEX16_RE = re.compile(r"[0-9a-fA-F]{16}")
 
 
+_QUOTA_ACCOUNT_KEY_RE = re.compile(r"^acc_[0-9a-f]{12}$")
+
+
 def _binding(row, whitelist):
     if "candidate_key" not in row:
         return {}
@@ -76,11 +79,15 @@ def _binding(row, whitelist):
     provider = row.get("provider")
     if provider not in VALID_PROVIDERS:
         return {}
-    return dict(candidate_key=row["candidate_key"], account=account, resolved_account=key,
-                binding_mode="strict" if account != "default" else "auto",
-                merged_indices=[v for v in row.get("merged_indices", []) if type(v) is int and v >= 0],
-                account_alias=routing.label(row.get("account_alias")), org_name=routing.label(row.get("org_name")),
-                bucket_key=f"{provider}::{key}")
+    out = dict(candidate_key=row["candidate_key"], account=account, resolved_account=key,
+               binding_mode="strict" if account != "default" else "auto",
+               merged_indices=[v for v in row.get("merged_indices", []) if type(v) is int and v >= 0],
+               account_alias=routing.label(row.get("account_alias")), org_name=routing.label(row.get("org_name")),
+               bucket_key=f"{provider}::{key}")
+    q_key = row.get("quota_account_key")
+    if isinstance(q_key, str) and _QUOTA_ACCOUNT_KEY_RE.fullmatch(q_key):
+        out["quota_account_key"] = q_key
+    return out
 
 
 def _project_rotation_role(

@@ -875,11 +875,11 @@ def test_agy_null_org_requires_unique_email_claim():
         assert widget.accounts.pair("ao-agy", members, quotas, [], set()) == expected
 
 
-def test_agy_null_org_is_provider_specific():
+def test_null_org_is_provider_specific():
     row = dict(quota("real", 70), org_id=None)
     assert widget.accounts.quota_version(row) is None
-    assert widget.accounts.quota_version(row, "codex") is None
-    for provider in ("agy-gemini", "agy-claude"):
+    assert widget.accounts.quota_version(row, "kimi-code") is None
+    for provider in ("codex", "agy-gemini", "agy-claude"):
         assert widget.accounts.quota_version(row, provider)["org_id"] is None
         assert widget.accounts.quota_version(dict(row, org_id=""), provider) is None
         assert widget.accounts.quota_version(dict(row, identity_verified=False), provider) is None
@@ -1043,3 +1043,180 @@ def test_parallel_accounts_unpaired_status(ao, pool):
     assert result.returncode == 0, result.stderr
     blocked, unpaired = [line for line in result.stdout.splitlines() if ao.row["model"] in line]
     assert "auth_blocked" in blocked and "unpaired" in unpaired
+
+
+def test_codex_null_org_autopair_list_and_dhondt_rotation(pool, ao):
+    reset = time.time() + 7 * 86400
+    ao.accounts = [
+        dict(real_account("codex", "a"), email=" Alpha@Example.Invalid ", orgId="acct-codex-alpha", alias="主号", default=True),
+        dict(real_account("codex", "b"), email=" Beta@Example.Invalid ", orgId="acct-codex-beta", alias="备号", default=False),
+    ]
+    digest_a = claim("quota-claim:v1\0codex\0acct-codex-alpha\0")
+    digest_b = claim("quota-claim:v1\0codex\0acct-codex-beta\0")
+    qkey_a, qkey_b = "acc_00000000000a", "acc_00000000000b"
+    ao.snapshot["channels"] = [dict(id="codex", accounts=[
+        dict(quota("a", 80), account_key=qkey_a, org_id=None, claim_digest=digest_a,
+             gauges=[dict(remaining_pct=80, period="周", resets_at=reset)]),
+        dict(quota("b", 60), account_key=qkey_b, org_id=None, claim_digest=digest_b,
+             gauges=[dict(remaining_pct=60, period="周", resets_at=reset)]),
+    ])]
+    ao.save()
+    write_json(ao.pools, {"pools": {"worker": [dict(ao.row, account="default")]}})
+
+    buckets = pool.account_buckets()
+    key_a, key_b = ao.key("a"), ao.key("b")
+    for key, qkey, pct, acct_id, email in (
+        (key_a, qkey_a, 80, "acct-codex-alpha", "alpha@example.invalid"),
+        (key_b, qkey_b, 60, "acct-codex-beta", "beta@example.invalid"),
+    ):
+        view = buckets[f"codex::{key}"]
+        assert (view["paired"], view["link_state"], view["quota_state"], view["remaining_pct"]) == (
+            True, "paired", "measured", pct
+        )
+        assert view["quota_account_key"] == qkey
+        assert view["recommendation_eligible"] is True
+        slot = next(m for m in ao.members().values() if m["ao_account_key"] == key)
+        assert slot["claim_digest"] is None
+        assert slot["account_claim_digest"] == claim(f"quota-claim:v1\0codex\0{acct_id}\0")
+        assert slot["ao_identity_version"] == claim(f"ao:v1\0ao-codex\0email:{email}\0{acct_id}")
+        assert slot["gen"] == 1
+
+    links = json.loads(ao.links.read_text())["links"]
+    assert len(links) == 2
+    assert {x["basis"] for x in links} == {"canonical_id_match"}
+    assert all(x["quota_identity_version"]["org_id"] is None for x in links)
+
+    dir_text = ao.directory.read_text()
+    links_text = ao.links.read_text()
+    for content in (dir_text, links_text):
+        assert "@" not in content and "example.invalid" not in content.lower()
+        assert not re.search(r"@|[a-f0-9]{16}", content, re.IGNORECASE)
+
+    listing_text = run_pool_cli(["list"])
+    listing_json = run_pool_cli(["list", "--json"])
+    assert listing_text.returncode == 0 and listing_json.returncode == 0
+    summary, roles_text = listing_text.stdout.split("[worker]")
+    assert "paired" in summary and "codex=80.0%" in summary and "codex=60.0%" in summary
+    assert roles_text.count("ready") == 2
+    parsed_list = json.loads(listing_json.stdout)
+    paired_states = {
+        x["account_key"]: x["buckets"]["codex"] for x in parsed_list["channel_accounts"]["ao-codex"]
+    }
+    assert set(paired_states) == {key_a, key_b}
+    assert all(v["paired"] and v["link_state"] == "paired" for v in paired_states.values())
+    assert {
+        x["account_key"]: x["quota_account_key"] for x in parsed_list["channel_accounts"]["ao-codex"]
+    } == {key_a: qkey_a, key_b: qkey_b}
+
+    rotation = run_pool_cli(["rotation", "--dashboard", "--json", "--steps", "4"])
+    assert rotation.returncode == 0, rotation.stderr
+    role = json.loads(rotation.stdout)["roles"]["worker"]
+    assert {r["resolved_account"] for r in role["current"]} == {key_a, key_b}
+    assert {r["resolved_account"]: r["quota_account_key"] for r in role["current"]} == {
+        key_a: qkey_a, key_b: qkey_b
+    }
+    assert all(r["skip_reason"] is None for r in role["current"])
+    assert [p["resolved_account"] for p in role["next_picks"]] == [key_a, key_b, key_a, key_b]
+    assert [p["quota_account_key"] for p in role["next_picks"]] == [qkey_a, qkey_b, qkey_a, qkey_b]
+
+
+def test_codex_null_org_mismatch_invalidates_and_blocks_manual_link(pool, ao):
+    ao.accounts = [
+        dict(real_account("codex", "a"), email="alpha@example.invalid", orgId="acct-codex-alpha", default=True),
+        dict(real_account("codex", "b"), email="beta@example.invalid", orgId="acct-codex-beta", default=False),
+    ]
+    ao.snapshot["channels"] = [dict(id="codex", accounts=[
+        dict(quota("a", 80), org_id=None, claim_digest=claim("quota-claim:v1\0codex\0acct-codex-alpha\0")),
+        dict(quota("b", 60), org_id=None, claim_digest=claim("quota-claim:v1\0codex\0acct-codex-beta\0")),
+    ])]
+    ao.save()
+    pool.account_buckets()
+    key_a, key_b = ao.key("a"), ao.key("b")
+
+    # Changing orgId breaks automatic pairing immediately and manual link refuses with LINK_IDENTITY_CONFLICT (exit 2).
+    ao.accounts[1]["orgId"] = "acct-codex-gamma"
+    buckets = pool.account_buckets()
+    assert buckets[f"codex::{key_a}"]["paired"] is True
+    assert buckets[f"codex::{key_b}"]["paired"] is False
+    assert buckets[f"codex::{key_b}"]["link_state"] == "link_stale"
+    assert buckets[f"codex::{key_b}"]["remaining_pct"] is None
+    assert ao.command("unlink", "b", "b").returncode == 0
+    conflict = ao.command("link", "b", "b")
+    assert conflict.returncode == 2 and "LINK_IDENTITY_CONFLICT" in conflict.stderr
+
+    # Enterprise orgId or agy account with orgId cannot bind to a null-org quota entry.
+    ent = widget.accounts.reconcile([], [dict(execution("ent"), orgId="org-enterprise", claim_digest=None)])[0]
+    agy_org = widget.accounts.reconcile([], [dict(real_account("agy", "o"), orgId="org-agy")])[0]
+    qv_null = {"claim_digest": claim("quota-claim:v1\0codex\0acct-codex-beta\0"), "org_id": None, "gen": 1}
+    assert widget.accounts._conflict(ent, qv_null) is True
+    assert widget.accounts._conflict(agy_org, qv_null) is True
+
+
+def test_codex_null_org_shared_org_fail_closed(pool, ao):
+    shared_digest = claim("quota-claim:v1\0codex\0acct-codex-shared\0")
+    ao.accounts = [
+        dict(real_account("codex", "a"), email="alpha@example.invalid", orgId="acct-codex-shared", default=True),
+        dict(real_account("codex", "b"), email="beta@example.invalid", orgId="acct-codex-shared", default=False),
+    ]
+    ao.snapshot["channels"] = [dict(id="codex", accounts=[
+        dict(quota("a", 80), org_id=None, claim_digest=shared_digest),
+        dict(quota("b", 60), org_id=None, claim_digest=claim("quota-claim:v1\0codex\0acct-codex-other\0")),
+    ])]
+    ao.save()
+    buckets = pool.account_buckets()
+    assert not any(v["paired"] for v in buckets.values())
+    assert not ao.links.exists() or not json.loads(ao.links.read_text())["links"]
+
+    # An existing canonical_id_match also immediately stops when a second seat shares the same orgId.
+    ao.accounts.pop()
+    assert pool.account_buckets()[f"codex::{ao.key('a')}"]["paired"] is True
+    ao.accounts.append(dict(real_account("codex", "b"), email="beta@example.invalid",
+                            orgId="acct-codex-shared", default=False))
+    buckets = pool.account_buckets()
+    assert not any(v["paired"] for v in buckets.values())
+
+
+def test_codex_null_org_requires_unique_account_claim_and_preserves_identity():
+    digest = claim("quota-claim:v1\0codex\0acct-codex-unique\0")
+    user = dict(real_account("codex", "a"), email="person@example.invalid", orgId="acct-codex-unique")
+    other = dict(real_account("codex", "b"), email="other@example.invalid", orgId="acct-codex-unique", default=False)
+    proof = {"claim_digest": digest, "org_id": None, "gen": 1}
+
+    # Preserve existing ao_identity_version and gen across reconcile.
+    prior_member, = widget.accounts.reconcile([], [user])
+    assert prior_member["ao_identity_version"] == claim("ao:v1\0ao-codex\0email:person@example.invalid\0acct-codex-unique")
+    assert prior_member["gen"] == 1
+    reconciled_again, = widget.accounts.reconcile([prior_member], [user])
+    assert reconciled_again["ao_identity_version"] == prior_member["ao_identity_version"]
+    assert reconciled_again["gen"] == 1
+
+    for second, quotas, expected in [
+        (other, {"a": proof}, {}),
+        (dict(other, claimDigest=digest), {"a": proof}, {"b": "a"}),
+        (dict(other, orgId="acct-codex-other", claimDigest=digest), {"a": proof}, {}),
+        (None, {"a": proof, "b": proof}, {}),
+    ]:
+        rows = widget.accounts.reconcile([], [user, second] if second else [user])
+        members = {row["external_ref"].removeprefix("private-"): row for row in rows}
+        assert widget.accounts.pair("ao-codex", members, quotas, [], set()) == expected
+
+
+@pytest.mark.parametrize("bad_key,expect_paired", [
+    ("acc_short", True),
+    ("other_key", True),
+    ("acc_" + "a" * 16, False),
+    ("acc_00000000000A", False),
+])
+def test_bucket_rejects_non_public_quota_account_key(pool, ao, bad_key, expect_paired):
+    digest = claim("quota-claim:v1\0codex\0acct-codex-badkey\0")
+    ao.accounts = [
+        dict(real_account("codex", "a"), email="alpha@example.invalid", orgId="acct-codex-badkey", default=True),
+    ]
+    ao.snapshot["channels"] = [dict(id="codex", accounts=[
+        dict(quota("a", 80), account_key=bad_key, org_id=None, claim_digest=digest),
+    ])]
+    ao.save()
+    buckets = pool.account_buckets()
+    view = buckets[f"codex::{ao.key('a')}"]
+    assert view["paired"] is expect_paired
+    assert view["quota_account_key"] is None

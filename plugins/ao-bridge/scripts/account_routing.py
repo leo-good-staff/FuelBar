@@ -62,21 +62,37 @@ def bucket_error(row):
         return "limits_missing" if "limits_missing" in states else "unknown"
 
 
+_QUOTA_ACCOUNT_KEY_RE = re.compile(r"^acc_[0-9a-f]{12}$")
+
+
+def _quota_account_key(value):
+    return value if isinstance(value, str) and _QUOTA_ACCOUNT_KEY_RE.fullmatch(value) else None
+
+
 def channel_accounts(buckets):
     channels = {channel: {} for channel in REGISTRY}
+    quota_keys = {}
     for bucket, view in buckets.items():
         provider, key = bucket.split("::")
-        accounts = channels[NATIVE[provider]]
+        channel = NATIVE[provider]
+        accounts = channels[channel]
         cap = capability(provider)
         cap.pop("quota_provider")
         item = accounts.setdefault(key, dict(account_key=key, alias=view["alias"], org_name=view["org_name"],
-                                             is_default=view["is_default"], auth_state="unknown", buckets={}, **cap))
+                                             is_default=view["is_default"], auth_state="unknown",
+                                             quota_account_key=None, buckets={}, **cap))
+        q_key = _quota_account_key(view.get("quota_account_key"))
+        if q_key:
+            quota_keys.setdefault((channel, key), set()).add(q_key)
         item["buckets"][provider] = {k: view[k] for k in ("remaining_pct", "status", "error_code",
                                                            "paired", "link_state", "recommendation_eligible")}
         if view["error_code"] in ("auth_blocked", "account_missing"):
             item["auth_state"] = view["error_code"]
         elif view["status"] == "ok" and item["auth_state"] == "unknown":
             item["auth_state"] = "ok"
+    for (channel, key), values in quota_keys.items():
+        if len(values) == 1:
+            channels[channel][key]["quota_account_key"] = next(iter(values))
     return {channel: list(items.values()) for channel, items in channels.items()}
 
 
@@ -87,11 +103,15 @@ def _bindings(entry, provider, buckets, *, expand):
     def resolved(key):
         bucket = f"{provider}::{key}"
         view = buckets.get(bucket, {})
-        return {
+        out = {
             "account": raw, "resolved_account": key, "intended_ao_account_key": key, "bucket_key": bucket,
             "binding_mode": "auto" if raw == "default" else "strict",
             "account_alias": view.get("alias"), "org_name": view.get("org_name"),
         }
+        q_key = _quota_account_key(view.get("quota_account_key"))
+        if q_key:
+            out["quota_account_key"] = q_key
+        return out
 
     key = raw
     if raw == "default" and options:
@@ -163,7 +183,8 @@ def quota(entry, provider, quotas):
 
 def public_binding(entry):
     return {k: entry[k] for k in ("candidate_key", "account", "resolved_account", "account_alias",
-                                  "org_name", "bucket_key", "binding_mode", "merged_indices", "intended_ao_account_key") if k in entry}
+                                  "org_name", "bucket_key", "binding_mode", "merged_indices",
+                                  "intended_ao_account_key", "quota_account_key") if k in entry}
 
 
 def state_key(entry):

@@ -328,6 +328,7 @@ def daemon_bucket_quotas(path, now, *, links, unlinked=None, command=None):
                             identity_version=identity_version(member) if verified else None,
                             legacy_keys=legacy, is_default=member.get("is_default") is True,
                             paired=verified, link_state="paired" if verified else "link_stale" if e in saved else "unpaired",
+                            quota_account_key=routing._quota_account_key(q) if verified else None,
                             remaining_pct=None, status="unknown" if error else "ok", error_code=error,
                             routing_effect="blocked" if blocked else "unknown" if error else "normal",
                             quota_state="blocked" if blocked else "stale" if error == "stale" else "unknown" if error else "measured",
