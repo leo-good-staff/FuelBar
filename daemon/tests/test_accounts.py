@@ -1193,6 +1193,8 @@ def test_agy_isolation_survives_stream_while_canary_pending(agy_env, verified_ag
 def test_agy_isolation_requires_prior_snapshot_verification(agy_env, capsys):
     home = agy_env["home"]
     _register_agy_ab(agy_env, capsys)
+    # Remove the snapshot seeded during add to test partial refresh with no prior verification.
+    snapshot_path(home).unlink(missing_ok=True)
     run_refresh(home, provider_filter="codex", lock_checker=lambda: False)
     assert _agy_isolation_verified(home) is False
 
@@ -2052,7 +2054,8 @@ def test_first_refresh_round_without_snapshot(codex_env, capsys, case, stream):
     res_a = _cli(capsys, "accounts", "add", "--provider", "codex", "--codex-home", str(codex_env["dir_a"]))
     key_a = res_a["accounts"][0]["account_key"]
     snap_file = snapshot_path(codex_env["home"])
-    assert not snap_file.exists()
+    assert snap_file.exists()
+    snap_file.unlink()
 
     dir_a_res = str(codex_env["dir_a"].resolve())
     if case == "swap":
@@ -2160,3 +2163,234 @@ def test_accounts_list_stays_readable_while_refresh_lock_is_held(codex_env, caps
                 "--account", key_a, "--alias", "Locked", code=2,
             )
             assert blocked["accounts_error"] == "locked", action
+
+
+@pytest.mark.parametrize("provider", ["codex", "antigravity"])
+def test_live_isolation_verified_in_account_commands_and_fail_closed(provider, request, capsys):
+    """accounts list/alias/default/remove and _base_result reflect live snapshot verification and fail closed."""
+    from ai_quota_daemon.account_login import _base_result
+    from ai_quota_daemon.account_registry import edit_local_members, local_registry_path
+
+    if provider == "codex":
+        env = request.getfixturevalue("codex_env")
+        home = env["home"]
+        plugin = CodexProvider()
+        key_a, key_b = _register_ab(env, capsys)
+    else:
+        env = request.getfixturevalue("agy_env")
+        home = env["home"]
+        plugin = AntigravityProvider()
+        key_a, key_b = _register_agy_ab(env, capsys)
+
+    # Without a verified snapshot, capabilities must stay False (fail-closed).
+    snap_file = snapshot_path(home)
+    snap_file.unlink(missing_ok=True)
+    assert _cli(capsys, "accounts", "list", "--provider", provider)["isolation_verified"] is False
+    assert _base_result(plugin, home)["isolation_verified"] is False
+
+    # After verification refresh, all read/manage responses must report isolation_verified=True.
+    snap = _cli(capsys, "refresh-now", "--provider", provider)
+    assert next(p["isolation_verified"] for p in snap["provider_registry"] if p["id"] == provider) is True
+    assert _cli(capsys, "accounts", "list", "--provider", provider)["isolation_verified"] is True
+    assert _base_result(plugin, home)["isolation_verified"] is True
+    assert _cli(capsys, "accounts", "alias", "--provider", provider, "--account", key_a, "--alias", "Renamed")["isolation_verified"] is True
+    assert _cli(capsys, "accounts", "default", "--provider", provider, "--account", key_b)["isolation_verified"] is True
+
+    # Fail-closed when snapshot claims unverified, channel has isolation_unverified, or member is unverified.
+    saved = load_snapshot(home)
+    unverified_reg = [
+        {**dict(item), "isolation_verified": False} if item.get("id") == provider else dict(item)
+        for item in saved.provider_registry
+    ]
+    save_snapshot(replace(saved, provider_registry=unverified_reg), home)
+    assert _cli(capsys, "accounts", "list", "--provider", provider)["isolation_verified"] is False
+    assert _base_result(plugin, home)["isolation_verified"] is False
+
+    err_channels = [
+        replace(ch, accounts_error="isolation_unverified") if ch.provider == provider else ch
+        for ch in saved.channels
+    ]
+    save_snapshot(replace(saved, channels=err_channels), home)
+    assert _cli(capsys, "accounts", "list", "--provider", provider)["isolation_verified"] is False
+
+    save_snapshot(saved, home)
+    reg_path = local_registry_path(home, provider)
+    with edit_local_members(reg_path, home=home) as members:
+        members[0]["state"] = "isolation_unverified"
+    assert _cli(capsys, "accounts", "list", "--provider", provider)["isolation_verified"] is False
+
+    with edit_local_members(reg_path, home=home) as members:
+        members[0]["state"] = "active"
+    assert _cli(capsys, "accounts", "list", "--provider", provider)["isolation_verified"] is True
+
+    # Removing one of two accounts preserves True; removing the last drops back to False.
+    assert _cli(capsys, "accounts", "remove", "--provider", provider, "--account", key_a)["isolation_verified"] is True
+    assert _cli(capsys, "accounts", "remove", "--provider", provider, "--account", key_b)["isolation_verified"] is False
+
+
+@pytest.mark.parametrize("provider", ["codex", "antigravity"])
+def test_prepare_add_parallel_canary_failure_rejects_even_when_target_succeeds(provider, request, monkeypatch, capsys):
+    """Concurrent prepare_add must reject adding when canary fails even if target probe succeeds."""
+    import threading
+    from ai_quota_daemon.account_registry import local_registry_path
+
+    if provider == "codex":
+        env = request.getfixturevalue("codex_env")
+        home = env["home"]
+        target = env["dir_a"]
+        flag = "--codex-home"
+        plugin = CodexProvider()
+        target_fn_name = "_probe_with_cache"
+        target_owner = plugin.account_adapter
+    else:
+        import ai_quota_daemon.providers.antigravity as agy_mod
+        env = request.getfixturevalue("agy_env")
+        home = env["home"]
+        target = env["dir_a"]
+        flag = "--gemini-dir"
+        plugin = AntigravityProvider()
+        target_fn_name = "_probe_gemini_dir"
+        target_owner = agy_mod
+
+    orig_canary = plugin.account_adapter.check_isolation_canary
+    orig_target = getattr(target_owner, target_fn_name)
+    state = {"in_flight": 0, "max_in_flight": 0, "canary": 0, "target": 0}
+    lock = threading.Lock()
+
+    def _enter(kind: str):
+        with lock:
+            state[kind] += 1
+            state["in_flight"] += 1
+            state["max_in_flight"] = max(state["max_in_flight"], state["in_flight"])
+
+    def _exit():
+        with lock:
+            state["in_flight"] -= 1
+
+    def fake_canary(timeout, home=None):
+        _enter("canary")
+        try:
+            time.sleep(0.2)
+            return False, "isolation_unverified"
+        finally:
+            _exit()
+
+    def fake_target(*args, **kwargs):
+        _enter("target")
+        try:
+            time.sleep(0.2)
+            return orig_target(*args, **kwargs)
+        finally:
+            _exit()
+
+    monkeypatch.setattr(plugin.account_adapter, "check_isolation_canary", fake_canary)
+    monkeypatch.setattr(target_owner, target_fn_name, fake_target)
+
+    res = _cli(capsys, "accounts", "add", "--provider", provider, flag, str(target), code=2)
+    assert res["accounts_error"] == "isolation_unverified"
+    assert res["isolation_verified"] is False
+    assert state["canary"] == 1
+    assert state["target"] == 1
+    assert state["max_in_flight"] == 2
+    assert not local_registry_path(home, provider).exists()
+    assert not snapshot_path(home).exists()
+    assert orig_canary is not None
+
+
+@pytest.mark.parametrize("provider", ["codex", "antigravity"])
+@pytest.mark.parametrize("failing", ["canary", "target", "default"])
+@pytest.mark.parametrize(
+    ("exc_kind", "expected_err"),
+    [
+        ("timeout_expired", "timeout"),
+        ("timeout_error", "timeout"),
+        ("runtime", "source_unavailable"),
+    ],
+)
+def test_prepare_add_future_exceptions_converge_at_cli(
+    provider, failing, exc_kind, expected_err, request, monkeypatch, capsys,
+):
+    """Any exception raised by prepare_add worker futures must converge to structured JSON at CLI."""
+    from ai_quota_daemon.account_registry import local_registry_path
+
+    if provider == "codex":
+        env = request.getfixturevalue("codex_env")
+        home = env["home"]
+        default_dir = home / ".codex"
+        target = env["dir_a"]
+        flag = "--codex-home"
+        isolated_kind = "codex_home"
+        plugin = CodexProvider()
+        orig_target = plugin.account_adapter._probe_with_cache
+        target_owner = plugin.account_adapter
+        target_fn_name = "_probe_with_cache"
+        dir_arg_index = 2
+    else:
+        import ai_quota_daemon.providers.antigravity as agy_mod
+        env = request.getfixturevalue("agy_env")
+        home = env["home"]
+        default_dir = home / ".gemini"
+        target = env["dir_a"]
+        flag = "--gemini-dir"
+        isolated_kind = "gemini_dir"
+        plugin = AntigravityProvider()
+        orig_target = agy_mod._probe_gemini_dir
+        target_owner = agy_mod
+        target_fn_name = "_probe_gemini_dir"
+        dir_arg_index = 1
+
+    default_dir.mkdir(mode=0o700, exist_ok=True)
+    default_resolved = default_dir.resolve(strict=False)
+    calls = {"canary": 0, "target": 0, "default": 0}
+
+    def _make_exc():
+        if exc_kind == "timeout_expired":
+            return subprocess.TimeoutExpired("probe", 0.1)
+        if exc_kind == "timeout_error":
+            return TimeoutError("probe timed out")
+        return RuntimeError("probe boom")
+
+    def fake_canary(timeout, home=None):
+        calls["canary"] += 1
+        if failing == "canary":
+            raise _make_exc()
+        return True, None
+
+    def fake_probe(*args, **kwargs):
+        probed_dir = Path(args[dir_arg_index]).resolve(strict=False)
+        if probed_dir == default_resolved:
+            calls["default"] += 1
+            if failing == "default":
+                raise _make_exc()
+            if failing in ("canary", "target"):
+                raise RuntimeError("peer default boom")
+            return {"consistent_identity": False, "error_code": "auth_blocked"}
+        calls["target"] += 1
+        if failing == "target":
+            raise _make_exc()
+        if failing == "canary":
+            raise RuntimeError("peer target boom")
+        return orig_target(*args, **kwargs)
+
+    monkeypatch.setattr(plugin.account_adapter, "check_isolation_canary", fake_canary)
+    monkeypatch.setattr(target_owner, target_fn_name, fake_probe)
+
+    if failing == "default":
+        res = _cli(capsys, "accounts", "add", "--provider", provider, flag, str(target), code=0)
+        assert res["accounts_error"] is None
+        assert res["isolation_verified"] is True
+        assert len(res["accounts"]) == 1
+        assert res["accounts"][0]["is_default"] is True
+        members = json.loads(local_registry_path(home, provider).read_text(encoding="utf-8"))["members"]
+        assert len(members) == 1
+        assert members[0]["locator"] == {"kind": isolated_kind, "path": str(target.resolve())}
+        snap = json.loads(snapshot_path(home).read_text(encoding="utf-8"))
+        assert next(p["isolation_verified"] for p in snap["provider_registry"] if p["id"] == provider) is True
+    else:
+        res = _cli(capsys, "accounts", "add", "--provider", provider, flag, str(target), code=2)
+        assert res["accounts_error"] == expected_err
+        assert res["isolation_verified"] is (failing == "target")
+        assert not local_registry_path(home, provider).exists()
+        assert not snapshot_path(home).exists()
+
+    assert calls == {"canary": 1, "target": 1, "default": 1}

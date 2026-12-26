@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 import hashlib
 import json
 import math
@@ -552,6 +554,26 @@ def _probe_codex_home(
     }
 
 
+def _initial_reading_from_probe(probe_res: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "status": "ok" if probe_res.get("error_code") is None else "unknown",
+        "error_code": probe_res.get("error_code"),
+        "identity_verified": True,
+        "claim_digest": probe_res["claim_digest"],
+        "gauges_by_channel": probe_res.get("gauges_by_channel") or {},
+        "updated_at": probe_res.get("updated_at"),
+    }
+
+
+def _await_probe_future(fut) -> dict[str, Any]:
+    try:
+        return fut.result()
+    except (TimeoutError, subprocess.TimeoutExpired):
+        return {"consistent_identity": False, "error_code": "timeout"}
+    except Exception:
+        return {"consistent_identity": False, "error_code": "source_unavailable"}
+
+
 class CodexAccountAdapter:
     """Isolated local CODEX_HOME adapter using short-lived `codex app-server` stdio."""
 
@@ -667,21 +689,46 @@ class CodexAccountAdapter:
         if not target_path.is_dir():
             return [], "source_missing", False, "指定的 CODEX_HOME 目录不存在"
 
-        iso_ok, canary_err = self.check_isolation_canary(timeout, home=home)
-        if not iso_ok:
-            return [], canary_err or "isolation_unverified", False, "空 CODEX_HOME 隔离哨兵未通过"
-
         codex_bin = find_executable("codex", home, env_var="CODEX_BIN")
         if codex_bin is None:
             return [], "source_missing", False, "未找到 codex CLI"
 
-        probed = self._probe_with_cache(codex_bin, home, target_path, timeout)
-        if not probed.get("consistent_identity"):
-            return [], probed.get("error_code") or "identity_unknown", True, "四向身份核验未通过"
-
         default_path = (home / ".codex").resolve(strict=False)
         existing_active = [m for m in members if m.get("state") != "account_missing"]
         existing_paths = {resolve_locator_path(m["locator"], home) for m in existing_active}
+        need_default_probe = (
+            not existing_active
+            and target_path != default_path
+            and default_path.is_dir()
+            and not is_forbidden_ao_path(default_path, home)
+        )
+        with ThreadPoolExecutor(max_workers=3 if need_default_probe else 2) as pool:
+            canary_fut = pool.submit(self.check_isolation_canary, timeout, home=home)
+            target_fut = pool.submit(self._probe_with_cache, codex_bin, home, target_path, timeout)
+            default_fut = (
+                pool.submit(self._probe_with_cache, codex_bin, home, default_path, timeout)
+                if need_default_probe
+                else None
+            )
+            try:
+                iso_ok, canary_err = canary_fut.result()
+            except (TimeoutError, subprocess.TimeoutExpired):
+                iso_ok, canary_err = False, "timeout"
+            except Exception:
+                iso_ok, canary_err = False, "source_unavailable"
+            if not iso_ok:
+                with suppress(Exception):
+                    target_fut.result()
+                if default_fut is not None:
+                    with suppress(Exception):
+                        default_fut.result()
+                return [], canary_err or "isolation_unverified", False, "空 CODEX_HOME 隔离哨兵未通过"
+            probed = _await_probe_future(target_fut)
+            def_probe = _await_probe_future(default_fut) if default_fut is not None else None
+
+        if not probed.get("consistent_identity"):
+            return [], probed.get("error_code") or "identity_unknown", True, "四向身份核验未通过"
+
         matched = next(
             (m for m in existing_active if m.get("claim_digest") == probed["claim_digest"]),
             None,
@@ -704,46 +751,43 @@ class CodexAccountAdapter:
             return [], "identity_conflict", True, message
 
         to_add: list[dict[str, Any]] = []
-        if not existing_active and target_path != default_path and default_path.is_dir():
-            if not is_forbidden_ao_path(default_path, home):
-                def_probe = self._probe_with_cache(codex_bin, home, default_path, timeout)
-                if def_probe.get("consistent_identity"):
-                    if def_probe["claim_digest"] == probed["claim_digest"]:
-                        if spec.get("adopt_isolated_slot"):
-                            pass
-                        elif spec.get("collapse_matching_default"):
-                            return [
-                                new_member_entry(
-                                    source_kind="local_native",
-                                    locator={"kind": "codex_default"},
-                                    org_id=def_probe.get("org_id"),
-                                    org_name=def_probe.get("org_name"),
-                                    account_fp8=def_probe["account_fp8"],
-                                    claim_digest=def_probe["claim_digest"],
-                                    identity_verified=True,
-                                    is_default=True,
-                                    alias=str(spec.get("alias") or ""),
-                                    state="active",
-                                )
-                            ], None, True, None
-                        else:
-                            return [], "identity_conflict", False, "默认目录与指定目录返回相同规范身份，拒绝重复登记"
-                    if def_probe["claim_digest"] != probed["claim_digest"]:
-                        to_add.append(
-                            new_member_entry(
-                                source_kind="local_native",
-                                locator={"kind": "codex_default"},
-                                org_id=def_probe.get("org_id"),
-                                org_name=def_probe.get("org_name"),
-                                account_fp8=def_probe["account_fp8"],
-                                claim_digest=def_probe["claim_digest"],
-                                identity_verified=True,
-                                is_default=True,
-                                alias="",
-                                state="active",
-                            )
-                        )
-                        to_add[-1]["_implicit_default_backfill"] = True
+        if def_probe is not None and def_probe.get("consistent_identity"):
+            if def_probe["claim_digest"] == probed["claim_digest"]:
+                if spec.get("adopt_isolated_slot"):
+                    pass
+                elif spec.get("collapse_matching_default"):
+                    entry = new_member_entry(
+                        source_kind="local_native",
+                        locator={"kind": "codex_default"},
+                        org_id=def_probe.get("org_id"),
+                        org_name=def_probe.get("org_name"),
+                        account_fp8=def_probe["account_fp8"],
+                        claim_digest=def_probe["claim_digest"],
+                        identity_verified=True,
+                        is_default=True,
+                        alias=str(spec.get("alias") or ""),
+                        state="active",
+                    )
+                    entry["_initial_reading"] = _initial_reading_from_probe(def_probe)
+                    return [entry], None, True, None
+                else:
+                    return [], "identity_conflict", False, "默认目录与指定目录返回相同规范身份，拒绝重复登记"
+            if def_probe["claim_digest"] != probed["claim_digest"]:
+                default_entry = new_member_entry(
+                    source_kind="local_native",
+                    locator={"kind": "codex_default"},
+                    org_id=def_probe.get("org_id"),
+                    org_name=def_probe.get("org_name"),
+                    account_fp8=def_probe["account_fp8"],
+                    claim_digest=def_probe["claim_digest"],
+                    identity_verified=True,
+                    is_default=True,
+                    alias="",
+                    state="active",
+                )
+                default_entry["_implicit_default_backfill"] = True
+                default_entry["_initial_reading"] = _initial_reading_from_probe(def_probe)
+                to_add.append(default_entry)
 
         locator = (
             {"kind": "codex_default"}
@@ -751,22 +795,22 @@ class CodexAccountAdapter:
             else {"kind": "codex_home", "path": str(target_path)}
         )
         is_default = bool(adopt_existing["is_default"]) if adopt_existing is not None else (not existing_active) and (not to_add)
-        to_add.append(
-            new_member_entry(
-                source_kind="local_native",
-                locator=locator,
-                org_id=probed.get("org_id"),
-                org_name=probed.get("org_name"),
-                account_fp8=probed["account_fp8"],
-                claim_digest=probed["claim_digest"],
-                identity_verified=True,
-                is_default=is_default,
-                alias=str(spec.get("alias") or ""),
-                state="active",
-            )
+        target_entry = new_member_entry(
+            source_kind="local_native",
+            locator=locator,
+            org_id=probed.get("org_id"),
+            org_name=probed.get("org_name"),
+            account_fp8=probed["account_fp8"],
+            claim_digest=probed["claim_digest"],
+            identity_verified=True,
+            is_default=is_default,
+            alias=str(spec.get("alias") or ""),
+            state="active",
         )
+        target_entry["_initial_reading"] = _initial_reading_from_probe(probed)
         if adopt_existing is not None:
-            to_add[-1]["_adopt_target_key"] = adopt_existing["account_key"]
+            target_entry["_adopt_target_key"] = adopt_existing["account_key"]
+        to_add.append(target_entry)
         return to_add, None, True, None
 
 

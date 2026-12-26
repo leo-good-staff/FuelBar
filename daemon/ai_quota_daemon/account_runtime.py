@@ -35,7 +35,7 @@ from .account_identity import (
 )
 from .base import ChannelResult
 from .config import load_daemon_config
-from .credentials import atomic_write_json
+from .credentials import atomic_write_json, resolve_home
 from .schema import AccountQuota, ChannelQuota, SnapshotV2, utc_iso
 from .store import acquire_refresh_lock, load_snapshot, save_snapshot, snapshot_path
 
@@ -434,6 +434,108 @@ def _local_default_account(plugin, home: Path) -> list[dict[str, Any]]:
     }]
 
 
+def _live_capabilities(plugin, home: Path) -> dict[str, Any]:
+    resolved = resolve_home(home)
+    if getattr(plugin, "account_adapter", None) is None:
+        return format_capabilities(plugin.account_capabilities(resolved))
+    return format_capabilities(AccountBatch(resolved, refresh=False).capabilities_for(plugin))
+
+
+def _seed_snapshot_after_add(
+    plugin,
+    home: Path,
+    committed_members: list[dict[str, Any]],
+    initial_readings: dict[str, dict[str, Any]],
+) -> bool:
+    """Atomically persist initial verified snapshot after `add` commits local-registry.json.
+
+    Caller MUST hold `acquire_refresh_lock(home)`.
+    """
+    from .providers import builtin_plugins
+    from .scheduler import is_auto_refresh_enabled, is_screen_locked
+
+    existing = load_snapshot(home)
+    if existing is None:
+        auto_refresh = {"enabled": is_auto_refresh_enabled(home), "screen_locked": is_screen_locked()}
+        existing_by_id: dict[str, ChannelQuota] = {}
+        base_registry: list[dict[str, Any]] = [
+            p.to_registry_entry(False) for p in builtin_plugins() if p.provider_id != plugin.provider_id
+        ]
+    else:
+        auto_refresh = dict(existing.auto_refresh)
+        existing_by_id = {ch.id: ch for ch in existing.channels}
+        base_registry = [dict(item) for item in existing.provider_registry]
+
+    existing_verified = any(
+        item.get("id") == plugin.provider_id and item.get("isolation_verified") is True
+        for item in base_registry
+    )
+    caps = dict(plugin.account_capabilities(home))
+    caps["isolation_verified"] = True
+    verified_entry = plugin.to_registry_entry(True, capabilities_override=caps)
+    replaced_reg = False
+    new_registry: list[dict[str, Any]] = []
+    for item in base_registry:
+        if item.get("id") == plugin.provider_id:
+            new_registry.append(verified_entry)
+            replaced_reg = True
+        else:
+            new_registry.append(item)
+    if not replaced_reg:
+        new_registry.append(verified_entry)
+
+    updated_by_id: dict[str, ChannelQuota] = dict(existing_by_id)
+    for cid in plugin.channel_ids:
+        prev_ch = existing_by_id.get(cid)
+        if prev_ch is not None and prev_ch.accounts_error == "isolation_unverified":
+            return False
+        existing_round = prev_ch.round if prev_ch is not None else 0
+        prev_by_key = {a.account_key: a for a in (prev_ch.accounts or ())} if prev_ch is not None else {}
+        accounts: list[AccountQuota] = []
+        for member in committed_members:
+            key = member["account_key"]
+            if member.get("state") == "account_missing":
+                accounts.append(_revoked_account_quota(member, round_num=existing_round))
+            elif key in initial_readings:
+                reading = initial_readings[key]
+                if not isinstance(reading, dict) or reading.get("claim_digest") != member.get("claim_digest"):
+                    return False
+                accounts.append(_account_from_reading(member, cid, reading, round_num=existing_round))
+            elif key in prev_by_key:
+                prev_acc = prev_by_key[key]
+                if (
+                    prev_acc.gen != int(member["gen"])
+                    or prev_acc.error_code == "isolation_unverified"
+                    or not existing_verified
+                ):
+                    return False
+                alias = member.get("alias", "")
+                accounts.append(
+                    replace(
+                        prev_acc,
+                        is_default=bool(member.get("is_default")),
+                        alias=alias if safe_label(alias) else "",
+                    )
+                )
+            else:
+                return False
+        base_ch = prev_ch or ChannelQuota.not_configured(cid)
+        seeded_ch = _apply_channel_top_level(base_ch, accounts)
+        updated_by_id[cid] = replace(seeded_ch, accounts_error=None, round=existing_round)
+
+    updated_snapshot = SnapshotV2(
+        generated_at=utc_iso(),
+        auto_refresh=auto_refresh,
+        channels=list(updated_by_id.values()),
+        provider_registry=new_registry,
+    )
+    try:
+        save_snapshot(updated_snapshot, home)
+    except OSError:
+        return False
+    return True
+
+
 def account_command(
     plugin, home: Path, action: str, key: str | None = None, alias: str | None = None,
     *, codex_home: str | None = None, gemini_dir: str | None = None,
@@ -446,27 +548,28 @@ def account_command(
     `list` is read-only (atomic local-registry.json read) and `add` locks only its final commits,
     so neither blocks on a slow background poll.
     """
+    resolved_home = resolve_home(home)
     adapter = getattr(plugin, "account_adapter", None)
     result: dict[str, Any] = {
-        "provider_id": plugin.provider_id, **format_capabilities(plugin.account_capabilities(home)),
+        "provider_id": plugin.provider_id, **_live_capabilities(plugin, resolved_home),
         "accounts": [], "accounts_error": None,
     }
     if adapter is None:
         if action != "list":
             result["accounts_error"] = "unsupported"
             return result
-        result["accounts"] = _local_default_account(plugin, home)
+        result["accounts"] = _local_default_account(plugin, resolved_home)
         return result
-    path = local_registry_path(home, plugin.provider_id)
+    path = local_registry_path(resolved_home, plugin.provider_id)
 
     if action == "list":
-        members, err = read_local_members(home, plugin.provider_id)
+        members, err = read_local_members(resolved_home, plugin.provider_id)
         result["accounts_error"] = err
         if err:
             return result
         result["accounts"] = (
-            [_decorate_listed_member(m, plugin.provider_id, home) for m in members]
-            if members else _local_default_account(plugin, home)
+            [_decorate_listed_member(m, plugin.provider_id, resolved_home) for m in members]
+            if members else _local_default_account(plugin, resolved_home)
         )
         return result
 
@@ -479,7 +582,7 @@ def account_command(
             result["accounts_error"] = "invalid_alias"
             return result
         try:
-            with edit_local_members(path, home=home) as members:
+            with edit_local_members(path, home=resolved_home) as members:
                 member = next((m for m in members if m["account_key"] == key), None)
                 if member is None:
                     result["accounts_error"] = "account_missing"
@@ -488,8 +591,9 @@ def account_command(
                 result["accounts"] = [public_member(m) for m in members]
         except ValueError:
             result["accounts_error"] = "registry_invalid"
+            result.update(_live_capabilities(plugin, resolved_home))
             return result
-        if not result["accounts_error"] and (snapshot := load_snapshot(home)):
+        if not result["accounts_error"] and (snapshot := load_snapshot(resolved_home)):
             changed = False
             for ch in snapshot.channels:
                 if ch.provider == plugin.provider_id:
@@ -498,11 +602,14 @@ def account_command(
                             acc.alias = alias_val
                             changed = True
             if changed:
-                save_snapshot(snapshot, home)
+                save_snapshot(snapshot, resolved_home)
+        result.update(_live_capabilities(plugin, resolved_home))
         return result
 
     if action in ("default", "remove"):
-        return _commit_member_change(plugin, home, path, key, result, remove=(action == "remove"))
+        result = _commit_member_change(plugin, resolved_home, path, key, result, remove=(action == "remove"))
+        result.update(_live_capabilities(plugin, resolved_home))
+        return result
 
     if action == "add":
         if _commit_meta is not None:
@@ -520,14 +627,14 @@ def account_command(
         if plugin.provider_id not in ("codex", "antigravity"):
             result["accounts_error"] = "unsupported"
             return result
-        existing, reg_err = read_local_members(home, plugin.provider_id)
+        existing, reg_err = read_local_members(resolved_home, plugin.provider_id)
         if reg_err:
             result["accounts_error"] = reg_err
             return result
-        active_config = load_daemon_config(home, plugins=[plugin])
+        active_config = load_daemon_config(resolved_home, plugins=[plugin])
         add_timeout = active_config.timeout_for(plugin.provider_id, default_timeout=plugin.default_timeout)
         new_entries, add_err, iso_ok, message = adapter.prepare_add(
-            home,
+            resolved_home,
             {
                 "codex_home": codex_home,
                 "gemini_dir": gemini_dir,
@@ -544,26 +651,30 @@ def account_command(
             if message:
                 result["message"] = message
             if add_err == "isolation_unverified":
-                with acquire_refresh_lock(home):
-                    deg_err, deg_msg = _degrade_provider_on_disk(home, plugin, path, "isolation_unverified")
+                with acquire_refresh_lock(resolved_home):
+                    deg_err, deg_msg = _degrade_provider_on_disk(resolved_home, plugin, path, "isolation_unverified")
                 if deg_err == "revocation_failed":
                     result["accounts_error"], result["message"] = deg_err, deg_msg
-                existing, _ = read_local_members(home, plugin.provider_id)
+                existing, _ = read_local_members(resolved_home, plugin.provider_id)
             result["accounts"] = [public_member(m) for m in (existing or [])]
             return result
         try:
-            with acquire_refresh_lock(home):
-                with edit_local_members(path, home=home) as members:
+            with acquire_refresh_lock(resolved_home):
+                initial_readings: dict[str, dict[str, Any]] = {}
+                committed_members: list[dict[str, Any]] = []
+                seed_keys: list[str] = []
+                with edit_local_members(path, home=resolved_home) as members:
                     active = [m for m in members if m.get("state") != "account_missing"]
-                    active_paths = {resolve_locator_path(m["locator"], home) for m in active}
+                    active_paths = {resolve_locator_path(m["locator"], resolved_home) for m in active}
                     default_kind = "codex_default" if plugin.provider_id == "codex" else "gemini_default"
                     isolated_kind = "codex_home" if plugin.provider_id == "codex" else "gemini_dir"
-                    adoptions: list[tuple[dict[str, Any], dict[str, Any]]] = []
+                    adoptions: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any] | None]] = []
                     pending_entries: list[dict[str, Any]] = []
                     for entry in new_entries:
                         adopt_target_key = entry.pop("_adopt_target_key", None)
                         implicit_default = entry.pop("_implicit_default_backfill", False)
-                        resolved = resolve_locator_path(entry["locator"], home)
+                        initial_reading = entry.pop("_initial_reading", None)
+                        resolved = resolve_locator_path(entry["locator"], resolved_home)
                         if resolved is None:
                             result["accounts_error"] = "forbidden_path"
                             return result
@@ -583,14 +694,14 @@ def account_command(
                                 and matched["locator"].get("kind") == default_kind
                                 and matched.get("claim_digest") == entry.get("claim_digest")
                                 and entry["locator"].get("kind") == isolated_kind
-                                and resolved != resolve_locator_path({"kind": default_kind}, home)
+                                and resolved != resolve_locator_path({"kind": default_kind}, resolved_home)
                                 and resolved not in active_paths
                             )
                             if not can_adopt:
                                 result["accounts_error"] = "identity_conflict"
                                 result["accounts"] = [public_member(m) for m in members]
                                 return result
-                            adoptions.append((matched, entry))
+                            adoptions.append((matched, entry, initial_reading))
                             continue
                         matched = next(
                             (m for m in active if m.get("claim_digest") == entry.get("claim_digest")),
@@ -603,10 +714,12 @@ def account_command(
                             result["accounts"] = [public_member(m) for m in members]
                             return result
                         pending_entries.append(entry)
+                        if isinstance(initial_reading, dict):
+                            initial_readings[entry["account_key"]] = initial_reading
                     has_default = any(m.get("is_default") for m in active)
                     for index, entry in enumerate(pending_entries):
                         entry["is_default"] = not has_default and index == 0
-                    for matched, entry in adoptions:
+                    for matched, entry, initial_reading in adoptions:
                         for field in (
                             "source_kind", "locator", "org_id", "org_name", "account_fp8",
                             "claim_digest", "identity_verified", "state",
@@ -614,20 +727,42 @@ def account_command(
                             matched[field] = entry[field]
                         if alias_val:
                             matched["alias"] = alias_val
+                        if isinstance(initial_reading, dict):
+                            initial_readings[matched["account_key"]] = initial_reading
                     members.extend(pending_entries)
+                    committed_members = [dict(m) for m in members]
+                    seed_keys = [m["account_key"] for m in pending_entries] + [
+                        m["account_key"] for m, _entry, _reading in adoptions
+                    ]
                     if _commit_meta is not None:
                         _commit_meta.update({
                             "added_keys": [m["account_key"] for m in pending_entries],
-                            "adopted_keys": [m["account_key"] for m, _entry in adoptions],
+                            "adopted_keys": [m["account_key"] for m, _entry, _reading in adoptions],
                             "used_default": (
                                 not adoptions
                                 and len(pending_entries) == 1
                                 and pending_entries[0]["locator"].get("kind") == default_kind
                             ),
+                            "snapshot_seeded": False,
                         })
                     result["accounts"] = [public_member(m) for m in members]
+                seeded = False
+                if (
+                    not result["accounts_error"]
+                    and bool(iso_ok)
+                    and seed_keys
+                    and all(k in initial_readings for k in seed_keys)
+                ):
+                    seeded = _seed_snapshot_after_add(
+                        plugin, resolved_home, committed_members, initial_readings,
+                    )
+                if _commit_meta is not None:
+                    _commit_meta["snapshot_seeded"] = seeded
         except ValueError:
             result["accounts_error"] = "registry_invalid"
+            result["isolation_verified"] = False
+            return result
+        result["isolation_verified"] = bool(iso_ok)
         return result
 
     result["accounts_error"] = "unsupported"

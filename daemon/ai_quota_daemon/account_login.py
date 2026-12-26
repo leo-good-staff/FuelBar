@@ -28,7 +28,7 @@ from .account_registry import (
     resolve_locator_path,
     safe_label,
 )
-from .account_runtime import account_command, format_capabilities
+from .account_runtime import _live_capabilities, account_command
 from .credentials import atomic_write_bytes, ensure_private_dir, find_executable, read_json_dict, resolve_home
 from .runner import run_refresh
 from .store import RefreshLockedError
@@ -63,7 +63,7 @@ def _cli_spec(provider_id: str) -> tuple[str, str, str] | None:
 def _base_result(plugin, home: Path, *, existing: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     return {
         "provider_id": plugin.provider_id,
-        **format_capabilities(plugin.account_capabilities(home)),
+        **_live_capabilities(plugin, resolve_home(home)),
         "accounts": [public_member(m) for m in (existing or [])],
         "accounts_error": None,
     }
@@ -310,16 +310,12 @@ def _find_open_executable(home: Path) -> Path | None:
     return None
 
 
-def _refresh_new_accounts(home: Path, provider_id: str, account_keys: list[str]) -> bool:
-    if not account_keys:
+def _refresh_provider(home: Path, provider_id: str) -> bool:
+    try:
+        run_refresh(home, provider_filter=provider_id, lock_timeout=10.0)
+        return True
+    except (RefreshLockedError, ValueError, TypeError, OSError, RuntimeError):
         return False
-    all_ok = True
-    for key in account_keys:
-        try:
-            run_refresh(home, provider_filter=provider_id, account=key, lock_timeout=10.0)
-        except (RefreshLockedError, ValueError, TypeError, OSError, RuntimeError):
-            all_ok = False
-    return all_ok
 
 
 def cleanup_unregistered_login_slot(home: Path, provider: str, slot_path: Path) -> bool:
@@ -443,9 +439,11 @@ def complete_login(
     used_default = bool(commit_meta.get("used_default"))
     if used_default:
         _cleanup_if_unregistered()
-    added_keys = list(commit_meta.get("added_keys") or [])
     adopted_keys = list(commit_meta.get("adopted_keys") or [])
-    refreshed = _refresh_new_accounts(resolved_home, provider, [*added_keys, *adopted_keys])
+    if commit_meta.get("snapshot_seeded"):
+        refreshed = True
+    else:
+        refreshed = _refresh_provider(resolved_home, provider)
     add_result["used_default"] = used_default
     add_result["quota_refreshed"] = refreshed
     add_result["message"] = (

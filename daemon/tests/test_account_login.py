@@ -903,15 +903,20 @@ def test_concurrent_add_does_not_claim_peer_adoption(provider, tmp_path, monkeyp
         if (event := json.loads(line))["target"]
         and Path(event["target"]).resolve().parent == homes
     ]
-    assert probes == [new_slot.resolve(), new_slot.resolve()]
+    assert probes == [new_slot.resolve()]
     registry_text = local_registry_path(ctx["home"], provider).read_text(encoding="utf-8")
     assert "_adopt_target_key" not in registry_text
     assert "_implicit_default_backfill" not in registry_text
+    assert "_initial_reading" not in registry_text
 
 
 @pytest.mark.parametrize("provider", ["codex", "antigravity"])
 def test_terminal_sighup_after_commit_preserves_slot(provider, tmp_path, monkeypatch, capsys):
+    from ai_quota_daemon.store import snapshot_path
+
     ctx, default_profile, original = _setup_default_and_slot(provider, tmp_path, monkeypatch, capsys)
+    # Remove the prior snapshot so complete-login runs its fallback refresh after registry commit.
+    snapshot_path(ctx["home"]).unlink(missing_ok=True)
     _set_login_profile(ctx, default_profile)
     slot = create_login_slot(ctx["home"], provider)
     ready = tmp_path / "ready"
@@ -1265,3 +1270,150 @@ def test_antigravity_onboarding_carry_and_signin_share_with_acp(tmp_path, monkey
         dst = fresh_slot / "antigravity-acp" / name
         assert dst.is_symlink()
         assert dst.resolve() == (cli_dir / name).resolve()
+
+
+@pytest.mark.parametrize("provider", ["codex", "antigravity"])
+def test_first_login_with_default_probes_concurrently_once_and_seeds_snapshot(provider, tmp_path, monkeypatch, capsys):
+    """First login with existing default runs 1 concurrent round (3 probes) and 0 extra run_refresh calls."""
+    import threading
+    import ai_quota_daemon.account_login as login_mod
+    from ai_quota_daemon.store import snapshot_path
+
+    default_profile = _provider_profile(provider, "default")
+    setup = _setup_codex if provider == "codex" else _setup_agy
+    ctx = setup(tmp_path, monkeypatch, default_profile=default_profile)
+    slot = create_login_slot(ctx["home"], provider)
+    _seed_slot_login(provider, ctx, tmp_path, slot, _provider_profile(provider, "second"))
+
+    if provider == "codex":
+        plugin = CodexProvider()
+        probe_owner = plugin.account_adapter
+        probe_attr = "_probe_with_cache"
+        default_dir = (ctx["home"] / ".codex").resolve()
+    else:
+        import ai_quota_daemon.providers.antigravity as agy_mod
+        plugin = AntigravityProvider()
+        probe_owner = agy_mod
+        probe_attr = "_probe_gemini_dir"
+        default_dir = (ctx["home"] / ".gemini").resolve()
+
+    orig_canary = plugin.account_adapter.check_isolation_canary
+    orig_probe = getattr(probe_owner, probe_attr)
+    orig_refresh = login_mod.run_refresh
+    stats = {"canary": 0, "slot": 0, "default": 0, "refresh": 0, "in_flight": 0, "max_in_flight": 0}
+    lock = threading.Lock()
+
+    def _enter(key: str):
+        with lock:
+            stats[key] += 1
+            stats["in_flight"] += 1
+            stats["max_in_flight"] = max(stats["max_in_flight"], stats["in_flight"])
+
+    def _exit():
+        with lock:
+            stats["in_flight"] -= 1
+
+    def spy_canary(timeout, home=None):
+        _enter("canary")
+        try:
+            time.sleep(0.2)
+            return orig_canary(timeout, home=home)
+        finally:
+            _exit()
+
+    def spy_probe(*args, **kwargs):
+        target_path = Path(args[2] if provider == "codex" else args[1]).resolve()
+        bucket = "default" if target_path == default_dir else ("slot" if target_path == slot.resolve() else "other")
+        _enter(bucket)
+        try:
+            time.sleep(0.2)
+            return orig_probe(*args, **kwargs)
+        finally:
+            _exit()
+
+    def spy_refresh(*args, **kwargs):
+        with lock:
+            stats["refresh"] += 1
+        return orig_refresh(*args, **kwargs)
+
+    monkeypatch.setattr(plugin.account_adapter, "check_isolation_canary", spy_canary)
+    monkeypatch.setattr(probe_owner, probe_attr, spy_probe)
+    monkeypatch.setattr(login_mod, "run_refresh", spy_refresh)
+
+    started = time.monotonic()
+    res = complete_login(plugin, ctx["home"], str(slot), alias="Second")
+    elapsed = time.monotonic() - started
+
+    assert res["accounts_error"] is None
+    assert res["quota_refreshed"] is True
+    assert res["isolation_verified"] is True
+    assert len(res["accounts"]) == 2
+    assert stats["canary"] == 1
+    assert stats["slot"] == 1
+    assert stats["default"] == 1
+    assert stats["refresh"] == 0
+    assert stats["max_in_flight"] == 3
+    assert elapsed < 0.65
+
+    reg_text = local_registry_path(ctx["home"], provider).read_text(encoding="utf-8")
+    snap_file = snapshot_path(ctx["home"])
+    snap_text = snap_file.read_text(encoding="utf-8")
+    assert "_initial_reading" not in reg_text
+    assert "_initial_reading" not in snap_text
+    assert "_initial_reading" not in json.dumps(res)
+
+    snap = json.loads(snap_text)
+    prov_meta = next(p for p in snap["provider_registry"] if p["id"] == provider)
+    assert prov_meta["isolation_verified"] is True
+    for ch in snap["channels"]:
+        if ch["provider"] == provider:
+            assert ch.get("accounts_error") is None
+            assert len(ch["accounts"]) == 2
+            assert all(a["status"] == "ok" and a["gauges"] and a["identity_verified"] for a in ch["accounts"])
+
+    listed = _cli(capsys, "accounts", "list", "--provider", provider)
+    assert listed["isolation_verified"] is True
+
+
+@pytest.mark.parametrize("provider", ["codex", "antigravity"])
+def test_complete_login_fallback_runs_single_provider_refresh_when_not_seeded(provider, tmp_path, monkeypatch):
+    """When prior snapshot misses an existing active member, complete_login falls back to 1 whole-provider refresh."""
+    import ai_quota_daemon.account_login as login_mod
+    from ai_quota_daemon.store import snapshot_path
+
+    default_profile = _provider_profile(provider, "default")
+    setup = _setup_codex if provider == "codex" else _setup_agy
+    ctx = setup(tmp_path, monkeypatch, default_profile=default_profile)
+    plugin = CodexProvider() if provider == "codex" else AntigravityProvider()
+
+    slot2 = create_login_slot(ctx["home"], provider)
+    _seed_slot_login(provider, ctx, tmp_path, slot2, _provider_profile(provider, "second"))
+    first = complete_login(plugin, ctx["home"], str(slot2), alias="Second")
+    assert first["accounts_error"] is None and len(first["accounts"]) == 2
+
+    # Drop snapshot to force unseeded fallback on the 3rd account login.
+    snapshot_path(ctx["home"]).unlink(missing_ok=True)
+    slot3 = create_login_slot(ctx["home"], provider)
+    _seed_slot_login(provider, ctx, tmp_path, slot3, _provider_profile(provider, "third"))
+
+    refresh_calls: list[dict] = []
+    orig_refresh = login_mod.run_refresh
+
+    def spy_refresh(home, **kwargs):
+        refresh_calls.append({"home": home, **kwargs})
+        return orig_refresh(home, **kwargs)
+
+    monkeypatch.setattr(login_mod, "run_refresh", spy_refresh)
+    res = complete_login(plugin, ctx["home"], str(slot3), alias="Third")
+    assert res["accounts_error"] is None
+    assert res["quota_refreshed"] is True
+    assert len(refresh_calls) == 1
+    assert refresh_calls[0]["provider_filter"] == provider
+    assert refresh_calls[0].get("account") is None
+    assert refresh_calls[0]["lock_timeout"] == 10.0
+
+    snap = load_snapshot(ctx["home"]).to_dict()
+    for ch in snap["channels"]:
+        if ch["provider"] == provider:
+            assert len(ch["accounts"]) == 3
+            assert all(a["status"] == "ok" and a["gauges"] for a in ch["accounts"])
