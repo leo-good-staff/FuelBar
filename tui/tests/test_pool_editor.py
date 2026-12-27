@@ -290,7 +290,8 @@ def test_duplicate_labels_and_stale_pool_source(accounts_api):
     c.handle_key("A")
     assert changes[-1]["account"] == "acc_b"
     out = screen(c)
-    assert "acc_a" in out and "acc_b" in out
+    assert "重复 (1/2)" in out and "重复 (2/2)" in out
+    assert "acc_a" not in out and "acc_b" not in out
     payload["snapshot"]["pools_path"] = "pool-b"
     c.refresh_data()
     c.handle_key("a")

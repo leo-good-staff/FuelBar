@@ -1167,7 +1167,8 @@ def test_ambiguous_accounts_never_show_another_reading(account_view):
     c = create(channel)
     for key in ("a", "DOWN", "\r"):
         c.handle_key(key)
-    assert "acc_1" in render_to_str(c.snapshot_renderable(80), 80)
+    assert "同名 (2/2)" in render_to_str(c.snapshot_renderable(80), 80)
+    assert "acc_1" not in render_to_str(c.snapshot_renderable(80), 80)
     channel["accounts"].append(dict(channel["accounts"][1], gauges=channel["gauges"]))
     c = create(channel)
     assert not c.widget.channels[0].gauges
@@ -1642,7 +1643,8 @@ def test_provider_registry_claim_digest_modes_and_isolation_badge(account_view, 
     out = render_to_str(ctrl.snapshot_renderable(108), width=108)
     assert "逐号已证" in out
     assert "当前单号（匿名/未证多号）" in out
-    assert "acc_0" in out
+    assert "同名 (1/3)" in out
+    assert "acc_0" not in out
 
     # Single verified registered account also displays 逐号已证 (not anonymous_single).
     single_verified = account_channel("codex", [64])
@@ -1849,3 +1851,1142 @@ def test_removed_selection_in_local_store_and_zero_ao_account_copy(account_view)
         "/api/v1/agents/",
     ):
         assert forbidden not in src, f"unexpected AO coupling text {forbidden!r} in ai_quota_tui.py"
+
+
+def _make_test_jwt(payload: dict) -> str:
+    import base64 as _b64
+
+    hdr = _b64.urlsafe_b64encode(b'{"alg":"none","typ":"JWT"}').rstrip(b"=").decode("ascii")
+    body = _b64.urlsafe_b64encode(json.dumps(payload).encode("utf-8")).rstrip(b"=").decode("ascii")
+    return f"{hdr}.{body}.sig"
+
+
+def _make_test_claim(provider: str, acct_id: str, org_id: str | None = None) -> str:
+    import hashlib as _hashlib
+
+    raw = "\0".join(("quota-claim:v1", provider, acct_id, org_id or "")).encode("utf-8")
+    digest = _hashlib.sha256(raw).hexdigest()[:32]
+    return f"v1:{digest[0:8]}-{digest[8:16]}-{digest[16:24]}-{digest[24:32]}"
+
+
+def _seed_local_accounts_fixture(tmp_path: Path) -> tuple[Path, dict[str, str]]:
+    """Seed synthetic codex & antigravity local registries and credentials under tmp_path."""
+    cfg_dir = tmp_path / "config"
+    accounts_root = cfg_dir / "accounts"
+    codex_dir_a = accounts_root / "codex" / "homes" / "slot-00000000000a"
+    codex_dir_b = accounts_root / "codex" / "homes" / "slot-00000000000b"
+    codex_dir_bad = accounts_root / "codex" / "homes" / "slot-00000000000c"
+    agy_dir_a = accounts_root / "antigravity" / "homes" / "slot-00000000001a"
+    agy_dir_b = accounts_root / "antigravity" / "homes" / "slot-00000000001b"
+    for d in (codex_dir_a, codex_dir_b, codex_dir_bad, agy_dir_a / "antigravity-cli", agy_dir_b / "antigravity-cli"):
+        d.mkdir(parents=True, exist_ok=True)
+
+    alpha_email = "alpha.user99" + "@example.com"
+    beta_email = "beta.dev88" + "@example.com"
+    wrong_email = "wrong.leak77" + "@example.com"
+    codex_a_email = "dev" + "@example.com"
+    codex_b_email = "team.lead42" + "@example.com"
+    domain_tok = "example.com"
+
+    # Codex accounts (slot-a verified short email, slot-b verified long email, slot-c mismatched digest).
+    (codex_dir_a / "auth.json").write_text(json.dumps({
+        "tokens": {
+            "account_id": "acct-cx-a",
+            "id_token": _make_test_jwt({
+                "email": codex_a_email,
+                "https://api.openai.com/auth": {"chatgpt_account_id": "acct-cx-a"},
+            }),
+        }
+    }), encoding="utf-8")
+    (codex_dir_b / "auth.json").write_text(json.dumps({
+        "tokens": {
+            "account_id": "acct-cx-b",
+            "id_token": _make_test_jwt({
+                "email": codex_b_email,
+                "https://api.openai.com/auth": {
+                    "chatgpt_account_id": "acct-cx-b",
+                    "organizations": [{"id": "org-b", "is_default": True, "title": "StudioB"}],
+                },
+            }),
+        }
+    }), encoding="utf-8")
+    (codex_dir_bad / "auth.json").write_text(json.dumps({
+        "tokens": {
+            "account_id": "acct-cx-actual",
+            "id_token": _make_test_jwt({
+                "email": wrong_email,
+                "https://api.openai.com/auth": {"chatgpt_account_id": "acct-cx-actual"},
+            }),
+        }
+    }), encoding="utf-8")
+
+    # Symlink escape and ~/.ao forbidden path must be skipped silently.
+    outside_dir = tmp_path / "outside-codex"
+    outside_dir.mkdir(parents=True, exist_ok=True)
+    (outside_dir / "auth.json").write_text(json.dumps({
+        "tokens": {
+            "account_id": "acct-sym",
+            "id_token": _make_test_jwt({
+                "email": "symleak99" + "@" + domain_tok,
+                "https://api.openai.com/auth": {"chatgpt_account_id": "acct-sym"},
+            }),
+        }
+    }), encoding="utf-8")
+    sym_slot = accounts_root / "codex" / "homes" / "slot-00000000000d"
+    sym_slot.symlink_to(outside_dir)
+
+    ao_slot = tmp_path / ".ao" / "data" / "codex"
+    ao_slot.mkdir(parents=True, exist_ok=True)
+    (ao_slot / "auth.json").write_text(json.dumps({
+        "tokens": {
+            "account_id": "acct-ao",
+            "id_token": _make_test_jwt({
+                "email": "aoleak99" + "@" + domain_tok,
+                "https://api.openai.com/auth": {"chatgpt_account_id": "acct-ao"},
+            }),
+        }
+    }), encoding="utf-8")
+
+    keys = {
+        "cx_a": "acc_0000000000a1",
+        "cx_b": "acc_0000000000b2",
+        "cx_bad": "acc_0000000000c3",
+        "cx_sym": "acc_0000000000d4",
+        "cx_ao": "acc_0000000000e5",
+        "agy_a": "acc_000000000011",
+        "agy_b": "acc_000000000022",
+    }
+
+    (accounts_root / "codex" / "local-registry.json").write_text(json.dumps({
+        "version": 1,
+        "members": [
+            {
+                "account_key": keys["cx_a"], "alias": "acc_0000000000a1", "org_name": "",
+                "locator": {"kind": "codex_home", "path": str(codex_dir_a)},
+                "claim_digest": _make_test_claim("codex", "acct-cx-a"),
+                "is_default": True, "state": "active", "identity_verified": True,
+            },
+            {
+                "account_key": keys["cx_b"], "alias": "", "org_name": "StudioB",
+                "locator": {"kind": "codex_home", "path": str(codex_dir_b)},
+                "claim_digest": _make_test_claim("codex", "acct-cx-b", "org-b"),
+                "is_default": False, "state": "active", "identity_verified": True,
+            },
+            {
+                "account_key": keys["cx_bad"], "alias": "", "org_name": "",
+                "locator": {"kind": "codex_home", "path": str(codex_dir_bad)},
+                "claim_digest": _make_test_claim("codex", "acct-cx-expected"),
+                "is_default": False, "state": "active", "identity_verified": True,
+            },
+            {
+                "account_key": keys["cx_sym"], "alias": "", "org_name": "",
+                "locator": {"kind": "codex_home", "path": str(sym_slot)},
+                "claim_digest": _make_test_claim("codex", "acct-sym"),
+                "is_default": False, "state": "active", "identity_verified": True,
+            },
+            {
+                "account_key": keys["cx_ao"], "alias": "", "org_name": "",
+                "locator": {"kind": "codex_home", "path": str(ao_slot)},
+                "claim_digest": _make_test_claim("codex", "acct-ao"),
+                "is_default": False, "state": "active", "identity_verified": True,
+            },
+        ],
+    }), encoding="utf-8")
+
+    # Antigravity accounts with verified unified tokens.
+    (agy_dir_a / "antigravity-cli" / "antigravity-oauth-token-unified").write_text(json.dumps({
+        "id_token": _make_test_jwt({"sub": "sub-agy-a", "email": alpha_email}),
+    }), encoding="utf-8")
+    (agy_dir_b / "antigravity-cli" / "antigravity-oauth-token-unified").write_text(json.dumps({
+        "id_token": _make_test_jwt({"sub": "sub-agy-b", "email": beta_email}),
+    }), encoding="utf-8")
+    (accounts_root / "antigravity" / "local-registry.json").write_text(json.dumps({
+        "version": 1,
+        "members": [
+            {
+                "account_key": keys["agy_a"], "alias": "aoa_fakealias1", "org_name": "",
+                "locator": {"kind": "gemini_dir", "path": str(agy_dir_a)},
+                "claim_digest": _make_test_claim("antigravity", "sub-agy-a", alpha_email.lower()),
+                "is_default": True, "state": "active", "identity_verified": True,
+            },
+            {
+                "account_key": keys["agy_b"], "alias": "", "org_name": "",
+                "locator": {"kind": "gemini_dir", "path": str(agy_dir_b)},
+                "claim_digest": _make_test_claim("antigravity", "sub-agy-b", beta_email.lower()),
+                "is_default": False, "state": "active", "identity_verified": True,
+            },
+        ],
+    }), encoding="utf-8")
+
+    return cfg_dir, keys
+
+
+def test_local_email_prefix_cards_and_guards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    cfg_dir, keys = _seed_local_accounts_fixture(tmp_path)
+    monkeypatch.setenv("AI_QUOTA_HOME", str(cfg_dir))
+
+    # Place a recording daemon shim to prove zero subprocess calls during load/refresh.
+    daemon_shim = tmp_path / ".local" / "bin" / "ai-quota-daemon"
+    daemon_shim.parent.mkdir(parents=True)
+    daemon_shim.write_text('#!/bin/sh\necho "$*" >> "$HOME/daemon-calls"\nexit 0\n', encoding="utf-8")
+    daemon_shim.chmod(0o755)
+
+    snap_file = cfg_dir / "quota-snapshot.json"
+    snap_file.write_text(json.dumps({
+        "schema_version": 2,
+        "generated_at": iso_at(),
+        "channels": [
+            {
+                "id": "agy-gemini", "provider": "antigravity", "name": "Gemini", "detected": True,
+                "account_key": keys["agy_a"],
+                "accounts": [
+                    {
+                        "account_key": keys["agy_a"], "alias": "acc_000000000011", "is_default": True,
+                        "identity_verified": True, "status": "ok",
+                        "gauges": [{"period": "周", "period_id": "week", "remaining_pct": 81}],
+                    },
+                    {
+                        "account_key": keys["agy_b"], "alias": "", "is_default": False,
+                        "identity_verified": True, "status": "ok",
+                        "gauges": [{"period": "周", "period_id": "week", "remaining_pct": 44}],
+                    },
+                ],
+            },
+            {
+                "id": "codex", "provider": "codex", "name": "Codex", "detected": True,
+                "account_key": keys["cx_a"],
+                "accounts": [
+                    {
+                        "account_key": keys["cx_a"], "alias": "", "is_default": True,
+                        "identity_verified": True, "status": "ok",
+                        "gauges": [{"period": "周", "period_id": "week", "remaining_pct": 90}],
+                    },
+                    {
+                        "account_key": keys["cx_b"], "alias": "", "is_default": False,
+                        "identity_verified": True, "status": "ok",
+                        "gauges": [{"period": "周", "period_id": "week", "remaining_pct": 52}],
+                    },
+                    {
+                        "account_key": keys["cx_bad"], "alias": "", "is_default": False,
+                        "identity_verified": True, "status": "ok",
+                        "gauges": [{"period": "周", "period_id": "week", "remaining_pct": 33}],
+                    },
+                    {
+                        "account_key": keys["cx_sym"], "alias": "", "is_default": False,
+                        "identity_verified": True, "status": "ok",
+                        "gauges": [{"period": "周", "period_id": "week", "remaining_pct": 21}],
+                    },
+                    {
+                        "account_key": keys["cx_ao"], "alias": "", "is_default": False,
+                        "identity_verified": True, "status": "ok",
+                        "gauges": [{"period": "周", "period_id": "week", "remaining_pct": 11}],
+                    },
+                ],
+            },
+        ],
+    }), encoding="utf-8")
+
+    ctrl = tui.TUIController(snap_file, "http://127.0.0.1:1", 2.0, False)
+    ctrl.refresh_data()
+    assert not (tmp_path / "daemon-calls").exists()
+
+    out = render_to_str(ctrl.snapshot_renderable(120), width=120)
+    assert "alpha.us... (1/2)" in out
+    assert "逐号已证" in out
+    assert "dev (1/5)" in out
+    assert "@" not in out
+    assert "example.com" not in out
+    assert "acc_" not in out
+    assert "aoa_" not in out
+
+    # AccountPanel column 1 shows readable email prefixes (and slot fallback on bad/sym/ao).
+    ctrl.handle_key("a")
+    agy_panel = render_to_str(ctrl.snapshot_renderable(120), width=120)
+    assert "alpha.us..." in agy_panel
+    assert "beta.dev..." in agy_panel
+    assert "@" not in agy_panel
+    assert "example.com" not in agy_panel
+    # Column 2 keeps row.key verbatim for existing row-locator tests.
+    assert keys["agy_a"] in agy_panel
+
+    # Codex AccountPanel must not adopt wrong/symlink/ao emails.
+    ctrl.handle_key("]")
+    cx_panel = render_to_str(ctrl.snapshot_renderable(120), width=120)
+    assert "dev" in cx_panel
+    assert "team.lea..." in cx_panel
+    assert "wrong.le" not in cx_panel
+    assert "symleak" not in cx_panel
+    assert "aoleak" not in cx_panel
+    assert "账号3" in cx_panel
+    assert "账号4" in cx_panel
+    assert "账号5" in cx_panel
+    assert "@" not in cx_panel
+
+
+def test_ao_queue_and_pool_panel_readable_labels_no_raw_keys(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    cfg_dir, keys = _seed_local_accounts_fixture(tmp_path)
+    monkeypatch.setenv("AI_QUOTA_HOME", str(cfg_dir))
+    snap_file = cfg_dir / "quota-snapshot.json"
+    snap_file.write_text(json.dumps({"schema_version": 2, "channels": []}), encoding="utf-8")
+
+    hints = tui.load_local_account_hints(snap_file)
+    payload = make_full_ao_payload()
+    payload["rotation"] = {
+        "role": "worker",
+        "state": "ok",
+        "preview": [
+            {
+                "step": 1, "model": "gemini-helium-xhigh", "provider": "agy-gemini", "channel": "ao-agy",
+                "candidate_key": "ao-agy|gemini-helium-xhigh|aoa_0000000000a4",
+                "account": "default", "resolved_account": "aoa_0000000000a4",
+                "quota_account_key": keys["agy_a"], "account_alias": "aoa_0000000000a4",
+                "score": 4.0, "quota_pct": 18.0, "quota_state": "measured",
+            },
+            {
+                "step": 2, "model": "gemini-helium-xhigh", "provider": "agy-gemini", "channel": "ao-agy",
+                "candidate_key": "ao-agy|gemini-helium-xhigh|aoa_0000000000b5",
+                "account": "default", "resolved_account": "aoa_0000000000b5",
+                "quota_account_key": keys["agy_b"], "account_alias": "AOA_0000000000b5",
+                "score": 3.5, "quota_pct": 64.0, "quota_state": "measured",
+            },
+            {
+                "step": 3, "model": "gpt-6.3-astra", "provider": "codex", "channel": "ao-codex",
+                "candidate_key": "ao-codex|gpt-6.3-astra|aoa_0000000000c6",
+                "account": "default", "resolved_account": "aoa_0000000000c6",
+                "account_alias": "aoa_0000000000c6",
+                "score": 3.0, "quota_pct": 70.0, "quota_state": "measured",
+            },
+            {
+                "step": 4, "model": "bailian/qwen4-max", "provider": "bailian", "channel": "ao-bailian",
+                "candidate_key": "ao-bailian|bailian/qwen4-max|default",
+                "account": "default", "resolved_account": "default",
+                "score": 2.0, "quota_pct": 80.0, "quota_state": "measured",
+            },
+        ],
+        "candidates": [
+            {
+                "model": "gemini-helium-xhigh", "provider": "agy-gemini", "channel": "ao-agy",
+                "candidate_key": "ao-agy|gemini-helium-xhigh|aoa_0000000000a4",
+                "account": "default", "resolved_account": "aoa_0000000000a4",
+                "quota_account_key": keys["agy_a"], "account_alias": "aoa_0000000000a4",
+                "weight": 3.0, "used": 0, "active": 0, "score": 4.0, "quota_pct": 18.0,
+                "quota_state": "measured", "eligible": True, "routing_effect": "normal", "skip_reason": None,
+            },
+            {
+                "model": "gemini-helium-xhigh", "provider": "agy-gemini", "channel": "ao-agy",
+                "candidate_key": "ao-agy|gemini-helium-xhigh|aoa_0000000000b5",
+                "account": "default", "resolved_account": "aoa_0000000000b5",
+                "quota_account_key": keys["agy_b"], "account_alias": "AOA_0000000000b5",
+                "weight": 3.0, "used": 0, "active": 0, "score": 3.5, "quota_pct": 64.0,
+                "quota_state": "measured", "eligible": True, "routing_effect": "normal", "skip_reason": None,
+            },
+            {
+                "model": "gpt-6.3-astra", "provider": "codex", "channel": "ao-codex",
+                "candidate_key": "ao-codex|gpt-6.3-astra|aoa_0000000000c6",
+                "account": "default", "resolved_account": "aoa_0000000000c6",
+                "account_alias": "aoa_0000000000c6",
+                "weight": 2.0, "used": 0, "active": 0, "score": 3.0, "quota_pct": 70.0,
+                "quota_state": "measured", "eligible": True, "routing_effect": "normal", "skip_reason": None,
+            },
+            {
+                "model": "deepseek-v4.1-flash", "provider": "codebuddy", "channel": "ao-codebuddy",
+                "candidate_key": "ao-codebuddy|deepseek-v4.1-flash|default",
+                "account": "default", "resolved_account": "default",
+                "weight": 1.0, "used": 0, "active": 0, "score": 1.0, "quota_pct": 50.0,
+                "quota_state": "measured", "eligible": True, "routing_effect": "normal", "skip_reason": None,
+            },
+            {
+                "model": "bailian/qwen4-max", "provider": "bailian", "channel": "ao-bailian",
+                "candidate_key": "ao-bailian|bailian/qwen4-max|default",
+                "account": "default", "resolved_account": "default",
+                "weight": 1.0, "used": 0, "active": 0, "score": 2.0, "quota_pct": 80.0,
+                "quota_state": "measured", "eligible": True, "routing_effect": "normal", "skip_reason": None,
+            },
+        ],
+    }
+
+    ao = tui.parse_ao_snapshot(payload, make_health_payload(), account_hints=hints)
+    rendered = render_to_str(
+        tui.build_renderable(tui.WidgetSnapshot(None, []), ao, compact=False, active_tab=1, term_width=180),
+        width=180,
+    )
+    assert "gemini-helium-xhigh · alpha.us... (18%)" in rendered
+    assert "gemini-helium-xhigh · beta.dev... (64%)" in rendered
+    assert "gpt-6.3-astra · 账号1 (70%)" in rendered
+    assert "qwen4-max (80%)" in rendered
+    assert "gemini-helium-xhigh · alpha.us..." in rendered
+    assert "gemini-helium-xhigh · beta.dev..." in rendered
+    assert "gpt-6.3-astra · 账号1" in rendered
+    assert "deepseek-v4.1-flash" in rendered
+    assert "bailian/qwen4-max" in rendered
+    assert "default ·" not in rendered
+    assert "aoa_" not in rendered
+    assert "acc_" not in rendered
+    assert "@" not in rendered
+
+    # PoolPanel maps quota_account_key to local email prefix and suppresses aoa_/acc_.
+    pool_data = {
+        "ok": True,
+        "revision": "rev1",
+        "pools_path": "pool-a",
+        "roles": {
+            "worker": [
+                {
+                    "index": 0, "channel": "ao-agy", "model": "gemini-helium-xhigh",
+                    "account": "default", "resolved_account": "aoa_0000000000a4",
+                    "quota_account_key": keys["agy_a"], "weight": 1, "enabled": True,
+                    "effort": "xhigh", "fast": False, "supports_fast": False,
+                    "effort_mode": "none", "allowed_efforts": [], "effort_hint": "",
+                },
+                {
+                    "index": 1, "channel": "ao-codex", "model": "gpt-6.3-astra",
+                    "account": "aoa_0000000000c6", "account_alias": "aoa_0000000000c6",
+                    "weight": 1, "enabled": True,
+                    "effort": "high", "fast": False, "supports_fast": False,
+                    "effort_mode": "none", "allowed_efforts": [], "effort_hint": "",
+                },
+            ],
+            "planner": [],
+            "reviewer": [],
+        },
+        "channels": [
+            {"channel": "ao-agy", "models": ["gemini-helium-xhigh"]},
+            {"channel": "ao-codex", "models": ["gpt-6.3-astra"]},
+        ],
+        "channel_accounts": {
+            "ao-agy": [
+                {
+                    "account_key": "aoa_0000000000a4", "quota_account_key": keys["agy_a"],
+                    "alias": "aoa_0000000000a4", "is_default": True,
+                    "buckets": {"agy-gemini": {"remaining_pct": 18, "paired": True}},
+                },
+                {
+                    "account_key": "aoa_0000000000b5", "quota_account_key": keys["agy_b"],
+                    "alias": "", "is_default": False,
+                    "buckets": {"agy-gemini": {"remaining_pct": 64, "paired": True}},
+                },
+            ],
+            "ao-codex": [
+                {
+                    "account_key": "aoa_0000000000c6", "alias": "aoa_0000000000c6",
+                    "is_default": True, "buckets": {"codex": {"remaining_pct": 70}},
+                },
+            ],
+        },
+        "model_capabilities": {
+            "ao-agy": {"gemini-helium-xhigh": {"quota_provider": "agy-gemini"}},
+            "ao-codex": {"gpt-6.3-astra": {"quota_provider": "codex"}},
+        },
+    }
+    pool_out = render_to_str(tui.PoolPanel(pool_data, account_hints=hints).render(), width=140)
+    assert "自动→alpha.us..." in pool_out
+    assert "账号1" in pool_out
+    assert "aoa_" not in pool_out
+    assert "acc_" not in pool_out
+    assert "@" not in pool_out
+
+
+def test_superseded_action_state_no_false_alert():
+    payload = make_full_ao_payload()
+    payload["channels"] = [
+        {
+            "identity_id": "workbuddy_billing", "kind": "routing", "fp8": "abcd1234",
+            "fp_status": "ok", "last_change_age_s": 12.0,
+            "last_action": "workbuddy_billing_refresh", "last_action_state": "superseded",
+        },
+    ]
+    ao = tui.parse_ao_snapshot(payload, make_health_payload())
+    assert ao.alerts == []
+    status_label, _ = tui._translate_channel_status(ao.channels[0])
+    assert status_label == "正常"
+    out = render_to_str(
+        tui.build_renderable(tui.WidgetSnapshot(None, []), ao, compact=False, active_tab=1, term_width=120),
+        width=120,
+    )
+    assert "告警:" not in out
+    assert "superseded" not in out
+
+
+def test_main_panel_quick_account_cycling_agy_linkage_and_slash_role_cycle(account_view):
+    create, views = account_view
+    ctrl = create(
+        account_channel("agy-gemini", (31, 62)),
+        account_channel("agy-claude", (70, 4)),
+    )
+    # Attach multi-role AO snapshot to verify "/" cycles role pools just like "[ / ]".
+    ao_payload = make_full_ao_payload()
+    ao_payload["rotation_roles"] = {
+        "worker": {"role": "worker", "state": "ok", "preview": [], "candidates": []},
+        "planner": {"role": "planner", "state": "ok", "preview": [], "candidates": []},
+        "reviewer": {"role": "reviewer", "state": "ok", "preview": [], "candidates": []},
+    }
+    ctrl.ao = tui.parse_ao_snapshot(ao_payload, make_health_payload())
+    assert ctrl.selected_role == "worker"
+    assert ctrl.handle_key("/") is True
+    assert ctrl.selected_role == "planner"
+    assert ctrl.handle_key("/") is True
+    assert ctrl.selected_role == "reviewer"
+    assert ctrl.handle_key("/") is True
+    assert ctrl.selected_role == "worker"
+
+    # Both AGY channels start on acc_0 -> "." cycles both together to acc_1.
+    assert ctrl.handle_key(".") is True
+    assert [ch.selected_key for ch in ctrl.widget.channels] == ["acc_1", "acc_1"]
+    assert ctrl.current_status() == "已切换账号 -> 团队1 (2/2)"
+    assert {p.name for p in views.iterdir()} == {"agy-gemini.json", "agy-claude.json"}
+
+    # ">" wraps both back to acc_0; "<" wraps both to acc_1; "," returns both to acc_0.
+    assert ctrl.handle_key(">") is True
+    assert [ch.selected_key for ch in ctrl.widget.channels] == ["acc_0", "acc_0"]
+    assert ctrl.handle_key("<") is True
+    assert [ch.selected_key for ch in ctrl.widget.channels] == ["acc_1", "acc_1"]
+    assert ctrl.handle_key(",") is True
+    assert [ch.selected_key for ch in ctrl.widget.channels] == ["acc_0", "acc_0"]
+    assert ctrl.current_status() == "已切换账号 -> 团队0 (1/2)"
+
+    # When agy-claude is on a different account (3-account pool), cycling agy-gemini must not overwrite agy-claude.
+    ctrl_3 = create(
+        account_channel("agy-gemini", (10, 50, 90)),
+        account_channel("agy-claude", (20, 60, 80)),
+    )
+    (views / "agy-gemini.json").write_text(
+        json.dumps({"version": 1, "account_key": "acc_0", "updated_at": iso_at()}),
+        encoding="utf-8",
+    )
+    (views / "agy-claude.json").write_text(
+        json.dumps({"version": 1, "account_key": "acc_2", "updated_at": iso_at()}),
+        encoding="utf-8",
+    )
+    ctrl_3.refresh_data()
+    assert [ch.selected_key for ch in ctrl_3.widget.channels] == ["acc_0", "acc_2"]
+    assert ctrl_3.handle_key(".") is True
+    assert [ch.selected_key for ch in ctrl_3.widget.channels] == ["acc_1", "acc_2"]
+
+
+def test_duplicate_label_disambiguation_email_org_and_slot():
+    entries = [
+        {"key": "acc_a", "alias": "同名", "email_prefix": "alpha.us...", "org_name": "OrgX", "is_default": True},
+        {"key": "acc_b", "alias": "同名", "email_prefix": "beta.dev...", "org_name": "OrgX", "is_default": False},
+    ]
+    assert tui._resolve_account_display_labels(entries) == {
+        "acc_a": "同名 · alpha.us...",
+        "acc_b": "同名 · beta.dev...",
+    }
+    org_entries = [
+        {"key": "acc_a", "alias": "同名", "email_prefix": "", "org_name": "OrgAlpha", "is_default": True},
+        {"key": "acc_b", "alias": "同名", "email_prefix": "", "org_name": "OrgBeta", "is_default": False},
+    ]
+    assert tui._resolve_account_display_labels(org_entries) == {
+        "acc_a": "同名 · OrgAlpha",
+        "acc_b": "同名 · OrgBeta",
+    }
+    tie_entries = [
+        {"key": "acc_a", "alias": "同名", "email_prefix": "", "org_name": "SameOrg", "is_default": True},
+        {"key": "acc_b", "alias": "同名", "email_prefix": "", "org_name": "SameOrg", "is_default": False},
+    ]
+    assert tui._resolve_account_display_labels(tie_entries) == {
+        "acc_a": "同名 (1/2)",
+        "acc_b": "同名 (2/2)",
+    }
+
+
+def _write_codex_auth(slot_dir: Path, acct_id: str, email: str) -> None:
+    slot_dir.mkdir(parents=True, exist_ok=True)
+    (slot_dir / "auth.json").write_text(json.dumps({
+        "tokens": {
+            "account_id": acct_id,
+            "id_token": _make_test_jwt({
+                "email": email,
+                "https://api.openai.com/auth": {"chatgpt_account_id": acct_id},
+            }),
+        }
+    }), encoding="utf-8")
+
+
+def test_r1_p1_1_ao_case_alias_and_parent_symlink_zero_opens(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    cfg_dir = tmp_path / "config"
+    monkeypatch.setenv("AI_QUOTA_HOME", str(cfg_dir))
+    accounts = cfg_dir / "accounts" / "codex"
+    (accounts / "homes").mkdir(parents=True, exist_ok=True)
+    domain = "example.com"
+
+    # Case-variant ~/.AO alias (samefile on macOS case-insensitive FS).
+    (tmp_path / ".ao").mkdir(parents=True, exist_ok=True)
+    ao_upper_slot = tmp_path / ".AO" / "data" / "slot"
+    _write_codex_auth(ao_upper_slot, "acct-ao-upper", "aoup99@" + domain)
+
+    # Parent directory symlink escaping accounts/codex/homes/.
+    outside_real = tmp_path / "outside-parent"
+    _write_codex_auth(outside_real / "slot", "acct-parent-sym", "parsym99@" + domain)
+    parent_link = accounts / "homes" / "parent"
+    parent_link.symlink_to(outside_real)
+
+    # Parent directory symlink inside AGY slot dir.
+    agy_accounts = cfg_dir / "accounts" / "antigravity"
+    agy_slot = agy_accounts / "homes" / "slot-00000000009a"
+    agy_slot.mkdir(parents=True, exist_ok=True)
+    agy_outside = tmp_path / "outside-agy-sub"
+    agy_outside.mkdir(parents=True, exist_ok=True)
+    (agy_outside / "antigravity-oauth-token-unified").write_text(json.dumps({
+        "id_token": _make_test_jwt({"sub": "sub-agy-sym", "email": "agysym99@" + domain}),
+    }), encoding="utf-8")
+    (agy_slot / "antigravity-cli").symlink_to(agy_outside)
+
+    # Legitimate external absolute directory (no symlink) must still work.
+    ext_dir = tmp_path / "external-valid"
+    _write_codex_auth(ext_dir, "acct-ext-ok", "extok@" + domain)
+
+    (accounts / "local-registry.json").write_text(json.dumps({
+        "version": 1,
+        "members": [
+            {
+                "account_key": "acc_0000000000f1", "alias": "", "org_name": "",
+                "locator": {"kind": "codex_home", "path": str(ao_upper_slot)},
+                "claim_digest": _make_test_claim("codex", "acct-ao-upper"),
+                "is_default": True, "state": "active", "identity_verified": True,
+            },
+            {
+                "account_key": "acc_0000000000f2", "alias": "", "org_name": "",
+                "locator": {"kind": "codex_home", "path": str(parent_link / "slot")},
+                "claim_digest": _make_test_claim("codex", "acct-parent-sym"),
+                "is_default": False, "state": "active", "identity_verified": True,
+            },
+            {
+                "account_key": "acc_0000000000f3", "alias": "", "org_name": "",
+                "locator": {"kind": "codex_home", "path": str(ext_dir)},
+                "claim_digest": _make_test_claim("codex", "acct-ext-ok"),
+                "is_default": False, "state": "active", "identity_verified": True,
+            },
+        ],
+    }), encoding="utf-8")
+    (agy_accounts / "local-registry.json").write_text(json.dumps({
+        "version": 1,
+        "members": [
+            {
+                "account_key": "acc_0000000000f4", "alias": "", "org_name": "",
+                "locator": {"kind": "gemini_dir", "path": str(agy_slot)},
+                "claim_digest": _make_test_claim("antigravity", "sub-agy-sym", "agysym99@" + domain),
+                "is_default": True, "state": "active", "identity_verified": True,
+            },
+        ],
+    }), encoding="utf-8")
+
+    forbidden_opens: list[str] = []
+    markers = ("aoup99", ".ao/", ".ao\\", "outside-parent", "outside-agy-sub", "parent/slot")
+
+    def _audit(event: str, args: tuple) -> None:
+        if event == "open" and args:
+            p_str = str(args[0]).casefold()
+            if any(m in p_str for m in markers):
+                forbidden_opens.append(str(args[0]))
+
+    sys.addaudithook(_audit)
+    hints = tui.load_local_account_hints(cfg_dir / "quota-snapshot.json")
+    assert forbidden_opens == []
+    assert hints["codex"]["acc_0000000000f1"].email_prefix == ""
+    assert hints["codex"]["acc_0000000000f2"].email_prefix == ""
+    assert hints["codex"]["acc_0000000000f3"].email_prefix == "extok"
+    assert hints["antigravity"]["acc_0000000000f4"].email_prefix == ""
+
+
+def test_r1_p1_2_corrupt_registry_tilde_and_duplicate_keys(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    cfg_dir = tmp_path / "config"
+    monkeypatch.setenv("AI_QUOTA_HOME", str(cfg_dir))
+    accounts = cfg_dir / "accounts" / "codex"
+    accounts.mkdir(parents=True, exist_ok=True)
+    snap = cfg_dir / "quota-snapshot.json"
+    snap.write_text(json.dumps({
+        "schema_version": 2,
+        "generated_at": iso_at(),
+        "channels": [{
+            "id": "codex", "provider": "codex", "name": "Codex", "detected": True,
+            "account_key": "acc_0000000000a1",
+            "accounts": [
+                {"account_key": "acc_0000000000a1", "alias": "", "is_default": True,
+                 "identity_verified": True, "status": "ok",
+                 "gauges": [{"period": "周", "period_id": "week", "remaining_pct": 50}]},
+                {"account_key": "acc_0000000000b2", "alias": "", "is_default": False,
+                 "identity_verified": True, "status": "ok",
+                 "gauges": [{"period": "周", "period_id": "week", "remaining_pct": 30}]},
+            ],
+        }],
+    }), encoding="utf-8")
+
+    # Nonexistent ~user path must never raise RuntimeError during hints load or TUIController init.
+    (accounts / "local-registry.json").write_text(json.dumps({
+        "version": 1,
+        "members": [{
+            "account_key": "acc_0000000000a1", "alias": "", "org_name": "",
+            "locator": {"kind": "codex_home", "path": "~no_such_user_xyz999/config"},
+            "claim_digest": _make_test_claim("codex", "acct-none"),
+            "is_default": True, "state": "active", "identity_verified": True,
+        }, {
+            "account_key": "acc_0000000000b2", "alias": "KeepMe", "org_name": "",
+            "locator": {"kind": "codex_home", "path": "relative/path"},
+            "claim_digest": _make_test_claim("codex", "acct-rel"),
+            "is_default": False, "state": "active", "identity_verified": True,
+        }],
+    }), encoding="utf-8")
+    hints = tui.load_local_account_hints(snap)
+    assert hints["codex"]["acc_0000000000a1"].email_prefix == ""
+    assert hints["codex"]["acc_0000000000b2"].alias == "KeepMe"
+    ctrl = tui.TUIController(snap, "http://127.0.0.1:1", 2.0, False)
+    assert ctrl.widget.channels[0].account_label == "账号1 (1/2)"
+
+    # Duplicate account_key in either order must invalidate the entire provider registry.
+    d1, d2 = tmp_path / "dup1", tmp_path / "dup2"
+    _write_codex_auth(d1, "acct-1", "primary" + "@" + "example.com")
+    _write_codex_auth(d2, "acct-2", "second" + "@" + "example.com")
+    m1 = {
+        "account_key": "acc_0000000000a1", "alias": "", "org_name": "",
+        "locator": {"kind": "codex_home", "path": str(d1)},
+        "claim_digest": _make_test_claim("codex", "acct-1"),
+        "is_default": True, "state": "active", "identity_verified": True,
+    }
+    m2 = {
+        "account_key": "acc_0000000000a1", "alias": "", "org_name": "",
+        "locator": {"kind": "codex_home", "path": str(d2)},
+        "claim_digest": _make_test_claim("codex", "acct-2"),
+        "is_default": False, "state": "active", "identity_verified": True,
+    }
+    for members in ([m1, m2], [m2, m1]):
+        (accounts / "local-registry.json").write_text(
+            json.dumps({"version": 1, "members": members}), encoding="utf-8"
+        )
+        assert "codex" not in tui.load_local_account_hints(snap)
+        card = render_to_str(tui.TUIController(snap, "http://127.0.0.1:1", 2.0, False).snapshot_renderable(120), width=120)
+        assert "primary" not in card and "second" not in card
+
+    # Invalid account_key format must also invalidate the provider bucket.
+    (accounts / "local-registry.json").write_text(json.dumps({
+        "version": 1,
+        "members": [
+            {**m1, "account_key": " acc_0000000000a1"},
+            {**m2, "account_key": "acc_0000000000b2"},
+        ],
+    }), encoding="utf-8")
+    assert "codex" not in tui.load_local_account_hints(snap)
+
+
+def test_r1_p1_3_internal_key_pre_truncation_jwt_header_and_domain_echo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    cfg_dir = tmp_path / "config"
+    monkeypatch.setenv("AI_QUOTA_HOME", str(cfg_dir))
+    domain = "acme-corp.test"
+    assert tui._email_to_local_prefix("ACC_333333333333@" + domain) == ""
+    assert tui._email_to_local_prefix("AOA_444444444444@" + domain) == ""
+    assert tui._email_to_local_prefix("a.b@" + domain) == "a.b"
+    assert tui._clean_readable_label("eyJ" + "hbGciOiJIUzI1NiJ9", max_len=12) == ""
+    assert tui._clean_readable_label("eyJ" + "abcd.efg", max_len=12) == ""
+    assert tui._clean_readable_label("sk-" + "1234567890", max_len=12) == ""
+    assert tui._clean_readable_label("团队0", max_len=12) == "团队0"
+
+    accounts = cfg_dir / "accounts" / "codex"
+    d1, d2 = tmp_path / "cx1", tmp_path / "cx2"
+    _write_codex_auth(d1, "acct-k1", "ACC_333333333333" + "@" + domain)
+    _write_codex_auth(d2, "acct-k2", "AOA_444444444444" + "@" + domain)
+    (accounts / "local-registry.json").parent.mkdir(parents=True, exist_ok=True)
+    (accounts / "local-registry.json").write_text(json.dumps({
+        "version": 1,
+        "members": [
+            {
+                "account_key": "acc_0000000000a1", "alias": "eyJ" + "hbGciOiJIUzI1NiJ9", "org_name": domain,
+                "locator": {"kind": "codex_home", "path": str(d1)},
+                "claim_digest": _make_test_claim("codex", "acct-k1"),
+                "is_default": True, "state": "active", "identity_verified": True,
+            },
+            {
+                "account_key": "acc_0000000000b2", "alias": domain.upper(), "org_name": "eyJ" + "header.part",
+                "locator": {"kind": "codex_home", "path": str(d2)},
+                "claim_digest": _make_test_claim("codex", "acct-k2"),
+                "is_default": False, "state": "active", "identity_verified": True,
+            },
+        ],
+    }), encoding="utf-8")
+    snap = cfg_dir / "quota-snapshot.json"
+    snap.write_text(json.dumps({
+        "schema_version": 2, "generated_at": iso_at(),
+        "channels": [{
+            "id": "codex", "provider": "codex", "name": "Codex", "detected": True,
+            "account_key": "acc_0000000000a1",
+            "accounts": [
+                {"account_key": "acc_0000000000a1", "alias": domain, "org_name": "eyJ" + "hbGciOiJIUzI1NiJ9",
+                 "is_default": True, "identity_verified": True, "status": "ok",
+                 "gauges": [{"period": "周", "period_id": "week", "remaining_pct": 80}]},
+                {"account_key": "acc_0000000000b2", "alias": "", "is_default": False,
+                 "identity_verified": True, "status": "ok",
+                 "gauges": [{"period": "周", "period_id": "week", "remaining_pct": 40}]},
+            ],
+        }],
+    }), encoding="utf-8")
+    hints = tui.load_local_account_hints(snap)
+    for k in ("acc_0000000000a1", "acc_0000000000b2"):
+        h = hints["codex"][k]
+        assert h.email_prefix == "" and h.alias == "" and h.org_name == ""
+    out = render_to_str(tui.TUIController(snap, "http://127.0.0.1:1", 2.0, False).snapshot_renderable(120), width=120)
+    assert "ACC_3333" not in out and "AOA_4444" not in out
+    assert "eyJ" not in out and domain not in out.casefold()
+    assert "账号1 (1/2)" in out
+
+
+def test_r1_p1_4_no_cross_row_pairing_borrow_and_strict_qkey(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    cfg_dir, keys = _seed_local_accounts_fixture(tmp_path)
+    monkeypatch.setenv("AI_QUOTA_HOME", str(cfg_dir))
+    hints = tui.load_local_account_hints(cfg_dir / "quota-snapshot.json")
+
+    assert tui._clean_quota_account_key(" " + keys["agy_a"]) == ""
+    assert tui._clean_quota_account_key(keys["agy_a"] + " ") == ""
+    assert tui._clean_quota_account_key(keys["agy_a"]) == keys["agy_a"]
+
+    payload = make_full_ao_payload()
+    payload["rotation"] = {
+        "role": "worker", "state": "ok",
+        "candidates": [
+            {
+                "model": "gemini-helium-xhigh", "provider": "agy-gemini", "channel": "ao-agy",
+                "candidate_key": "ao-agy|gemini-helium-xhigh|aoa_0000000000a4",
+                "account": "default", "resolved_account": "aoa_0000000000a4",
+                "quota_account_key": keys["agy_a"], "weight": 1, "used": 0, "active": 0,
+                "score": 4.0, "quota_pct": 80.0, "quota_state": "measured", "eligible": True,
+                "routing_effect": "normal", "skip_reason": None,
+            },
+            {
+                "model": "claude-sonnet-5", "provider": "agy-claude", "channel": "ao-agy",
+                "candidate_key": "ao-agy|claude-sonnet-5|aoa_0000000000a4",
+                "account": "default", "resolved_account": "aoa_0000000000a4",
+                "quota_account_key": " " + keys["agy_a"], "weight": 1, "used": 0, "active": 0,
+                "score": 3.0, "quota_pct": None, "quota_state": "unknown", "eligible": True,
+                "routing_effect": "normal", "skip_reason": None,
+            },
+        ],
+        "preview": [
+            {
+                "step": 1, "model": "gemini-helium-xhigh", "provider": "agy-gemini", "channel": "ao-agy",
+                "candidate_key": "ao-agy|gemini-helium-xhigh|aoa_0000000000a4",
+                "account": "default", "resolved_account": "aoa_0000000000a4",
+                "quota_account_key": keys["agy_a"], "score": 4.0, "quota_pct": 80.0, "quota_state": "measured",
+            },
+            {
+                "step": 2, "model": "gemini-helium-xhigh", "provider": "agy-gemini", "channel": "ao-agy",
+                "candidate_key": "ao-agy|gemini-helium-xhigh|aoa_0000000000a4",
+                "account": "default", "resolved_account": "aoa_0000000000a4",
+                "score": 3.0, "quota_pct": None, "quota_state": "unknown",
+            },
+        ],
+    }
+    ao = tui.parse_ao_snapshot(payload, make_health_payload(), account_hints=hints)
+    assert ao.candidates[0].account == "alpha.us..."
+    assert ao.candidates[1].account == "账号1"
+    assert ao.preview[0].account == "alpha.us..."
+    assert ao.preview[1].account == "账号1"
+    tab1 = render_to_str(tui.build_details_panel(ao, 1, "worker"), width=180)
+    assert "2. gemini-helium-xhigh · 账号1" in tab1
+
+    # PoolPanel must check current model bucket paired state and reject explicit blank/padded row qkey.
+    pool_data = {
+        "ok": True, "revision": "rev1", "pools_path": "pool-a",
+        "roles": {
+            "worker": [
+                {"index": 0, "channel": "ao-agy", "model": "gemini-helium-xhigh",
+                 "account": "default", "resolved_account": "aoa_0000000000a4",
+                 "quota_account_key": keys["agy_a"], "weight": 1, "enabled": True,
+                 "effort": "xhigh", "fast": False, "supports_fast": False,
+                 "effort_mode": "none", "allowed_efforts": [], "effort_hint": ""},
+                {"index": 1, "channel": "ao-agy", "model": "claude-sonnet-5",
+                 "account": "default", "resolved_account": "aoa_0000000000a4",
+                 "weight": 1, "enabled": True, "effort": "high", "fast": False,
+                 "supports_fast": False, "effort_mode": "none", "allowed_efforts": [], "effort_hint": ""},
+                {"index": 2, "channel": "ao-agy", "model": "gemini-helium-xhigh",
+                 "account": "default", "resolved_account": "aoa_0000000000a4",
+                 "quota_account_key": " " + keys["agy_a"], "weight": 1, "enabled": False,
+                 "effort": "high", "fast": False, "supports_fast": False,
+                 "effort_mode": "none", "allowed_efforts": [], "effort_hint": ""},
+            ],
+            "planner": [], "reviewer": [],
+        },
+        "channels": [{"channel": "ao-agy", "models": ["gemini-helium-xhigh", "claude-sonnet-5"]}],
+        "channel_accounts": {
+            "ao-agy": [{
+                "account_key": "aoa_0000000000a4", "quota_account_key": keys["agy_a"],
+                "alias": "", "is_default": True,
+                "buckets": {
+                    "agy-gemini": {"remaining_pct": 80, "paired": True},
+                    "agy-claude": {"remaining_pct": None, "paired": False},
+                },
+            }],
+        },
+        "model_capabilities": {
+            "ao-agy": {
+                "gemini-helium-xhigh": {"quota_provider": "agy-gemini"},
+                "claude-sonnet-5": {"quota_provider": "agy-claude"},
+            },
+        },
+    }
+    panel = tui.PoolPanel(pool_data, account_hints=hints)
+    assert panel.account_display(pool_data["roles"]["worker"][0])[0] == "自动→alpha.us..."
+    assert panel.account_display(pool_data["roles"]["worker"][1])[0] == "自动→账号1"
+    assert panel.account_display(pool_data["roles"]["worker"][2])[0] == "自动→账号1"
+
+
+def test_r1_p1_5_pool_panel_missing_directory_and_fallback_collision():
+    def _mk_row(idx: int, account: str, alias: str = "") -> dict:
+        return {
+            "index": idx, "channel": "ao-codex", "model": "gpt-6.3-astra",
+            "account": account, "account_alias": alias, "weight": 1, "enabled": True,
+            "effort": "high", "fast": False, "supports_fast": False,
+            "effort_mode": "none", "allowed_efforts": [], "effort_hint": "",
+        }
+
+    base = {
+        "ok": True, "revision": "r1", "pools_path": "p",
+        "channels": [{"channel": "ao-codex", "models": ["gpt-6.3-astra"]}],
+        "model_capabilities": {"ao-codex": {"gpt-6.3-astra": {"quota_provider": "codex"}}},
+    }
+
+    # Empty channel_accounts: two distinct bindings get 账号1 / 账号2 (or disambiguated duplicate alias).
+    rows = [_mk_row(0, "aoa_111111111111"), _mk_row(1, "aoa_222222222222")]
+    p_empty = tui.PoolPanel({**base, "roles": {"worker": rows, "planner": [], "reviewer": []}, "channel_accounts": {}})
+    assert [p_empty.account_display(r)[0] for r in rows] == ["账号1", "账号2"]
+
+    dup_rows = [_mk_row(0, "aoa_111111111111", "同名"), _mk_row(1, "aoa_222222222222", "同名")]
+    p_dup = tui.PoolPanel({**base, "roles": {"worker": dup_rows, "planner": [], "reviewer": []}, "channel_accounts": {}})
+    assert [p_dup.account_display(r)[0] for r in dup_rows] == ["同名 (1/2)", "同名 (2/2)"]
+
+    # Directory holds only a third account -> missing bindings become 账号2 and 账号3.
+    p_partial = tui.PoolPanel({
+        **base, "roles": {"worker": rows, "planner": [], "reviewer": []},
+        "channel_accounts": {"ao-codex": [{"account_key": "aoa_333333333333", "is_default": True, "buckets": {}}]},
+    })
+    assert [p_partial.account_display(r)[0] for r in rows] == ["账号2", "账号3"]
+
+    # Explicit alias "账号2" collides with slot-2 fallback "账号2" -> disambiguated!
+    assert tui._resolve_account_display_labels([
+        {"key": "aoa_1", "alias": "账号2", "email_prefix": "", "org_name": "", "is_default": True},
+        {"key": "aoa_2", "alias": "", "email_prefix": "", "org_name": "", "is_default": False},
+    ]) == {"aoa_1": "账号2 (1/2)", "aoa_2": "账号2 (2/2)"}
+
+
+def test_r1_p1_6_quick_cycle_empty_selected_stale_disk_and_partial_write(account_view, monkeypatch: pytest.MonkeyPatch):
+    create, views = account_view
+
+    # Isolation unverified on both AGY channels (empty selected_key): must not link or overwrite disk.
+    views.mkdir(parents=True, exist_ok=True)
+    iso_g = account_channel("agy-gemini", (10, 50, 90))
+    iso_c = account_channel("agy-claude", (20, 60, 80))
+    for ch in (iso_g, iso_c):
+        ch["accounts_error"] = "isolation_unverified"
+        for row in ch["accounts"]:
+            row.update(identity_verified=False, error_code="isolation_unverified", gauges=[])
+    (views / "agy-gemini.json").write_text(json.dumps({"version": 1, "account_key": "acc_0", "updated_at": iso_at()}), encoding="utf-8")
+    (views / "agy-claude.json").write_text(json.dumps({"version": 1, "account_key": "acc_2", "updated_at": iso_at()}), encoding="utf-8")
+    ctrl_iso = create(iso_g, iso_c)
+    assert ctrl_iso.handle_key(".") is True
+    assert json.loads((views / "agy-gemini.json").read_text())["account_key"] == "acc_0"
+    assert json.loads((views / "agy-claude.json").read_text())["account_key"] == "acc_2"
+    assert not (ctrl_iso.current_status() or "").startswith("已切换账号")
+
+    # Removed selections (empty selected_key): must not link or overwrite disk.
+    (views / "agy-gemini.json").write_text(json.dumps({"version": 1, "account_key": "acc_9", "updated_at": iso_at()}), encoding="utf-8")
+    (views / "agy-claude.json").write_text(json.dumps({"version": 1, "account_key": "acc_8", "updated_at": iso_at()}), encoding="utf-8")
+    ctrl_rm = create(account_channel("agy-gemini", (10, 50, 90)), account_channel("agy-claude", (20, 60, 80)))
+    assert ctrl_rm.handle_key(".") is True
+    assert json.loads((views / "agy-gemini.json").read_text())["account_key"] == "acc_9"
+    assert json.loads((views / "agy-claude.json").read_text())["account_key"] == "acc_8"
+    assert not (ctrl_rm.current_status() or "").startswith("已切换账号")
+
+    # Stale memory: both on acc_0 at render, then agy-claude changed externally on disk to acc_2.
+    (views / "agy-gemini.json").write_text(json.dumps({"version": 1, "account_key": "acc_0", "updated_at": iso_at()}), encoding="utf-8")
+    (views / "agy-claude.json").write_text(json.dumps({"version": 1, "account_key": "acc_0", "updated_at": iso_at()}), encoding="utf-8")
+    ctrl_stale = create(account_channel("agy-gemini", (10, 50, 90)), account_channel("agy-claude", (20, 60, 80)))
+    (views / "agy-claude.json").write_text(json.dumps({"version": 1, "account_key": "acc_2", "updated_at": iso_at()}), encoding="utf-8")
+    assert ctrl_stale.handle_key(".") is True
+    assert json.loads((views / "agy-gemini.json").read_text())["account_key"] == "acc_1"
+    assert json.loads((views / "agy-claude.json").read_text())["account_key"] == "acc_2"
+
+    # F2: second file write fails -> reloads disk state into memory and reports partial save failure.
+    (views / "agy-gemini.json").write_text(json.dumps({"version": 1, "account_key": "acc_0", "updated_at": iso_at()}), encoding="utf-8")
+    (views / "agy-claude.json").write_text(json.dumps({"version": 1, "account_key": "acc_0", "updated_at": iso_at()}), encoding="utf-8")
+    ctrl_f2 = create(account_channel("agy-gemini", (10, 50, 90)), account_channel("agy-claude", (20, 60, 80)))
+    real_write = tui._atomic_write_json
+    calls = 0
+
+    def _fail_second(path: Path, payload: dict) -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise OSError("disk full")
+        real_write(path, payload)
+
+    monkeypatch.setattr(tui, "_atomic_write_json", _fail_second)
+    assert ctrl_f2.handle_key(".") is True
+    assert [ch.selected_key for ch in ctrl_f2.widget.channels] == ["acc_1", "acc_0"]
+    assert "部分保存" in (ctrl_f2.current_status() or "")
+
+
+def test_r2_p1_1_case_variant_home_with_parent_symlink_zero_opens(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    import os
+    home = tmp_path / "homeCase"
+    home.mkdir()
+    alt_home = tmp_path / "HOMECASE"
+    if not (alt_home.exists() and os.path.samefile(home, alt_home)):
+        pytest.skip("requires case-insensitive filesystem")
+    monkeypatch.setenv("HOME", str(home))
+    cfg_dir = home / "config"
+    monkeypatch.setenv("AI_QUOTA_HOME", str(cfg_dir))
+    accounts = cfg_dir / "accounts" / "codex"
+    (accounts / "homes").mkdir(parents=True, exist_ok=True)
+    outside = tmp_path / "outside-case-sym"
+    _write_codex_auth(outside / "slot", "acct-case-sym", "external" + "@" + "example.com")
+    parent_link = accounts / "homes" / "parent"
+    parent_link.symlink_to(outside)
+    ext_dir = tmp_path / "external-case-ok"
+    _write_codex_auth(ext_dir, "acct-ext-ok", "extok" + "@" + "example.com")
+    variant_slot = alt_home / "config" / "accounts" / "codex" / "homes" / "parent" / "slot"
+    (accounts / "local-registry.json").write_text(json.dumps({
+        "version": 1,
+        "members": [
+            {
+                "account_key": "acc_0000000000f1", "alias": "", "org_name": "",
+                "locator": {"kind": "codex_home", "path": str(variant_slot)},
+                "claim_digest": _make_test_claim("codex", "acct-case-sym"),
+                "is_default": True, "state": "active", "identity_verified": True,
+            },
+            {
+                "account_key": "acc_0000000000f2", "alias": "", "org_name": "",
+                "locator": {"kind": "codex_home", "path": str(ext_dir)},
+                "claim_digest": _make_test_claim("codex", "acct-ext-ok"),
+                "is_default": False, "state": "active", "identity_verified": True,
+            },
+        ],
+    }), encoding="utf-8")
+    target_auth = outside / "slot" / "auth.json"
+    opens: list[str] = []
+
+    def _audit(event: str, args: tuple) -> None:
+        if event == "open" and args:
+            cand = str(args[0])
+            if "outside-case-sym" in cand.casefold() or "parent/slot" in cand.casefold():
+                opens.append(cand)
+            else:
+                try:
+                    if os.path.exists(cand) and os.path.samefile(cand, target_auth):
+                        opens.append(cand)
+                except OSError:
+                    pass
+
+    sys.addaudithook(_audit)
+    hints = tui.load_local_account_hints(cfg_dir / "quota-snapshot.json")
+    assert opens == []
+    assert hints["codex"]["acc_0000000000f1"].email_prefix == ""
+    assert hints["codex"]["acc_0000000000f2"].email_prefix == "extok"
+
+
+def test_r2_p1_3_hyphenated_domain_and_parsed_object_scrub(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    cfg_dir = tmp_path / "config"
+    monkeypatch.setenv("AI_QUOTA_HOME", str(cfg_dir))
+    accounts = cfg_dir / "accounts" / "codex"
+    d_long, d_short = tmp_path / "cx-long", tmp_path / "cx-short"
+    long_dom, short_dom = "long-company.test", "corp.test"
+    _write_codex_auth(d_long, "acct-long", "alpha.user99" + "@" + long_dom)
+    _write_codex_auth(d_short, "acct-short", "first.last" + "@" + short_dom)
+    accounts.mkdir(parents=True, exist_ok=True)
+    (accounts / "local-registry.json").write_text(json.dumps({
+        "version": 1,
+        "members": [
+            {
+                "account_key": "acc_0000000000a1", "alias": "", "org_name": "",
+                "locator": {"kind": "codex_home", "path": str(d_long)},
+                "claim_digest": _make_test_claim("codex", "acct-long"),
+                "is_default": True, "state": "active", "identity_verified": True,
+            },
+            {
+                "account_key": "acc_0000000000b2", "alias": short_dom + "-1", "org_name": short_dom + "-1",
+                "locator": {"kind": "codex_home", "path": str(d_short)},
+                "claim_digest": _make_test_claim("codex", "acct-short"),
+                "is_default": False, "state": "active", "identity_verified": True,
+            },
+        ],
+    }), encoding="utf-8")
+    snap = cfg_dir / "quota-snapshot.json"
+    snap.write_text(json.dumps({
+        "schema_version": 2, "generated_at": iso_at(),
+        "channels": [{
+            "id": "codex", "provider": "codex", "name": "Codex", "detected": True,
+            "account_key": "acc_0000000000b2",
+            "accounts": [
+                {"account_key": "acc_0000000000a1", "alias": long_dom, "org_name": long_dom,
+                 "is_default": True, "identity_verified": True, "status": "ok",
+                 "gauges": [{"period": "周", "period_id": "week", "remaining_pct": 80}]},
+                {"account_key": "acc_0000000000b2", "alias": short_dom + "-1", "org_name": short_dom + "-1",
+                 "is_default": False, "identity_verified": True, "status": "ok",
+                 "gauges": [{"period": "周", "period_id": "week", "remaining_pct": 40}]},
+            ],
+        }],
+    }), encoding="utf-8")
+    hints = tui.load_local_account_hints(snap)
+    assert hints["codex"]["acc_0000000000b2"].alias == ""
+    assert hints["codex"]["acc_0000000000b2"].email_prefix == "first.la..."
+    card_out = render_to_str(tui.TUIController(snap, "http://127.0.0.1:1", 2.0, False).snapshot_renderable(120), width=120)
+    assert long_dom not in card_out.casefold() and short_dom not in card_out.casefold()
+    assert "first.la... (2/2)" in card_out
+
+    payload = make_full_ao_payload()
+    payload["rotation"] = {
+        "role": "worker", "state": "ok",
+        "candidates": [
+            {"model": "gpt-6.3-astra", "provider": "codex", "channel": "ao-codex",
+             "candidate_key": "ao-codex|gpt-6.3-astra|aoa_111111111111", "account": "default",
+             "resolved_account": "aoa_111111111111", "quota_account_key": "acc_0000000000a1",
+             "account_alias": long_dom, "org_name": long_dom, "weight": 1, "used": 0, "active": 0,
+             "score": 4.0, "quota_pct": 80.0, "quota_state": "measured", "eligible": True,
+             "routing_effect": "normal", "skip_reason": None},
+            {"model": "gpt-6.3-astra", "provider": "codex", "channel": "ao-codex",
+             "candidate_key": "ao-codex|gpt-6.3-astra|aoa_222222222222", "account": "default",
+             "resolved_account": "aoa_222222222222", "quota_account_key": "acc_0000000000b2",
+             "account_alias": short_dom + "-1", "org_name": short_dom + "-1", "weight": 1, "used": 0, "active": 0,
+             "score": 3.0, "quota_pct": 40.0, "quota_state": "measured", "eligible": True,
+             "routing_effect": "normal", "skip_reason": None},
+        ],
+        "preview": [
+            {"step": 1, "model": "gpt-6.3-astra", "provider": "codex", "channel": "ao-codex",
+             "candidate_key": "ao-codex|gpt-6.3-astra|aoa_111111111111", "account": "default",
+             "resolved_account": "aoa_111111111111", "quota_account_key": "acc_0000000000a1",
+             "account_alias": long_dom, "org_name": long_dom, "score": 4.0, "quota_pct": 80.0, "quota_state": "measured"},
+            {"step": 2, "model": "gpt-6.3-astra", "provider": "codex", "channel": "ao-codex",
+             "candidate_key": "ao-codex|gpt-6.3-astra|aoa_222222222222", "account": "default",
+             "resolved_account": "aoa_222222222222", "quota_account_key": "acc_0000000000b2",
+             "account_alias": short_dom + "-1", "org_name": short_dom + "-1", "score": 3.0, "quota_pct": 40.0, "quota_state": "measured"},
+        ],
+    }
+    ao = tui.parse_ao_snapshot(payload, make_health_payload(), account_hints=hints)
+    for item in (*ao.candidates, *ao.preview):
+        assert item.account_alias == "" and item.org_name == ""
+    assert ao.candidates[0].account == "alpha.us..." and ao.candidates[1].account == "first.la..."
+    tab1 = render_to_str(tui.build_details_panel(ao, 1, "worker"), width=180)
+    assert long_dom not in tab1.casefold() and short_dom not in tab1.casefold()
+
+
+def test_r2_p1_6_deleted_sibling_view_file_falls_back_to_default(account_view):
+    create, views = account_view
+    views.mkdir(parents=True, exist_ok=True)
+    # Both saved at acc_1 (default acc_0), then sibling view file is deleted externally.
+    (views / "agy-gemini.json").write_text(json.dumps({"version": 1, "account_key": "acc_1", "updated_at": iso_at()}), encoding="utf-8")
+    (views / "agy-claude.json").write_text(json.dumps({"version": 1, "account_key": "acc_1", "updated_at": iso_at()}), encoding="utf-8")
+    ctrl = create(account_channel("agy-gemini", (10, 50, 90)), account_channel("agy-claude", (20, 60, 80)))
+    (views / "agy-claude.json").unlink()
+    assert ctrl.handle_key(".") is True
+    assert json.loads((views / "agy-gemini.json").read_text())["account_key"] == "acc_2"
+    assert not (views / "agy-claude.json").exists()
+
+    # When neither file exists and both default to acc_0, "." still links both to acc_1.
+    (views / "agy-gemini.json").unlink()
+    ctrl_init = create(account_channel("agy-gemini", (10, 50, 90)), account_channel("agy-claude", (20, 60, 80)))
+    assert ctrl_init.handle_key(".") is True
+    assert json.loads((views / "agy-gemini.json").read_text())["account_key"] == "acc_1"
+    assert json.loads((views / "agy-claude.json").read_text())["account_key"] == "acc_1"

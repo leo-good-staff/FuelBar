@@ -4,10 +4,12 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -104,6 +106,7 @@ class ChannelQuota:
     isolation_verified: bool = False
     supports_add_remove: bool = False
     channel_isolation_unverified: bool = False
+    default_key: str = ""
 
 
 @dataclass(frozen=True)
@@ -123,6 +126,23 @@ class PreviewEntry:
     quota_state: str
     candidate_key: str = ""
     account: str = ""
+    channel: str | None = None
+    binding_mode: str = ""
+    quota_account_key: str = ""
+    account_alias: str = ""
+    org_name: str = ""
+    raw_account: str = ""
+    resolved_account: str = ""
+
+
+@dataclass(frozen=True)
+class LocalAccountHint:
+    account_key: str
+    alias: str = ""
+    email_prefix: str = ""
+    org_name: str = ""
+    is_default: bool = False
+    domain_tag: str = ""
 
 
 @dataclass(frozen=True)
@@ -157,6 +177,12 @@ class CandidateEntry:
     fast: bool = False
     candidate_key: str = ""
     account: str = ""
+    binding_mode: str = ""
+    quota_account_key: str = ""
+    account_alias: str = ""
+    org_name: str = ""
+    raw_account: str = ""
+    resolved_account: str = ""
 
 
 @dataclass(frozen=True)
@@ -404,13 +430,465 @@ def account_text(raw: Any) -> str:
     return text if re.fullmatch(r"[\w .()·-]+", text) else ""
 
 
-def account_label(row: dict, key: str) -> str:
-    alias = account_text(row.get("alias") or row.get("account_alias"))
-    org = account_text(row.get("org_name"))
-    return " · ".join(filter(None, (alias or key, org)))
-
-
+_INTERNAL_KEY_RE = re.compile(r"^(?:acc|aoa)_[a-z0-9_-]+$", re.I)
+_QUOTA_ACCOUNT_KEY_RE = re.compile(r"^acc_[0-9a-f]{12}$")
+_POSITION_SUFFIX_RE = re.compile(r"\(\d+/\d+\)$")
+_LOCAL_ACCOUNT_PROVIDERS = ("codex", "antigravity")
+_ANTIGRAVITY_TOKEN_FILES = tuple(
+    (folder, filename)
+    for folder in ("antigravity-cli", "antigravity-acp", "antigravity")
+    for filename in ("antigravity-oauth-token-unified", "antigravity-oauth-token")
+)
+_SENSITIVE_IDENTITY_RE = re.compile(
+    r"(?:^|[^a-z0-9])(?:sk-[a-z0-9_-]{8,}|sess_[a-z0-9_-]{6,}|gh[pousr]_[a-z0-9]{12,}|bearer\b)",
+    re.I,
+)
+_JWT_HEADER_RE = re.compile(r"(?:^|[^a-z0-9])eyj[a-z0-9_-]{8,}|eyj[a-z0-9_-]*\.", re.I)
+_HEX_RUN_RE = re.compile(r"[a-f0-9]{16}", re.I)
+_TOKEN_SEGMENT_RE = re.compile(r"[A-Za-z0-9_-]{8,}")
+_EMAIL_LOCAL_CHARS = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+    ".!#$%&'*+/=?^_`{|}~-"
+)
+_EMAIL_DOMAIN_CHARS = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-"
+)
+_NON_ALERT_ACTION_STATES = frozenset({
+    "done",
+    "running",
+    "queued",
+    "ok",
+    "idle",
+    "superseded",
+    "app_user_confirmed",
+})
 _CLAIM_DIGEST_RE = re.compile(r"^v1:[0-9a-f]{8}-[0-9a-f]{8}-[0-9a-f]{8}-[0-9a-f]{8}$")
+
+
+def is_internal_key(text: Any) -> bool:
+    if not isinstance(text, str):
+        return False
+    return _INTERNAL_KEY_RE.fullmatch(text.strip()) is not None
+
+
+def _domain_tag(domain: str) -> str:
+    return base64.urlsafe_b64encode(hashlib.sha256(domain.casefold().encode("utf-8")).digest()[:12]).decode("ascii").rstrip("=") if domain else ""
+
+
+_DOMAIN_CAND_RE = re.compile(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+", re.I)
+
+
+def _matches_domain_tag(text: str, domain_tag: str) -> bool:
+    if not domain_tag or not text:
+        return False
+    if _domain_tag(text) == domain_tag:
+        return True
+    for raw in re.split(r"[\s()·_:/]+", text):
+        for match in _DOMAIN_CAND_RE.findall(raw.strip(".")):
+            parts = match.split(".")
+            hp, tp, mid = parts[0].split("-"), parts[-1].split("-"), ".".join(parts[1:-1])
+            heads = ["-".join(hp[i:]) for i in range(len(hp))]
+            tails = ["-".join(tp[:j]) for j in range(len(tp), 0, -1)]
+            if any(_domain_tag(f"{h}.{mid}.{t}" if mid else f"{h}.{t}") == domain_tag for h in heads for t in tails):
+                return True
+    return False
+
+
+def _clean_readable_label(raw: Any, *, max_len: int | None = None, domain_tag: str = "") -> str:
+    text = account_text(raw)
+    if not text or is_internal_key(text) or _looks_sensitive_identity(text) or _matches_domain_tag(text, domain_tag):
+        return ""
+    return text[:max_len] + "..." if (max_len is not None and len(text) > max_len) else text
+
+
+def _clean_quota_account_key(raw: Any) -> str:
+    return raw if isinstance(raw, str) and _QUOTA_ACCOUNT_KEY_RE.fullmatch(raw) else ""
+
+
+def _non_default_account_key(raw: Any) -> str:
+    key = account_key(raw)
+    return "" if key == "default" else key
+
+
+def _make_claim_digest(provider: str, canonical_account_id: str, canonical_org_id: str | None = None) -> str:
+    d = hashlib.sha256("\0".join(("quota-claim:v1", provider, canonical_account_id, canonical_org_id or "")).encode("utf-8")).hexdigest()[:32]
+    return f"v1:{d[0:8]}-{d[8:16]}-{d[16:24]}-{d[24:32]}"
+
+
+def _decode_jwt_payload(token: Any) -> dict[str, Any] | None:
+    if not isinstance(token, str):
+        return None
+    parts = token.split(".")
+    if len(parts) != 3 or not parts[1]:
+        return None
+    try:
+        payload = json.loads(base64.urlsafe_b64decode(parts[1] + "=" * (-len(parts[1]) % 4)))
+    except (ValueError, TypeError):
+        return None
+    return payload if isinstance(payload, dict) else None
+
+
+def _looks_sensitive_identity(text: str) -> bool:
+    return bool(text and (_SENSITIVE_IDENTITY_RE.search(text) or _HEX_RUN_RE.search(text) or _JWT_HEADER_RE.search(text)))
+
+
+def _extract_email_prefix_and_domain(value: Any, *, max_prefix: int = 8) -> tuple[str, str]:
+    if not isinstance(value, str):
+        return "", ""
+    text = value.strip()
+    if not text or len(text) > 120 or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        return "", ""
+    local, sep, domain = text.partition("@")
+    if not sep or not local or not domain or "@" in domain:
+        return "", ""
+    if not 1 <= len(local) <= 64 or any(ch not in _EMAIL_LOCAL_CHARS for ch in local) or local[0] == "." or local[-1] == "." or ".." in local:
+        return "", ""
+    labels = domain.split(".")
+    if (len(labels) < 2 or len(labels[-1]) < 2 or not labels[-1].isalpha()
+            or any(not 1 <= len(lb) <= 63 or lb[0] == "-" or lb[-1] == "-" or any(c not in _EMAIL_DOMAIN_CHARS for c in lb) for lb in labels)):
+        return "", ""
+    domain_cf = domain.casefold()
+    if _looks_sensitive_identity(text) or local[:3].casefold() == "eyj" or is_internal_key(local):
+        return "", domain_cf
+    segments = local.split(".")
+    if len(segments) >= 3 and all(_TOKEN_SEGMENT_RE.fullmatch(seg) for seg in segments):
+        return "", domain_cf
+    local_part = local.strip()
+    prefix = f"{local_part[:max_prefix]}..." if len(local_part) > max_prefix else local_part
+    if not prefix or "@" in prefix or is_internal_key(prefix) or _looks_sensitive_identity(prefix):
+        return "", domain_cf
+    return prefix, domain_cf
+
+
+def _email_to_local_prefix(value: Any, *, max_prefix: int = 8) -> str:
+    return _extract_email_prefix_and_domain(value, max_prefix=max_prefix)[0]
+
+
+def _non_empty_str(value: Any) -> str | None:
+    return value.strip() if isinstance(value, str) and value.strip() else None
+
+
+def _is_forbidden_ao_path(path: Path, home: Path) -> bool:
+    try:
+        raw, target = Path(path), Path(path).resolve(strict=False)
+        ao_dir = (home.resolve(strict=False) / ".ao").resolve(strict=False)
+        if any(part.casefold() == ".ao" for p in (raw, target) for part in p.parts):
+            return True
+        if target == ao_dir or ao_dir in target.parents:
+            return True
+        if ao_dir.exists() and any(c.exists() and os.path.samefile(c, ao_dir) for c in (target, *target.parents)):
+            return True
+        return False
+    except (OSError, RuntimeError, ValueError):
+        return True
+
+
+def _same_dir_node(a: Path, b: Path) -> bool:
+    try:
+        return a.exists() and os.path.samefile(a, b)
+    except OSError:
+        return False
+
+
+def _has_symlink_in_scope(path: Path, roots: tuple[Path, ...]) -> bool:
+    try:
+        if path.is_symlink():
+            return True
+        res_roots = tuple(r.resolve(strict=False) for r in roots)
+        ex_roots = tuple(r for r in (*roots, *res_roots) if r.exists())
+        in_scope = False
+        for node in (*reversed(path.parents), path):
+            if not in_scope and (node in roots or node in res_roots or any(_same_dir_node(node, r) for r in ex_roots)):
+                in_scope = True
+            elif node.is_symlink() and (in_scope or any((p := node.parent.resolve(strict=False)) == r or r in p.parents for r in res_roots)):
+                return True
+        return False
+    except (OSError, RuntimeError, ValueError):
+        return True
+
+
+def _safe_locator_dir(locator: Any, home: Path, accounts_root: Path | None = None) -> Path | None:
+    if not isinstance(locator, dict):
+        return None
+    kind = locator.get("kind")
+    try:
+        if kind == "codex_default":
+            raw = home / ".codex"
+        elif kind == "gemini_default":
+            raw = home / ".gemini"
+        elif kind in ("codex_home", "gemini_dir"):
+            raw_str = locator.get("path")
+            if not isinstance(raw_str, str) or not raw_str or raw_str.strip() != raw_str or "\0" in raw_str or not raw_str.startswith("/"):
+                return None
+            raw = Path(raw_str)
+            if not raw.is_absolute():
+                return None
+        else:
+            return None
+        roots = (home, accounts_root) if accounts_root is not None else (home,)
+        if _is_forbidden_ao_path(raw, home) or _has_symlink_in_scope(raw, roots):
+            return None
+        resolved = raw.resolve(strict=False)
+        return resolved if (not _is_forbidden_ao_path(resolved, home) and resolved.is_dir()) else None
+    except (OSError, RuntimeError, ValueError):
+        return None
+
+
+def _read_safe_file_text(path: Path, base_dir: Path, home: Path) -> str | None:
+    try:
+        if _is_forbidden_ao_path(path, home) or _has_symlink_in_scope(path, (base_dir,)):
+            return None
+        resolved, base_resolved = path.resolve(strict=False), base_dir.resolve(strict=False)
+        if not resolved.is_relative_to(base_resolved) or _is_forbidden_ao_path(resolved, home):
+            return None
+        if not resolved.is_file() or resolved.stat().st_size <= 0:
+            return None
+        return resolved.read_text(encoding="utf-8")
+    except (OSError, UnicodeError, RuntimeError, ValueError):
+        return None
+
+
+def _read_safe_json_dict(path: Path, base_dir: Path, home: Path) -> dict[str, Any] | None:
+    raw = _read_safe_file_text(path, base_dir, home)
+    if raw is None:
+        return None
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _read_codex_email_info(directory: Path, home: Path, member_claim: str, extra_org_id: str | None) -> tuple[str, str]:
+    data = _read_safe_json_dict(directory / "auth.json", directory, home)
+    if data is None:
+        return "", ""
+    tokens = data.get("tokens") if isinstance(data.get("tokens"), dict) else data
+    declared_ids: set[str] = set()
+    user_ids: set[str] = set()
+    subjects: set[str] = set()
+    emails: set[str] = set()
+    org_ids: set[str | None] = {extra_org_id} if extra_org_id else {None}
+    org_ids.add(None)
+    payloads: list[dict[str, Any]] = []
+    for field_name in ("id_token", "access_token"):
+        payload = _decode_jwt_payload(tokens.get(field_name))
+        if payload is None:
+            continue
+        payloads.append(payload)
+        auth, profile = payload.get("https://api.openai.com/auth"), payload.get("https://api.openai.com/profile")
+        if isinstance(auth, dict):
+            for cn, bucket in (("chatgpt_account_id", declared_ids), ("chatgpt_user_id", user_ids)):
+                if val := _non_empty_str(auth.get(cn)):
+                    bucket.add(val)
+            for org in (auth.get("organizations") if isinstance(auth.get("organizations"), list) else ()):
+                if isinstance(org, dict) and (oid := _non_empty_str(org.get("id"))):
+                    org_ids.add(oid)
+        if subj := _non_empty_str(payload.get("sub")):
+            subjects.add(subj)
+        for cand in (payload.get("email"), profile.get("email") if isinstance(profile, dict) else None):
+            if val := _non_empty_str(cand):
+                emails.add(val.casefold())
+    declared, owner = _non_empty_str(tokens.get("account_id")), _non_empty_str(tokens.get("login_owner_id"))
+    if declared:
+        declared_ids.add(declared)
+    candidate_ids = declared_ids | user_ids | subjects | ({owner} if owner else set())
+    if not candidate_ids or member_claim not in {_make_claim_digest("codex", aid, oid) for aid in candidate_ids for oid in org_ids}:
+        return "", ""
+    if any(len(s) > 1 for s in (declared_ids, user_ids, subjects, emails)):
+        return "", ""
+    domain = ""
+    for payload in payloads:
+        profile = payload.get("https://api.openai.com/profile")
+        for cand in (payload.get("email"), profile.get("email") if isinstance(profile, dict) else None):
+            prefix, dom = _extract_email_prefix_and_domain(cand)
+            domain = domain or dom
+            if prefix:
+                return prefix, domain
+    return "", domain
+
+
+def _read_antigravity_email_info(directory: Path, home: Path, member_claim: str) -> tuple[str, str]:
+    declarations: list[tuple[str | None, str | None]] = []
+    for folder, filename in _ANTIGRAVITY_TOKEN_FILES:
+        raw_text = _read_safe_file_text(directory / folder / filename, directory, home)
+        stripped = raw_text.strip() if raw_text else ""
+        if not stripped:
+            continue
+        parsed: dict[str, Any] | None = None
+        try:
+            obj = json.loads(stripped)
+            parsed = obj if isinstance(obj, dict) else None
+        except (ValueError, TypeError):
+            pass
+        if parsed is not None:
+            payload = _decode_jwt_payload(parsed.get("id_token"))
+            direct = _non_empty_str(parsed.get("id_token_email"))
+            jwt_email = _non_empty_str(payload.get("email")) if isinstance(payload, dict) else None
+            if direct and jwt_email and direct.casefold() != jwt_email.casefold():
+                return "", ""
+            subj = _non_empty_str(payload.get("sub")) if isinstance(payload, dict) else None
+            declarations.append((subj, direct or jwt_email or _non_empty_str(parsed.get("email"))))
+        elif (payload := _decode_jwt_payload(stripped)) is not None:
+            declarations.append((_non_empty_str(payload.get("sub")), _non_empty_str(payload.get("email"))))
+    if not declarations or len({s for s, _ in declarations if s}) > 1 or len({e.casefold() for _, e in declarations if e}) > 1:
+        return "", ""
+    selected_subject, email = declarations[0]
+    if email is None and selected_subject:
+        email = next((oe for osj, oe in declarations if osj == selected_subject and oe), None)
+    candidates: set[str] = set()
+    if selected_subject:
+        candidates.update((_make_claim_digest("antigravity", selected_subject, email.casefold() if email else None), _make_claim_digest("antigravity", selected_subject, None)))
+    if email:
+        candidates.add(_make_claim_digest("antigravity", email.casefold(), None))
+    return _extract_email_prefix_and_domain(email) if member_claim in candidates else ("", "")
+
+
+def _accounts_root_for(snapshot_path: Path | None, home: Path) -> Path | None:
+    cands = [snapshot_path.parent / "accounts"] if snapshot_path is not None else []
+    cands.append(daemon_config_dir() / "accounts")
+    for cand in cands:
+        try:
+            if not _is_forbidden_ao_path(cand, home) and not _has_symlink_in_scope(cand, (home,)) and cand.is_dir():
+                return cand
+        except (OSError, RuntimeError, ValueError):
+            continue
+    return None
+
+
+def _scrub_hint_label(raw: Any, email_domain: str) -> str:
+    if isinstance(raw, str) and email_domain and email_domain in raw.casefold():
+        return ""
+    return _clean_readable_label(raw, max_len=12)
+
+
+def load_local_account_hints(snapshot_path: Path | None = None) -> dict[str, dict[str, LocalAccountHint]]:
+    """Read-only, zero-subprocess local member hints storing only compact email prefixes."""
+    home = Path.home()
+    accounts_root = _accounts_root_for(snapshot_path, home)
+    if accounts_root is None:
+        return {}
+    hints: dict[str, dict[str, LocalAccountHint]] = {}
+    for provider in _LOCAL_ACCOUNT_PROVIDERS:
+        provider_dir = accounts_root / provider
+        try:
+            if _is_forbidden_ao_path(provider_dir, home) or _has_symlink_in_scope(provider_dir, (accounts_root, home)) or not provider_dir.is_dir():
+                continue
+        except (OSError, RuntimeError, ValueError):
+            continue
+        doc = _read_safe_json_dict(provider_dir / "local-registry.json", provider_dir, home)
+        if not isinstance(doc, dict) or doc.get("version") != 1 or not isinstance(doc.get("members"), list):
+            continue
+        bucket: dict[str, LocalAccountHint] = {}
+        seen_keys: set[str] = set()
+        valid = True
+        for member in doc["members"]:
+            if not isinstance(member, dict):
+                valid = False
+                break
+            key = _clean_quota_account_key(member.get("account_key"))
+            if not key or key in seen_keys:
+                valid = False
+                break
+            seen_keys.add(key)
+            if member.get("state") == "account_missing":
+                continue
+            email_prefix, email_domain = "", ""
+            raw_claim = member.get("claim_digest")
+            if isinstance(raw_claim, str) and _CLAIM_DIGEST_RE.fullmatch(raw_claim):
+                locator_dir = _safe_locator_dir(member.get("locator"), home, accounts_root)
+                if locator_dir is not None:
+                    if provider == "codex":
+                        email_prefix, email_domain = _read_codex_email_info(locator_dir, home, raw_claim, _non_empty_str(member.get("org_id")))
+                    else:
+                        email_prefix, email_domain = _read_antigravity_email_info(locator_dir, home, raw_claim)
+            bucket[key] = LocalAccountHint(
+                account_key=key,
+                alias=_scrub_hint_label(member.get("alias"), email_domain),
+                email_prefix=email_prefix,
+                org_name=_scrub_hint_label(member.get("org_name"), email_domain),
+                is_default=member.get("is_default") is True,
+                domain_tag=_domain_tag(email_domain),
+            )
+        if valid and bucket:
+            hints[provider] = bucket
+    return hints
+
+
+def channel_to_directory_provider(channel: str | None, provider: str | None = None) -> str:
+    for raw in (channel, provider):
+        key = raw.strip().casefold() if isinstance(raw, str) else ""
+        if key in ("ao-codex", "codex"):
+            return "codex"
+        if key in ("ao-agy", "agy-gemini", "agy-claude", "antigravity"):
+            return "antigravity"
+    return ""
+
+
+def _match_local_hint(
+    hints: dict[str, dict[str, LocalAccountHint]] | None, *, channel: str | None = None,
+    provider: str | None = None, quota_account_key: str = "",
+) -> LocalAccountHint | None:
+    qkey, pid = _clean_quota_account_key(quota_account_key), channel_to_directory_provider(channel, provider)
+    return hints.get(pid, {}).get(qkey) if (hints and qkey and pid) else None
+
+
+def _resolve_account_display_meta(entries: list[dict[str, Any]]) -> dict[str, tuple[str, int, int]]:
+    """Return {key: (readable_label, slot_1_based, total)} without ever emitting acc_/aoa_."""
+    seen: set[str] = set()
+    ordered = [e for flag in (True, False) for e in entries
+               if (k := str(e.get("key") or "")) and k not in seen and ((e.get("is_default") is True) == flag) and not seen.add(k)]
+    total = len(ordered)
+    if total == 0:
+        return {}
+    prepared: list[dict[str, Any]] = []
+    keys_by_base: dict[str, set[str]] = {}
+    emails_by_base: dict[str, dict[str, str]] = {}
+    orgs_by_base: dict[str, dict[str, str]] = {}
+    for slot, entry in enumerate(ordered, start=1):
+        key, dtag = str(entry["key"]), str(entry.get("domain_tag") or "")
+        alias = _clean_readable_label(entry.get("alias"), max_len=12, domain_tag=dtag)
+        ep = str(entry.get("email_prefix") or "").strip()
+        if "@" in ep or is_internal_key(ep) or _looks_sensitive_identity(ep):
+            ep = ""
+        org_name = _clean_readable_label(entry.get("org_name"), max_len=12, domain_tag=dtag)
+        base = alias or ep or org_name or f"账号{slot}"
+        if is_internal_key(base):
+            base = f"账号{slot}"
+        prepared.append({"key": key, "base": base, "email_prefix": ep, "org_name": org_name, "slot": slot})
+        keys_by_base.setdefault(base, set()).add(key)
+        if ep and ep != base:
+            emails_by_base.setdefault(base, {})[key] = ep
+        if org_name and org_name != base:
+            orgs_by_base.setdefault(base, {})[key] = org_name
+
+    def _unique(val: str, mapping: dict[str, str] | None) -> str:
+        return val if (val and mapping and sum(1 for v in mapping.values() if v == val) == 1) else ""
+
+    resolved: dict[str, tuple[str, int, int]] = {}
+    for item in prepared:
+        key, base, slot = item["key"], item["base"], item["slot"]
+        if len(keys_by_base.get(base, ())) <= 1:
+            label = base
+        else:
+            ue, uo = _unique(item["email_prefix"], emails_by_base.get(base)), _unique(item["org_name"], orgs_by_base.get(base))
+            label = f"{base} · {ue}" if ue else (f"{base} · {uo}" if uo else f"{base} ({slot}/{total})")
+        resolved[key] = (f"账号{slot}" if is_internal_key(label) else label, slot, total)
+    return resolved
+
+
+def _resolve_account_display_labels(entries: list[dict[str, Any]]) -> dict[str, str]:
+    return {key: meta[0] for key, meta in _resolve_account_display_meta(entries).items()}
+
+
+def account_label(row: dict, key: str) -> str:
+    alias = _clean_readable_label(row.get("alias") or row.get("account_alias"), max_len=12)
+    org = _clean_readable_label(row.get("org_name"), max_len=12)
+    if alias:
+        return alias
+    if org:
+        return org
+    return "" if (not key or is_internal_key(key)) else key
 
 
 def claim_digest(raw: Any, *, identity_verified: bool) -> str | None:
@@ -500,6 +978,7 @@ def _channel_reading(
     spec: ChannelMeta | None,
     now: datetime,
     owner: DaemonProviderMeta | None = None,
+    account_hints: dict[str, dict[str, LocalAccountHint]] | None = None,
 ) -> ChannelQuota:
     name = spec.name if spec else _text(ch.get("name")) or cid
     symbol = spec.symbol if spec else ""
@@ -514,6 +993,7 @@ def _channel_reading(
         else {}
     )
     members = {}
+    raw_rows: dict[str, dict] = {}
     accounts_error = _text(ch.get("accounts_error"))
     duplicate_invalid = False
     invalid = bool(ch.get("accounts_error"))
@@ -524,11 +1004,33 @@ def _channel_reading(
             invalid = True
             duplicate_invalid = True
             members.pop(key, None)
+            raw_rows.pop(key, None)
             continue
         seen.add(key)
         if row.get("error_code") == "account_missing" or row.get("status") == "account_missing":
             continue
         members[key] = _reading(row, spec, now, key)
+        raw_rows[key] = row
+
+    provider_id = channel_to_directory_provider(cid, ch.get("provider") or (owner.id if owner else ""))
+    provider_hints = account_hints.get(provider_id, {}) if (account_hints and provider_id) else {}
+    display_entries = []
+    for key, item in members.items():
+        row, hint = raw_rows[key], provider_hints.get(key)
+        dtag = hint.domain_tag if hint else ""
+        is_def = (row.get("is_default") is True) if "is_default" in row else bool(hint and hint.is_default)
+        display_entries.append({
+            "key": key, "domain_tag": dtag, "is_default": is_def,
+            "alias": _clean_readable_label(row.get("alias") or row.get("account_alias"), domain_tag=dtag) or (hint.alias if hint else ""),
+            "email_prefix": hint.email_prefix if hint else "",
+            "org_name": _clean_readable_label(row.get("org_name"), domain_tag=dtag) or (hint.org_name if hint else ""),
+        })
+    display_meta = _resolve_account_display_meta(display_entries)
+    members = {
+        key: replace(item, label=display_meta.get(key, (f"账号{idx}", idx, len(members)))[0])
+        for idx, (key, item) in enumerate(members.items(), start=1)
+    }
+
     provider_iso_unverified = bool(
         owner and owner.capabilities_declared
         and owner.quota_scope == "multi_isolated" and not owner.isolation_verified
@@ -561,23 +1063,27 @@ def _channel_reading(
             identity_verified=False, claim_digest=None,
             channel_isolation_unverified=False, **cap_kwargs,
         )
+    default_key = ""
     if len(members) == 1:
         current = next(iter(members.values()))
+        default_key = current.key
     else:
-        default = account_key(ch.get("account_key"))
-        if default not in members:
-            default = next((k for k, item in members.items() if item.default), "")
-        current = members.get(default if saved is None else saved)
+        default_key = account_key(ch.get("account_key"))
+        if default_key not in members:
+            default_key = next((k for k, item in members.items() if item.default), "")
+        current = members.get(default_key if saved is None else saved)
         if current is None:
             return ChannelQuota(
                 cid, name, [], badge="隔离未证" if channel_iso_unverified else None,
                 symbol=symbol, accounts=tuple(members.values()),
                 account_label="所选账号已移除", account_mode="unverified_multi",
-                channel_isolation_unverified=channel_iso_unverified, **cap_kwargs,
+                channel_isolation_unverified=channel_iso_unverified, default_key=default_key, **cap_kwargs,
             )
-    label = current.label if len(members) > 1 else ""
-    if label and sum(item.label == label for item in members.values()) > 1:
-        label = f"{current.key} · {label}"
+    if len(members) > 1:
+        base_lbl, slot, total = display_meta.get(current.key, (current.label, 1, len(members)))
+        label = base_lbl if _POSITION_SUFFIX_RE.search(base_lbl) else f"{base_lbl} ({slot}/{total})"
+    else:
+        label = ""
     badge = current.badge or ("隔离未证" if channel_iso_unverified else None)
     verified = current.identity_verified and not channel_iso_unverified and badge != "隔离未证"
     gauges = [] if (channel_iso_unverified or not verified) else current.gauges
@@ -588,11 +1094,16 @@ def _channel_reading(
         cid, name, gauges, credits, current.stale, badge,
         symbol, tuple(members.values()), current.key, label,
         account_mode=mode, identity_verified=verified, claim_digest=digest,
-        channel_isolation_unverified=channel_iso_unverified, **cap_kwargs,
+        channel_isolation_unverified=channel_iso_unverified, default_key=default_key, **cap_kwargs,
     )
 
 
-def parse_v2(root: dict[str, Any], now: datetime) -> WidgetSnapshot:
+def parse_v2(
+    root: dict[str, Any],
+    now: datetime,
+    *,
+    account_hints: dict[str, dict[str, LocalAccountHint]] | None = None,
+) -> WidgetSnapshot:
     cards = []
     registry = parse_provider_registry(root)
     owners = {cid: p for p in (*DEFAULT_DAEMON_REGISTRY, *registry) for cid in p.channel_ids or (p.id,)}
@@ -612,7 +1123,7 @@ def parse_v2(root: dict[str, Any], now: datetime) -> WidgetSnapshot:
             continue
         seen.add(cid)
         spec = owner.channels.get(cid) if owner and owner.id in declared else None
-        cards.append(_channel_reading(ch, cid, spec, now, owner=owner))
+        cards.append(_channel_reading(ch, cid, spec, now, owner=owner, account_hints=account_hints))
     auto = root.get("auto_refresh")
     return WidgetSnapshot(parse_iso(root.get("generated_at")), cards,
                           not isinstance(auto, dict) or auto.get("enabled") is not False)
@@ -621,10 +1132,12 @@ def parse_v2(root: dict[str, Any], now: datetime) -> WidgetSnapshot:
 def parse_widget_snapshot(
     root: dict[str, Any],
     now: datetime | None = None,
+    *,
+    account_hints: dict[str, dict[str, LocalAccountHint]] | None = None,
 ) -> WidgetSnapshot:
     now_dt = now or datetime.now(timezone.utc)
     if root.get("schema_version") == 2 and isinstance(root.get("channels"), list):
-        return parse_v2(root, now_dt)
+        return parse_v2(root, now_dt, account_hints=account_hints)
     generated_at = parse_iso(root.get("generatedAt"))
     by_provider: dict[str, dict[str, Any]] = {}
     for entry in _entry_dicts(root):
@@ -851,15 +1364,108 @@ def parse_health(root: dict[str, Any] | None) -> HealthStatus | None:
     )
 
 
-def runtime_account(item: dict) -> str:
-    identity = _text(item.get("candidate_key"), 512)
-    if not identity:
-        return ""
-    key = account_key(identity.rpartition("|")[2])
-    return account_label(item, key) if key else ""
+def _rotation_identity_key(
+    *,
+    resolved_account: str,
+    quota_account_key: str,
+    raw_account: str,
+    candidate_key: str,
+) -> str:
+    return (
+        _non_default_account_key(resolved_account)
+        or quota_account_key
+        or _non_default_account_key(raw_account)
+        or _non_default_account_key(candidate_key.rpartition("|")[2])
+    )
 
 
-def _parse_rotation_pool(role_name: str, rot_dict: dict[str, Any]) -> RoleRotationPool:
+def _resolve_rotation_labels(
+    candidates: list[CandidateEntry], preview: list[PreviewEntry],
+    account_hints: dict[str, dict[str, LocalAccountHint]] | None = None,
+) -> tuple[list[CandidateEntry], list[PreviewEntry]]:
+    cand_by_ckey = {c.candidate_key: c for c in candidates if c.candidate_key}
+
+    def _meta_for(item: CandidateEntry | PreviewEntry, ref: CandidateEntry | None = None) -> dict[str, Any]:
+        channel = item.channel or (ref.channel if ref else None)
+        provider = item.provider or (ref.provider if ref else "")
+        qkey = item.quota_account_key
+        legacy_pair = (not qkey and ref is not None and not ref.quota_account_key)
+        alias_raw = item.account_alias or (ref.account_alias if legacy_pair else "")
+        org_raw = item.org_name or (ref.org_name if legacy_pair else "")
+        ident = _rotation_identity_key(
+            resolved_account=item.resolved_account or (ref.resolved_account if ref else ""),
+            quota_account_key=qkey,
+            raw_account=item.raw_account or (ref.raw_account if ref else ""),
+            candidate_key=item.candidate_key,
+        )
+        hint = _match_local_hint(account_hints, channel=channel, provider=provider, quota_account_key=qkey)
+        dtag = hint.domain_tag if hint else ""
+        clean_alias = _clean_readable_label(item.account_alias, domain_tag=dtag)
+        clean_org = _clean_readable_label(item.org_name, domain_tag=dtag)
+        alias = _clean_readable_label(alias_raw, max_len=12, domain_tag=dtag) or (hint.alias if hint else "")
+        ep = hint.email_prefix if hint else ""
+        org = _clean_readable_label(org_raw, max_len=12, domain_tag=dtag) or (hint.org_name if hint else "")
+        return {
+            "channel_key": channel or provider or "", "identity_key": ident, "alias": alias,
+            "clean_alias": clean_alias, "clean_org": clean_org,
+            "email_prefix": ep, "org_name": org, "base": alias or ep or org,
+            "explicit_alias_or_org": bool(alias_raw or org_raw), "is_default": bool(hint and hint.is_default),
+        }
+
+    meta_entries = [_meta_for(c) for c in candidates]
+    preview_entries = [_meta_for(p, cand_by_ckey.get(p.candidate_key) if p.candidate_key else None) for p in preview]
+
+    ch_default: dict[str, dict[str, bool]] = {}
+    for m in (*meta_entries, *preview_entries):
+        if m["identity_key"]:
+            dm = ch_default.setdefault(m["channel_key"], {})
+            dm[m["identity_key"]] = dm.get(m["identity_key"], False) or m["is_default"]
+    slot_map = {
+        ch: {k: (slot, len(dm)) for slot, k in enumerate([k for f in (True, False) for k, d in dm.items() if d == f], start=1)}
+        for ch, dm in ch_default.items()
+    }
+    ids_by_ch_base: dict[str, dict[str, set[str]]] = {}
+    emails_by_ch_base: dict[str, dict[str, dict[str, str]]] = {}
+    orgs_by_ch_base: dict[str, dict[str, dict[str, str]]] = {}
+    for m in (*meta_entries, *preview_entries):
+        ident, ch = m["identity_key"], m["channel_key"]
+        if not ident:
+            continue
+        slot, _ = slot_map[ch][ident]
+        m["base"] = m["base"] or f"账号{slot}"
+        if is_internal_key(m["base"]):
+            m["base"] = f"账号{slot}"
+        base = m["base"]
+        ids_by_ch_base.setdefault(ch, {}).setdefault(base, set()).add(ident)
+        if m["email_prefix"] and m["email_prefix"] != base:
+            emails_by_ch_base.setdefault(ch, {}).setdefault(base, {})[ident] = m["email_prefix"]
+        if m["org_name"] and m["org_name"] != base:
+            orgs_by_ch_base.setdefault(ch, {}).setdefault(base, {})[ident] = m["org_name"]
+
+    def _pick_label(m: dict[str, Any]) -> str:
+        ident, ch = m["identity_key"], m["channel_key"]
+        if not ident:
+            return (_clean_readable_label(m["alias"], max_len=12) or _clean_readable_label(m["org_name"], max_len=12)) if m["explicit_alias_or_org"] else ""
+        base, (slot, total) = m["base"], slot_map[ch][ident]
+        if len(ids_by_ch_base[ch].get(base, ())) <= 1:
+            return base
+        em, om = emails_by_ch_base.get(ch, {}).get(base, {}), orgs_by_ch_base.get(ch, {}).get(base, {})
+        ue = m["email_prefix"] if (m["email_prefix"] and sum(1 for v in em.values() if v == m["email_prefix"]) == 1) else ""
+        uo = m["org_name"] if (m["org_name"] and sum(1 for v in om.values() if v == m["org_name"]) == 1) else ""
+        return f"{base} · {ue}" if ue else (f"{base} · {uo}" if uo else f"{base} ({slot}/{total})")
+
+    return (
+        [replace(c, account=_pick_label(m), account_alias=m["clean_alias"], org_name=m["clean_org"]) for c, m in zip(candidates, meta_entries)],
+        [replace(p, account=_pick_label(m), account_alias=m["clean_alias"], org_name=m["clean_org"]) for p, m in zip(preview, preview_entries)],
+    )
+
+
+def _parse_rotation_pool(
+    role_name: str,
+    rot_dict: dict[str, Any],
+    *,
+    account_hints: dict[str, dict[str, LocalAccountHint]] | None = None,
+) -> RoleRotationPool:
     raw_preview = rot_dict.get("preview") if isinstance(rot_dict.get("preview"), list) else []
     preview: list[PreviewEntry] = []
     for idx, item in enumerate(raw_preview, start=1):
@@ -868,16 +1474,25 @@ def _parse_rotation_pool(role_name: str, rot_dict: dict[str, Any]) -> RoleRotati
         model = item.get("model")
         if not isinstance(model, str):
             continue
+        raw_channel = item.get("channel")
+        channel = raw_channel.strip() if isinstance(raw_channel, str) and raw_channel.strip() else None
         preview.append(
             PreviewEntry(
                 candidate_key=_text(item.get("candidate_key"), 512),
-                account=runtime_account(item),
+                account="",
                 step=int(item.get("step", idx)) if isinstance(item.get("step"), int) else idx,
                 model=model,
                 provider=str(item.get("provider") or ""),
                 score=as_float(item.get("score")),
                 quota_pct=as_float(item.get("quota_pct")),
                 quota_state=str(item.get("quota_state") or "unknown"),
+                channel=channel,
+                binding_mode=_text(item.get("binding_mode"), 32),
+                quota_account_key=_clean_quota_account_key(item.get("quota_account_key")),
+                account_alias=_clean_readable_label(item.get("account_alias") or item.get("alias")),
+                org_name=_clean_readable_label(item.get("org_name")),
+                raw_account=_text(item.get("account"), 64),
+                resolved_account=_text(item.get("resolved_account"), 64),
             )
         )
 
@@ -914,7 +1529,7 @@ def _parse_rotation_pool(role_name: str, rot_dict: dict[str, Any]) -> RoleRotati
             CandidateEntry(
                 model=model,
                 candidate_key=_text(item.get("candidate_key"), 512),
-                account=runtime_account(item),
+                account="",
                 provider=str(item.get("provider") or ""),
                 weight=as_float(item.get("weight")),
                 used=int(item.get("used", 0)) if isinstance(item.get("used"), int) else 0,
@@ -931,9 +1546,16 @@ def _parse_rotation_pool(role_name: str, rot_dict: dict[str, Any]) -> RoleRotati
                 effort=effort,
                 channel=channel,
                 fast=bool(item.get("fast", False)),
+                binding_mode=_text(item.get("binding_mode"), 32),
+                quota_account_key=_clean_quota_account_key(item.get("quota_account_key")),
+                account_alias=_clean_readable_label(item.get("account_alias") or item.get("alias")),
+                org_name=_clean_readable_label(item.get("org_name")),
+                raw_account=_text(item.get("account"), 64),
+                resolved_account=_text(item.get("resolved_account"), 64),
             )
         )
 
+    candidates, preview = _resolve_rotation_labels(candidates, preview, account_hints=account_hints)
     omitted_count = (
         rot_dict.get("omitted_count")
         if isinstance(rot_dict.get("omitted_count"), int)
@@ -952,6 +1574,8 @@ def _parse_rotation_pool(role_name: str, rot_dict: dict[str, Any]) -> RoleRotati
 def parse_ao_snapshot(
     root: dict[str, Any] | None,
     health_root: dict[str, Any] | None = None,
+    *,
+    account_hints: dict[str, dict[str, LocalAccountHint]] | None = None,
 ) -> AOSnapshot:
     health = parse_health(health_root)
     if not isinstance(root, dict):
@@ -959,7 +1583,11 @@ def parse_ao_snapshot(
 
     generated_at = parse_iso(root.get("generated_at"))
     rotation = root.get("rotation") if isinstance(root.get("rotation"), dict) else {}
-    worker_pool = _parse_rotation_pool(str(rotation.get("role") or "worker"), rotation)
+    worker_pool = _parse_rotation_pool(
+        str(rotation.get("role") or "worker"),
+        rotation,
+        account_hints=account_hints,
+    )
     preview = worker_pool.preview
     candidates = worker_pool.candidates
 
@@ -968,7 +1596,7 @@ def parse_ao_snapshot(
     if isinstance(raw_roles, dict):
         for r_key, r_val in raw_roles.items():
             if isinstance(r_key, str) and isinstance(r_val, dict):
-                rotation_roles[r_key] = _parse_rotation_pool(r_key, r_val)
+                rotation_roles[r_key] = _parse_rotation_pool(r_key, r_val, account_hints=account_hints)
     if "worker" not in rotation_roles and isinstance(root.get("rotation"), dict):
         rotation_roles["worker"] = worker_pool
 
@@ -1019,14 +1647,7 @@ def parse_ao_snapshot(
             )
         )
 
-        if last_action_state and last_action_state not in {
-            "done",
-            "running",
-            "queued",
-            "ok",
-            "idle",
-            "app_user_confirmed",
-        }:
+        if last_action_state and last_action_state not in _NON_ALERT_ACTION_STATES:
             alerts.append(f"{ident} {_translate_ao_state(last_action_state)}")
             continue
         if fp_status in {"missing", "unreachable"}:
@@ -1161,10 +1782,16 @@ def pick_newer_root(
     return a
 
 
-def load_widget_snapshot(path: Path, manual_path: Path | None = None) -> WidgetSnapshot:
+def load_widget_snapshot(
+    path: Path,
+    manual_path: Path | None = None,
+    *,
+    account_hints: dict[str, dict[str, LocalAccountHint]] | None = None,
+) -> WidgetSnapshot:
     root = _read_snapshot_root(path)
     if root and root.get("schema_version") == 2 and isinstance(root.get("channels"), list):
-        return parse_widget_snapshot(root)
+        hints = load_local_account_hints(path) if account_hints is None else account_hints
+        return parse_widget_snapshot(root, account_hints=hints)
     if manual_path is not None:
         root = pick_newer_root(root, _read_snapshot_root(manual_path))
     return parse_widget_snapshot(root or {})
@@ -1175,12 +1802,15 @@ def load_all_data(
     ao_url: str,
     timeout: float = 2.0,
     manual_snapshot_path: Path | None = None,
+    *,
+    account_hints: dict[str, dict[str, LocalAccountHint]] | None = None,
 ) -> tuple[WidgetSnapshot, AOSnapshot]:
-    widget = load_widget_snapshot(snapshot_path, manual_snapshot_path)
+    hints = load_local_account_hints(snapshot_path) if account_hints is None else account_hints
+    widget = load_widget_snapshot(snapshot_path, manual_snapshot_path, account_hints=hints)
     snap_url, health_url = ao_endpoints(ao_url)
     health_raw = fetch_json_no_proxy(health_url, timeout=timeout)
     ao_raw = fetch_json_no_proxy(snap_url, timeout=timeout) if health_raw is not None else None
-    ao = parse_ao_snapshot(ao_raw, health_raw)
+    ao = parse_ao_snapshot(ao_raw, health_raw, account_hints=hints)
     return widget, ao
 
 
@@ -1632,7 +2262,7 @@ def _build_tab1_content(ao: AOSnapshot, selected_role: str = "worker") -> Group:
         )
 
     cands = active_pool.candidates if active_pool else []
-    labels = {c.candidate_key: c.account for c in cands if c.candidate_key and c.account}
+    has_acct = any(c.account for c in cands)
     next_items = (active_pool.preview if active_pool else [])[:5]
     next_line = Text()
     next_line.append("Next 5: ", style="bold grey78")
@@ -1643,9 +2273,8 @@ def _build_tab1_content(ao: AOSnapshot, selected_role: str = "worker") -> Group:
             if idx > 0:
                 next_line.append("  →  ", style="grey50")
             name = short_model_name(p.model) or p.model
-            account = labels.get(p.candidate_key, p.account)
-            if account:
-                name += f" · {account}"
+            if p.account:
+                name += f" · {p.account}"
             pct = f"{p.quota_pct:.0f}%" if p.quota_pct is not None else "--"
             style = "bold cyan" if idx == 0 else "white"
             next_line.append(f"{p.step}. {name} ", style=style)
@@ -1655,7 +2284,7 @@ def _build_tab1_content(ao: AOSnapshot, selected_role: str = "worker") -> Group:
         box=box.SIMPLE_HEAD,
         expand=True,
         pad_edge=False,
-        padding=(0, 0 if labels else 1),
+        padding=(0, 0 if has_acct else 1),
         header_style="bold grey74",
     )
     table.add_column("模型", overflow="ellipsis", no_wrap=True, ratio=2)
@@ -1676,7 +2305,7 @@ def _build_tab1_content(ao: AOSnapshot, selected_role: str = "worker") -> Group:
         pace_str, pace_style = _translate_candidate_pacing(c.pacing)
         status_str, status_style = _translate_candidate_status(c)
         table.add_row(
-            Text(f"{c.account} · {c.model}" if c.account else c.model),
+            Text(f"{c.model} · {c.account}" if c.account else c.model),
             c.provider,
             w_str,
             Text(think_str, style="#2DD4BF" if c.fast else ("white" if c.effort else "bright_black")),
@@ -1695,14 +2324,7 @@ def _build_tab1_content(ao: AOSnapshot, selected_role: str = "worker") -> Group:
 def _translate_channel_status(ch: BridgeChannel) -> tuple[str, str]:
     if ch.identity_id == "workbuddy_billing" and ch.fp_status == "missing":
         return ("预期无计费凭据", "grey62")
-    if ch.last_action_state and ch.last_action_state not in {
-        "done",
-        "running",
-        "queued",
-        "ok",
-        "idle",
-        "app_user_confirmed",
-    }:
+    if ch.last_action_state and ch.last_action_state not in _NON_ALERT_ACTION_STATES:
         return (_translate_ao_state(ch.last_action_state), "#F2A626")
     if ch.fp_status == "missing":
         return ("指纹缺失", "#F56157")
@@ -2540,8 +3162,9 @@ def binding_error(member: dict) -> str:
 class PoolPanel:
     roles = ("worker", "planner", "reviewer")
 
-    def __init__(self, data: dict):
+    def __init__(self, data: dict, account_hints: dict[str, dict[str, LocalAccountHint]] | None = None):
         self.data = data
+        self.account_hints = account_hints or {}
         self.role = self.roles[0]
         self.index = 0
         self.message = ""
@@ -2562,23 +3185,48 @@ class PoolPanel:
                 and (key := account_key(row.get("account_key"))) and key != "default"}
 
     def account_display(self, row: dict) -> tuple[str, str]:
-        channel = row["channel"]
+        channel, raw = row["channel"], row.get("account") or "default"
         members = self.members(channel)
-        raw = row.get("account") or "default"
         automatic = raw == "default"
-        key = account_key(row.get("resolved_account") if automatic else raw)
-        if automatic and not key:
-            key = next((k for k, m in members.items() if m.get("is_default") is True), "")
+        key = _non_default_account_key(row.get("resolved_account") if automatic else raw) or (
+            next((k for k, m in members.items() if m.get("is_default") is True), "") if automatic else ""
+        )
         member = members.get(key, {})
-        label = account_label(member or row, key) if key else ""
-        if label and any(k != key and account_label(m, k) == label for k, m in members.items()):
-            label = f"{key} · {label}"
-        if automatic:
-            label = "自动" + ("→" + label if label else "")
         cap = self.data["model_capabilities"].get(channel, {}).get(row["model"], {})
         provider = _text(cap.get("quota_provider"))
+        entries: list[dict[str, Any]] = []
+        for m_key, m in members.items():
+            m_buckets = m.get("buckets")
+            m_bucket = m_buckets.get(provider) if (provider and isinstance(m_buckets, dict)) else None
+            paired = isinstance(m_bucket, dict) and m_bucket.get("paired") is True
+            qkey = (_clean_quota_account_key(row.get("quota_account_key")) if (m_key == key and "quota_account_key" in row)
+                    else _clean_quota_account_key(m.get("quota_account_key"))) if paired else ""
+            hint = _match_local_hint(self.account_hints, channel=channel, quota_account_key=qkey) if qkey else None
+            dtag = hint.domain_tag if hint else ""
+            entries.append({
+                "key": m_key, "domain_tag": dtag, "is_default": m.get("is_default") is True,
+                "alias": _clean_readable_label(m.get("alias") or m.get("account_alias"), domain_tag=dtag) or (hint.alias if hint else ""),
+                "email_prefix": hint.email_prefix if hint else "",
+                "org_name": _clean_readable_label(m.get("org_name"), domain_tag=dtag) or (hint.org_name if hint else ""),
+            })
+        missing: dict[str, dict[str, Any]] = {}
+        for role_rows in self.data.get("roles", {}).values():
+            for r in (role_rows if isinstance(role_rows, list) else ()):
+                if not isinstance(r, dict) or r.get("channel") != channel:
+                    continue
+                r_raw = r.get("account") or "default"
+                r_key = _non_default_account_key(r.get("resolved_account") if r_raw == "default" else r_raw)
+                if not r_key or r_key in members:
+                    continue
+                cur = missing.setdefault(r_key, {"key": r_key, "alias": "", "email_prefix": "", "org_name": "", "is_default": False})
+                cur["alias"] = cur["alias"] or _clean_readable_label(r.get("account_alias") or r.get("alias"))
+                cur["org_name"] = cur["org_name"] or _clean_readable_label(r.get("org_name"))
+        entries.extend(missing.values())
+        label = _resolve_account_display_labels(entries).get(key, "") if key else ""
+        if automatic:
+            label = "自动" + ("→" + label if label else "")
         buckets = member.get("buckets")
-        bucket = buckets.get(provider) if provider and isinstance(buckets, dict) else None
+        bucket = buckets.get(provider) if (provider and isinstance(buckets, dict)) else None
         pct = bucket.get("remaining_pct") if isinstance(bucket, dict) else None
         quota = format_percent(pct).strip() if type(pct) in (float, int) and 0 <= pct <= 100 else "未知"
         return label or "账号缺失", quota
@@ -2814,7 +3462,13 @@ class TUIController:
         self.wake_event = threading.Event()
         self.stop_event = threading.Event()
 
-        self.widget, self.ao = load_all_data(snapshot_path, ao_url, manual_snapshot_path=manual_snapshot_path)
+        self.account_hints = load_local_account_hints(snapshot_path)
+        self.widget, self.ao = load_all_data(
+            snapshot_path,
+            ao_url,
+            manual_snapshot_path=manual_snapshot_path,
+            account_hints=self.account_hints,
+        )
         self.auto_refresh_enabled = (self.widget.auto_refresh_enabled if self.widget.auto_refresh_enabled is not None
                                      else self.ao.auto_refresh_enabled)
         self.probing = False
@@ -2856,12 +3510,21 @@ class TUIController:
             return self.status_msg
 
     def refresh_data(self) -> None:
-        w, a = load_all_data(self.snapshot_path, self.ao_url, manual_snapshot_path=self.manual_snapshot_path)
+        hints = load_local_account_hints(self.snapshot_path)
+        w, a = load_all_data(
+            self.snapshot_path,
+            self.ao_url,
+            manual_snapshot_path=self.manual_snapshot_path,
+            account_hints=hints,
+        )
         pools = load_pools(self.ao_url) if a.online else None
         with self.lock:
+            self.account_hints = hints
             self.pools = pools
             if pools is None:
                 self.pool_panel = None
+            elif self.pool_panel is not None:
+                self.pool_panel.account_hints = hints
             self.widget = w
             self.ao = a
             if w.auto_refresh_enabled is not None and not self.toggling:
@@ -2949,10 +3612,12 @@ class TUIController:
                 )
                 root = json.loads(result.stdout)
                 if isinstance(root, dict) and root.get("schema_version") == 2 and isinstance(root.get("channels"), list):
-                    widget = parse_widget_snapshot(root)
+                    hints = load_local_account_hints(self.snapshot_path)
+                    widget = parse_widget_snapshot(root, account_hints=hints)
                     channel = next((ch for ch in widget.channels if ch.id == cid), None)
                     if channel:
                         with self.lock:
+                            self.account_hints = hints
                             self.widget = widget
                         target = next((row for row in channel.accounts if row.key == key), None)
                         if target:
@@ -3134,7 +3799,7 @@ class TUIController:
                 self.account_panel = AccountPanel(channel)
             return True
         if key == "m" and self.pools:
-            panel = PoolPanel(self.pools)
+            panel = PoolPanel(self.pools, account_hints=self.account_hints)
             if not panel.source_matches(self.ao):
                 self.set_status("预览和编辑配置来源不一致，无法编辑")
                 return True
@@ -3165,13 +3830,15 @@ class TUIController:
                 self.active_tab = 2
                 self.compact = False
             self.wake_event.set()
-        elif key in {"[", "]"}:
+        elif key in {"[", "]", "/"}:
             step = -1 if key == "[" else 1
             with self.lock:
                 self.selected_role = cycle_role(self.selected_role, self.ao, step)
                 self.active_tab = 1
                 self.compact = False
             self.wake_event.set()
+        elif key in {",", ".", "<", ">"}:
+            self.cycle_account_view(1 if key in {".", ">"} else -1)
         elif key == "r":
             self.set_status("刷新中...", ttl=1.5)
             threading.Thread(target=self._manual_refresh_worker, daemon=True).start()
@@ -3180,6 +3847,61 @@ class TUIController:
         elif key == "p":
             self.trigger_toggle_auto_refresh()
         return True
+
+    def cycle_account_view(self, step: int) -> None:
+        def _switchable(ch: ChannelQuota) -> bool:
+            keys = [r.key for r in ch.accounts]
+            return not ch.channel_isolation_unverified and len(keys) >= 2 and bool(ch.selected_key) and ch.selected_key in keys
+
+        def _default_account_key(ch: ChannelQuota) -> str:
+            keys = [r.key for r in ch.accounts]
+            return ch.default_key if (ch.default_key and ch.default_key in keys) else next((r.key for r in ch.accounts if r.default), keys[0] if keys else "")
+
+        def _disk_active_key(ch: ChannelQuota) -> str:
+            saved = read_view(ch.id)
+            if saved == "":
+                return ""
+            return saved if (saved is not None and any(r.key == saved for r in ch.accounts)) else _default_account_key(ch)
+
+        with self.lock:
+            multi = [ch for ch in self.widget.channels if _switchable(ch)]
+        if not multi:
+            return
+        primary = multi[0]
+        keys = [row.key for row in primary.accounts]
+        disk_primary = _disk_active_key(primary)
+        if not disk_primary or disk_primary not in keys:
+            return
+        next_key = keys[(keys.index(disk_primary) + step) % len(keys)]
+        targets = [primary]
+        if primary.id in ("agy-gemini", "agy-claude"):
+            for other in multi[1:]:
+                if other.id in ("agy-gemini", "agy-claude") and any(r.key == next_key for r in other.accounts):
+                    if _disk_active_key(other) == disk_primary:
+                        targets.append(other)
+        updated_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        written, write_error = 0, False
+        for target in targets:
+            try:
+                path = view_selection_path(target.id)
+                _ensure_local_view_dir(path)
+                _atomic_write_json(path, dict(version=1, account_key=next_key, updated_at=updated_at))
+                written += 1
+            except OSError:
+                write_error = True
+                break
+        hints = load_local_account_hints(self.snapshot_path)
+        widget = load_widget_snapshot(self.snapshot_path, self.manual_snapshot_path, account_hints=hints)
+        with self.lock:
+            self.account_hints, self.widget = hints, widget
+        if write_error:
+            self.set_status("部分保存失败，请刷新确认" if written else "无法保存查看选择", ttl=3.0)
+            return
+        if not all(read_view(t.id) == next_key and next((c.selected_key for c in widget.channels if c.id == t.id), "") == next_key for t in targets):
+            self.set_status("保存校验失败，请刷新确认", ttl=3.0)
+            return
+        updated_primary = next((ch for ch in widget.channels if ch.id == primary.id), None)
+        self.set_status(f"已切换账号 -> {(updated_primary.account_label if updated_primary else '') or '已切换'}", ttl=3.0)
 
     def _manual_refresh_worker(self) -> None:
         self.refresh_data()
