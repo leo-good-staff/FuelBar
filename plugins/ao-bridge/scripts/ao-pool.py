@@ -3131,11 +3131,21 @@ def monthly_weekly_equiv_pct(rec, now):
     return max(0.0, min(100.0, (float(rem) - floor_pct) / span_pct * 100.0))
 
 
-def _weekly_budget_low(rec, now, config, provider, use_pacing):
+def _weekly_budget_skip(rec, now, config, provider, use_pacing):
     if not use_pacing or not config["enabled"] or provider in config["deficit_guard_disabled_providers"]:
-        return False
+        return None
     pct = monthly_weekly_equiv_pct(rec, now)
-    return pct is not None and pct <= QUOTA_LOW_THRESHOLD_PCT
+    if pct is None:
+        return None
+    if pct <= 0.0:
+        return "exhausted"
+    if pct <= QUOTA_LOW_THRESHOLD_PCT:
+        return "low_quota"
+    return None
+
+
+def _weekly_budget_low(rec, now, config, provider, use_pacing):
+    return _weekly_budget_skip(rec, now, config, provider, use_pacing) is not None
 
 
 def compute_pacing(rec, now=None, provider=None, *, use_pacing=True):
@@ -3323,8 +3333,9 @@ def _rotation_rows(entries, events, active, quotas, now, use_pacing, *,
         pacing = _runway_pacing(view, now, config, provider, use_pacing=use_pacing)
         weight = float(entry.get("weight", 1))
         skip = routing.skip_reason(view, routing.lookup(cooldowns or {}, entry))
-        if skip is None and _weekly_budget_low(view, now, config, provider, use_pacing):
-            skip = "low_quota"
+        wb_skip = _weekly_budget_skip(view, now, config, provider, use_pacing) if skip in (None, "low_quota") else None
+        if wb_skip == "exhausted" or (skip is None and wb_skip == "low_quota"):
+            skip = wb_skip
         if survivors is not None or (entry.get("enabled", True) and skip in (None, "low_quota")):
             weights[bucket] = max(weights.get(bucket, 0), weight)
         pct = view.get("remaining_pct")
@@ -3399,13 +3410,24 @@ def _select_candidate_unlocked(
         base = unblocked
 
     exhausted = []
+    config = load_pacing_config() if (use_quota and quotas) else None
     if use_quota and quotas:
-        available = [e for e in base if routing.skip_reason(
-            routing.quota(e, quota_provider_for_entry(e), quotas), False) != "exhausted"]
+        available = []
+        for e in base:
+            prov = quota_provider_for_entry(e)
+            view = routing.quota(e, prov, quotas)
+            if (routing.skip_reason(view, False) == "exhausted"
+                    or _weekly_budget_skip(view, ts_now, config, prov, use_pacing) == "exhausted"):
+                rem_pct = view.get("remaining_pct")
+                exhausted.append(dict(
+                    model=e["model"], provider=prov,
+                    remaining_pct=rem_pct if rem_pct is not None else 0,
+                    skip_reason="exhausted",
+                ))
+            else:
+                available.append(e)
         if not available:
             raise RuntimeError(json.dumps(dict(error="NO_AVAILABLE_MODEL", reason="all_exhausted", role=role)))
-        exhausted = [dict(model=e["model"], provider=quota_provider_for_entry(e),
-                          remaining_pct=0, skip_reason="exhausted") for e in base if e not in available]
         base = available
 
     candidates = [
@@ -3444,7 +3466,6 @@ def _select_candidate_unlocked(
     # Gate 2: Actual low quota and a spent monthly plan's weekly budget both allow fallback.
     pool_after_guard = candidates
     if use_quota and quotas:
-        config = load_pacing_config()
         healthy, skipped = [], []
         for entry in candidates:
             provider = quota_provider_for_entry(entry)
@@ -3760,6 +3781,8 @@ def cmd_list(args: argparse.Namespace) -> int:
                     status = f"cooldown({it['cooldown_remaining_sec']}s: {it['cooldown_reason']})"
                 elif qpct is not None and float(qpct) <= QUOTA_LOW_THRESHOLD_PCT:
                     status = f"low-quota({qpct:g}%, auto-skip)"
+                elif qpct is not None and float(qpct) > QUOTA_LOW_THRESHOLD_PCT and it["skip_reason"] == "exhausted":
+                    status = "exhausted(week=0%, auto-skip)"
                 elif qpct is not None and it["skip_reason"] == "low_quota":
                     status = f"low-quota(week<={QUOTA_LOW_THRESHOLD_PCT:g}%, auto-skip)"
                 else:

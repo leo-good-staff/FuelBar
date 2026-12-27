@@ -445,6 +445,8 @@ def test_cli_rotation_pick_spawn_and_bridge_snapshot_pacing(tmp_path, iso_home, 
         assert by_m["bailian/qwen4-max"]["pacing"]["state"] == "deficit_severe"
         assert by_m["bailian/qwen4-max"]["pacing"]["mult"] == 0.25
         assert by_m["bailian/qwen4-max"]["pacing"]["boost_preview"] is None
+        assert by_m["bailian/qwen4-max"]["skip_reason"] == "exhausted"
+        assert by_m["bailian/qwen4-max"]["score"] == 0.0
         assert rot["next_picks"][0]["model"] == "gpt-6.3-astra"
 
         pr_txt = run_pool_cli(["rotation", "--pools", str(pools_file), "--role", "worker", "--steps", "3", "--cache-only"])
@@ -457,7 +459,9 @@ def test_cli_rotation_pick_spawn_and_bridge_snapshot_pacing(tmp_path, iso_home, 
         rows = {c["provider"]: c for c in json.loads(refreshed.stdout)["roles"]["worker"]["current"]}
         assert rows["bailian"]["pacing"]["deficit_guard_disabled"] is True
         assert rows["bailian"]["pacing"]["label"] == "免保护"
-        assert rows["bailian"]["score"] == by_m["bailian/qwen4-max"]["score"] * 4
+        assert rows["bailian"]["pacing"]["mult"] == by_m["bailian/qwen4-max"]["pacing"]["mult"] * 4
+        assert rows["bailian"]["skip_reason"] == "low_quota"
+        assert rows["bailian"]["score"] == by_m["bailian/qwen4-max"]["weight"]
         assert rows["codex"]["pacing"]["deficit_guard_disabled"] is False
         assert rows["codex"]["pacing"]["boost_preview"] == "astra"
         assert run_pool_cli(["pacing", "--enable-deficit", "bailian"]).returncode == 0
@@ -1064,38 +1068,106 @@ def test_monthly_week_guard_selection_and_fallback(pool, budget_pool):
     args = (budget_pool, "worker", set(), set(), {})
     chosen, candidates, _, _, meta = pool.select_candidate(*args, quotas=quotas, active_counts={})
     assert [chosen] == candidates == budget_pool["worker"][1:]
-    assert meta["low_quota_skipped"] == [{"provider": "codebuddy", "model": "cb", "remaining_pct": 63.6}]
+    assert meta["low_quota_skipped"] == [
+        {"model": "cb", "provider": "codebuddy", "remaining_pct": 63.6, "skip_reason": "exhausted"}
+    ]
+    assert not meta["low_quota_relaxed"]
+
+    # 周折算 0% 已前置硬剔除：对手 4% 时由 4% 渠道走 low_quota_relaxed 承接，不消耗纯月包。
+    quotas["codex"]["remaining_pct"] = 4
+    chosen, _, _, _, meta = pool.select_candidate(*args, quotas=quotas, active_counts={})
+    assert chosen["model"] == "gpt" and meta["low_quota_relaxed"]
+    assert meta["chosen_remaining_pct"] == 4
+    assert meta["low_quota_skipped"] == [
+        {"model": "cb", "provider": "codebuddy", "remaining_pct": 63.6, "skip_reason": "exhausted"}
+    ]
+
+    # 对手 0% 时全池耗尽，抛 NO_AVAILABLE_MODEL(all_exhausted)。
+    quotas["codex"]["remaining_pct"] = 0
+    with pytest.raises(RuntimeError) as exc:
+        pool.select_candidate(*args, quotas=quotas, active_counts={})
+    assert json.loads(str(exc.value))["reason"] == "all_exhausted"
+
+    # 0 < equiv <= 5（days=15, pct=26.0 -> equiv=4.0%）保留 low_quota 语义与低余量兜底。
+    rec_low = {"remaining_pct": 26.0, "monthly_remaining_pct": 26.0, "monthly_reset_at": NOW + 15 * DAY}
+    assert pool.monthly_weekly_equiv_pct(rec_low, NOW) == pytest.approx(4.0)
+    quotas = {"codebuddy": rec_low, "codex": {"remaining_pct": 58}}
+    chosen, candidates, _, _, meta = pool.select_candidate(*args, quotas=quotas, active_counts={})
+    assert [chosen] == candidates == budget_pool["worker"][1:]
+    assert meta["low_quota_skipped"] == [{"provider": "codebuddy", "model": "cb", "remaining_pct": 26.0}]
     assert not meta["low_quota_relaxed"]
     for pct in (4, 0):
         quotas["codex"]["remaining_pct"] = pct
         chosen, _, _, _, meta = pool.select_candidate(*args, quotas=quotas, active_counts={})
         assert chosen["model"] == "cb" and meta["low_quota_relaxed"]
-        assert meta["chosen_remaining_pct"] == 63.6
+        assert meta["chosen_remaining_pct"] == 26.0
         assert all(item["provider"] != "codebuddy" for item in meta["low_quota_skipped"])
     pacing = meta["pacing"]
     assert pacing["label"].endswith("·周额耗尽")
-    assert pacing["rho"] == pacing["mult"] == pytest.approx(0.636 * 31 / 28.9, abs=1e-6)
+    assert pacing["rho"] == pacing["mult"] == pytest.approx(0.26 * 30 / 15, abs=1e-6)
+
+
+def test_monthly_week_exhausted_never_leaks_via_exclude_family(pool, monkeypatch):
+    monkeypatch.setattr(time, "time", lambda: NOW)
+    pools = {"worker": [
+        {"channel": "codebuddy-cli", "model": "cb", "family": "glm", "weight": 2, "resolved_account": "default"},
+        {"channel": "ao-codex", "model": "gpt", "family": "openai", "weight": 1, "resolved_account": "default"},
+        {"channel": "ao-kimi", "model": "bailian/q", "family": "qwen", "weight": 1, "resolved_account": "default"},
+    ]}
+    quotas = {
+        "codebuddy": {"remaining_pct": 37.6, "monthly_remaining_pct": 37.6, "monthly_reset_at": NOW + 28.9 * DAY},
+        "codex": {"remaining_pct": 58},
+        "bailian": {"remaining_pct": 0},
+    }
+    assert pool.monthly_weekly_equiv_pct(quotas["codebuddy"], NOW) == 0.0
+    chosen, candidates, family_relaxed, model_relaxed, meta = pool.select_candidate(
+        pools, "worker", set(), {"openai"}, {}, quotas=quotas, active_counts={},
+    )
+    assert chosen["model"] == "gpt"
+    assert [c["model"] for c in candidates] == ["gpt"]
+    assert family_relaxed is True and model_relaxed is False
+    assert meta["low_quota_relaxed"] is False
+    assert {item["provider"]: item for item in meta["low_quota_skipped"]} == {
+        "codebuddy": {"model": "cb", "provider": "codebuddy", "remaining_pct": 37.6, "skip_reason": "exhausted"},
+        "bailian": {"model": "bailian/q", "provider": "bailian", "remaining_pct": 0, "skip_reason": "exhausted"},
+    }
 
 
 def test_monthly_week_guard_cli(pool, budget_pool, pools_file, monkeypatch, capsys):
     from argparse import Namespace
 
+    # 周折算 0%：展示 exhausted(week=0%, auto-skip)，权重与 score 归 0。
     quotas = {"codebuddy": _view("codebuddy", 63.6, period="monthly", cycle_pct=63.6,
                                 reset_at=NOW + 28.9 * DAY), "codex": {"remaining_pct": 58}}
     monkeypatch.setattr(pool, "routing_inputs", lambda *a, **kw: (budget_pool, quotas, {}))
     args = Namespace(pools=str(pools_file), role="worker", json=False, dashboard=True, cache_only=True)
     assert pool.cmd_list(args) == 0
-    assert "low-quota(week<=5%, auto-skip)" in capsys.readouterr().out
+    assert "exhausted(week=0%, auto-skip)" in capsys.readouterr().out
     args.json = True
     assert pool.cmd_rotation(args) == 0
     role = json.loads(capsys.readouterr().out)["roles"]["worker"]
     cb = role["current"][0]
-    assert cb["skip_reason"] == "low_quota" and not cb["eligible"] and cb["score"] > 0
+    assert cb["skip_reason"] == "exhausted" and not cb["eligible"]
+    assert cb["effective_weight"] == 0 and cb["score"] == 0
     assert {pick["model"] for pick in role["next_picks"]} == {"gpt"}
     args.no_quota = True
     assert pool.cmd_rotation(args) == 0
     cb = json.loads(capsys.readouterr().out)["roles"]["worker"]["current"][0]
     assert cb["eligible"] and cb["skip_reason"] is None
+
+    # 0 < equiv <= 5：保留 low-quota(week<=5%, auto-skip) 与非零兜底 score。
+    quotas_low = {"codebuddy": _view("codebuddy", 26.0, period="monthly", cycle_pct=26.0,
+                                    reset_at=NOW + 15 * DAY), "codex": {"remaining_pct": 58}}
+    monkeypatch.setattr(pool, "routing_inputs", lambda *a, **kw: (budget_pool, quotas_low, {}))
+    args_low = Namespace(pools=str(pools_file), role="worker", json=False, dashboard=True, cache_only=True)
+    assert pool.cmd_list(args_low) == 0
+    assert "low-quota(week<=5%, auto-skip)" in capsys.readouterr().out
+    args_low.json = True
+    assert pool.cmd_rotation(args_low) == 0
+    role_low = json.loads(capsys.readouterr().out)["roles"]["worker"]
+    cb_low = role_low["current"][0]
+    assert cb_low["skip_reason"] == "low_quota" and not cb_low["eligible"] and cb_low["score"] > 0
+    assert {pick["model"] for pick in role_low["next_picks"]} == {"gpt"}
 
 
 @pytest.mark.parametrize("days,pct,equiv", [
