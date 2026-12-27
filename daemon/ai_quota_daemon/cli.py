@@ -18,6 +18,7 @@ from .config import (
     DaemonConfigError,
     config_path,
     load_daemon_config,
+    migrate_legacy_daemon_config,
     parse_provider_assignment,
     reset_daemon_config,
     update_daemon_config,
@@ -279,6 +280,9 @@ def _cmd_run(args: argparse.Namespace) -> int:
 def _cmd_config(args: argparse.Namespace) -> int:
     action = args.action
     try:
+        if action == "migrate":
+            migrate_legacy_daemon_config()
+            return 0
         if action == "reset":
             reset_daemon_config()
             sys.stdout.write("daemon-config.json reset to defaults\n")
@@ -432,6 +436,9 @@ def build_parser() -> argparse.ArgumentParser:
                        help="Per-provider polling lane ID; repeatable")
     p_cfg.add_argument("--json", action="store_true", help="Output JSON")
     p_cfg.set_defaults(func=_cmd_config)
+
+    p_migrate = sub.add_parser("migrate-config", help="Upgrade persisted legacy collection defaults once")
+    p_migrate.set_defaults(func=_cmd_config, action="migrate")
 
     p_inst = sub.add_parser("install-launchd", help="Install macOS LaunchAgent")
     p_inst.add_argument("--dry-run", action="store_true", help="Print plist XML without writing")

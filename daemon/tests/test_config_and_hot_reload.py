@@ -7,6 +7,7 @@ import random
 import signal
 import stat
 import subprocess
+import sys
 
 import pytest
 
@@ -22,6 +23,7 @@ from ai_quota_daemon.config import (
     config_path,
     default_config,
     load_daemon_config,
+    migrate_legacy_daemon_config,
     normalize_provider,
     read_config_document,
     reset_daemon_config,
@@ -84,6 +86,111 @@ def test_defaults_when_file_missing(tmp_path: Path) -> None:
     assert cfg.retries_for("codebuddy") == 0
     assert cfg.timeout_for("kimi-code") == 15.0
     assert not config_path(tmp_path).exists()
+
+
+def test_migrate_config_missing_or_corrupt_file_is_untouched(tmp_path: Path, monkeypatch, capsys) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("AI_QUOTA_HOME", raising=False)
+    path = config_path(tmp_path)
+    assert migrate_legacy_daemon_config(tmp_path) is False
+    assert cli_main(["migrate-config"]) == 0
+    assert not path.exists()
+    path.parent.mkdir(parents=True, exist_ok=True)
+    for content in (b"{oops", b"[]", b"", b"\xff"):
+        path.write_bytes(content)
+        assert migrate_legacy_daemon_config(tmp_path) is False
+        assert cli_main(["migrate-config"]) == 0
+        assert path.read_bytes() == content
+    assert capsys.readouterr() == ("", "")
+
+
+def test_migrate_config_only_upgrades_old_defaults_once(tmp_path: Path) -> None:
+    path = config_path(tmp_path)
+    path.parent.mkdir(parents=True)
+    doc = {
+        "version": 1, "extra": {"keep": True},
+        "provider_timeouts": {"codex": 15, "antigravity": 70.0, "kimi": 15},
+        "provider_retries": {"codex": 0, "antigravity": 0},
+    }
+    path.write_text(json.dumps(doc))
+    original = path.stat()
+    assert load_daemon_config(tmp_path).timeout_for("codex") == 15
+    assert migrate_legacy_daemon_config(tmp_path) is True
+    assert read_config_document(tmp_path) == {
+        **doc, "defaults_migration_v": 2,
+        "provider_timeouts": {"codex": 30.0, "antigravity": 75.0, "kimi": 15},
+        "provider_retries": {"codex": 1, "antigravity": 0},
+    }
+    assert path.stat().st_ino != original.st_ino
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(config_lock_path(tmp_path).stat().st_mode) == 0o600
+
+    update_daemon_config(tmp_path, provider_timeouts={"codex": 15}, provider_retries={"codex": 0})
+    edited = path.read_bytes()
+    assert read_config_document(tmp_path)["defaults_migration_v"] == 2
+    assert migrate_legacy_daemon_config(tmp_path) is False
+    assert path.read_bytes() == edited
+    assert load_daemon_config(tmp_path).timeout_for("codex") == 15
+
+
+def test_migrate_config_preserves_custom_and_partial_settings(tmp_path: Path) -> None:
+    path = config_path(tmp_path)
+    path.parent.mkdir(parents=True)
+    for doc in (
+        {},
+        {"defaults_migration_v": 1, "fast_interval_sec": 120,
+         "provider_timeouts": {"codex": 45, "kimi": 20, "antigravity": 90},
+         "provider_retries": {"codex": 2}},
+        {"provider_timeouts": {"codex": "15"}, "provider_retries": {"codex": False}},
+    ):
+        path.write_text(json.dumps(doc))
+        assert migrate_legacy_daemon_config(tmp_path) is True
+        assert read_config_document(tmp_path) == {**doc, "defaults_migration_v": 2}
+
+
+@pytest.mark.parametrize("version,should_migrate", [
+    (True, True), (False, True), (None, True), ("unknown", True), (2.0, True), (2, False), (3, False),
+])
+def test_migrate_config_version_marker(tmp_path: Path, version, should_migrate: bool) -> None:
+    path = config_path(tmp_path)
+    path.parent.mkdir(parents=True)
+    doc = {"defaults_migration_v": version, "provider_timeouts": {"codex": 15}}
+    path.write_text(json.dumps(doc))
+    original = path.stat()
+    assert migrate_legacy_daemon_config(tmp_path) is should_migrate
+    if should_migrate:
+        assert read_config_document(tmp_path) == {"defaults_migration_v": 2, "provider_timeouts": {"codex": 30}}
+    else:
+        assert read_config_document(tmp_path) == doc
+        assert path.stat().st_ino == original.st_ino
+
+
+def test_migrate_config_cli(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("AI_QUOTA_HOME", str(tmp_path))
+    config_path().write_text('{"provider_retries":{"codex":0}}')
+    assert cli_main(["migrate-config"]) == 0
+    assert read_config_document() == {"provider_retries": {"codex": 1}, "defaults_migration_v": 2}
+    update_daemon_config(provider_timeouts={"codex": 15}, provider_retries={"codex": 0})
+    edited = config_path().read_bytes()
+    assert cli_main(["migrate-config"]) == 0
+    assert config_path().read_bytes() == edited
+
+
+def test_install_migrates_config_in_temporary_home(tmp_path: Path) -> None:
+    script = Path(__file__).resolve().parents[1] / "install.sh"
+    env = dict(HOME=str(tmp_path), CFFIXED_USER_HOME=str(tmp_path),
+               PATH=f"{Path(sys.executable).parent}:/usr/bin:/bin", PYTHONDONTWRITEBYTECODE="1")
+    path = config_path(tmp_path)
+    path.parent.mkdir(parents=True)
+    path.write_text('{"provider_timeouts":{"codex":15.0,"antigravity":70}}')
+    subprocess.run(["bash", str(script)], env=env, check=True)
+    assert read_config_document(tmp_path) == {
+        "provider_timeouts": {"codex": 30.0, "antigravity": 75.0}, "defaults_migration_v": 2,
+    }
+    update_daemon_config(tmp_path, provider_timeouts={"codex": 15}, provider_retries={"codex": 0})
+    edited = path.read_bytes()
+    subprocess.run(["bash", str(script)], env=env, check=True)
+    assert path.read_bytes() == edited
 
 
 def test_default_provider_timeouts_mirror_builtin_plugins() -> None:

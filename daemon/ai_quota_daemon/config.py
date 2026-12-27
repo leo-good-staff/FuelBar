@@ -369,6 +369,37 @@ def _write_document(doc: dict[str, Any], home: Path | None) -> Path:
     return atomic_write_bytes(config_path(home), payload, mode=0o600)
 
 
+def migrate_legacy_daemon_config(home: Path | None = None) -> bool:
+    """Upgrade persisted legacy defaults once, without expanding partial settings."""
+    path = config_path(home)
+    if not path.is_file():
+        return False
+    with config_lock(home):
+        try:
+            doc = read_config_document(home)
+        except CorruptConfigError:
+            return False
+        # A removal while waiting for the lock also reads as an empty document.
+        if not doc and not path.is_file():
+            return False
+        version = doc.get("defaults_migration_v", 1)
+        if type(version) is int and version >= 2:
+            return False
+        for field, provider, legacy, defaults in (
+            ("provider_timeouts", "codex", 15, DEFAULT_PROVIDER_TIMEOUTS),
+            ("provider_retries", "codex", 0, DEFAULT_PROVIDER_RETRIES),
+            ("provider_timeouts", "antigravity", 70, DEFAULT_PROVIDER_TIMEOUTS),
+        ):
+            values = doc.get(field)
+            if isinstance(values, dict):
+                current = values.get(provider)
+                if type(current) in (int, float) and current == legacy:
+                    values[provider] = defaults[provider]
+        doc["defaults_migration_v"] = 2
+        _write_document(doc, home)
+        return True
+
+
 def save_daemon_config(config: DaemonConfig, home: Path | None = None) -> Path:
     """Full provider update. Never replace the lane collection from a stale snapshot."""
     update_daemon_config(home, provider_timeouts=config.provider_timeouts,

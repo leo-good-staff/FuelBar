@@ -11,3 +11,4 @@ for module in ai_quota_daemon/providers/*.py; do
 done
 install -m 755 ai-quota-daemon "$dest/"
 ln -sfn "$dest/ai-quota-daemon" "$bin/ai-quota-daemon"
+"$dest/ai-quota-daemon" migrate-config >/dev/null 2>&1 || true
