@@ -2394,3 +2394,337 @@ def test_prepare_add_future_exceptions_converge_at_cli(
         assert not snapshot_path(home).exists()
 
     assert calls == {"canary": 1, "target": 1, "default": 1}
+
+
+def _seed_codex_auth_files(codex_env) -> None:
+    """Write matching auth.json files so directory_view can verify disk identity."""
+    for directory in (codex_env["dir_a"], codex_env["dir_b"]):
+        acct = codex_env["state"]["profiles"][str(directory.resolve())]["account"]
+        auth = {"chatgpt_account_id": acct["account_id"], "organizations": [{"id": acct["org_id"]}]}
+        token = _jwt({"https://api.openai.com/auth": auth})
+        (directory / "auth.json").write_text(json.dumps({"tokens": {"id_token": token}}), encoding="utf-8")
+
+
+def _setup_verified_two_accounts(provider: str, request, capsys):
+    if provider == "codex":
+        env = request.getfixturevalue("codex_env")
+        _seed_codex_auth_files(env)
+        plugin = CodexProvider()
+        key_a, key_b = _register_ab(env, capsys)
+    else:
+        env = request.getfixturevalue("agy_env")
+        plugin = AntigravityProvider()
+        key_a, key_b = _register_agy_ab(env, capsys)
+    home = env["home"]
+    snap = run_refresh(home, plugins=[plugin], lock_checker=lambda: False)
+    assert next(p["isolation_verified"] for p in snap.provider_registry if p["id"] == provider) is True
+    previous = {}
+    for ch in snap.channels:
+        if ch.id in plugin.channel_ids:
+            for acc in ch.accounts:
+                acc.updated_at = utc_iso(time.time() - 120)
+                if provider == "antigravity":
+                    acc.credits = CreditsInfo(10, 3, 7)
+            previous[ch.id] = {a.account_key: a for a in ch.accounts}
+    save_snapshot(snap, home)
+    return env, home, plugin, (key_a, key_b), previous
+
+
+@pytest.mark.parametrize("provider", ["codex", "antigravity"])
+@pytest.mark.parametrize(
+    ("mode", "expected_err"),
+    [
+        ("return_timeout", "timeout"),
+        ("raise_timeout_expired", "timeout"),
+        ("raise_timeout_error", "timeout"),
+        ("return_network", "network"),
+        ("return_source_unavailable", "source_unavailable"),
+        ("raise_runtime", "source_unavailable"),
+    ],
+)
+def test_canary_transient_failure_preserves_verified_isolation_and_stale_accounts(
+    provider, mode, expected_err, request, monkeypatch, capsys,
+):
+    """Transient canary failure on a verified provider must preserve isolation_verified and stale windows."""
+    env, home, plugin, (key_a, key_b), previous = _setup_verified_two_accounts(provider, request, capsys)
+    probe_calls = []
+
+    def fake_canary(timeout, home=None):
+        if mode == "return_timeout":
+            return False, "timeout"
+        if mode == "raise_timeout_expired":
+            raise subprocess.TimeoutExpired("canary", 0.1)
+        if mode == "raise_timeout_error":
+            raise TimeoutError("canary timed out")
+        if mode == "return_network":
+            return False, "network"
+        if mode == "return_source_unavailable":
+            return False, "source_unavailable"
+        raise RuntimeError("canary boom")
+
+    def failing_probe(member, home, timeout):
+        probe_calls.append(member["account_key"])
+        raise RuntimeError("probe boom during canary fault")
+
+    update_daemon_config(home, provider_retries={provider: 0})
+    monkeypatch.setattr(plugin.account_adapter, "check_isolation_canary", fake_canary)
+    monkeypatch.setattr(plugin.account_adapter, "fetch_account", failing_probe)
+
+    snap = run_refresh(home, plugins=[plugin], lock_checker=lambda: False, sleep_fn=lambda _: None)
+    assert sorted(probe_calls) == sorted([key_a, key_b])
+    assert next(p["isolation_verified"] for p in snap.provider_registry if p["id"] == provider) is True
+    for ch in snap.channels:
+        if ch.id not in plugin.channel_ids:
+            continue
+        assert ch.accounts_error is None
+        assert ch.status == "stale"
+        assert ch.error_code == expected_err
+        for key in (key_a, key_b):
+            old = previous[ch.id][key]
+            acc = next(a for a in ch.accounts if a.account_key == key)
+            assert (acc.status, acc.error_code, acc.identity_verified) == ("stale", expected_err, True)
+            assert acc.claim_digest == old.claim_digest and acc.claim_digest
+            assert (acc.gauges, acc.updated_at, acc.credits) == (old.gauges, old.updated_at, old.credits)
+    members, err = read_local_members(home, provider)
+    assert not err and all(m["state"] == "active" and m["identity_verified"] is True for m in members)
+    assert env["home"] == home
+
+
+@pytest.mark.parametrize("provider", ["codex", "antigravity"])
+@pytest.mark.parametrize("canary_err", ["isolation_unverified", None])
+@pytest.mark.parametrize("targeted", [False, True])
+def test_canary_real_leak_or_none_error_hard_revokes(provider, canary_err, targeted, request, monkeypatch, capsys):
+    """Real canary leak or None error code must persist hard revocation across both full and targeted refreshes."""
+    _env, home, plugin, (key_a, key_b), _prev = _setup_verified_two_accounts(provider, request, capsys)
+    before = load_snapshot(home)
+    prev_rounds = {ch.id: ch.round for ch in before.channels if ch.id in plugin.channel_ids}
+    monkeypatch.setattr(plugin.account_adapter, "check_isolation_canary", lambda timeout, home=None: (False, canary_err))
+
+    snap = run_refresh(
+        home, plugins=[plugin], account=key_a if targeted else None, lock_checker=lambda: False,
+    )
+    assert next(p["isolation_verified"] for p in snap.provider_registry if p["id"] == provider) is False
+    for ch in snap.channels:
+        if ch.id not in plugin.channel_ids:
+            continue
+        assert ch.accounts_error == "isolation_unverified"
+        assert ch.gauges == []
+        assert ch.round == (prev_rounds[ch.id] if targeted else prev_rounds[ch.id] + 1)
+        for key in (key_a, key_b):
+            acc = next(a for a in ch.accounts if a.account_key == key)
+            assert acc.identity_verified is False
+            assert acc.claim_digest is None
+            assert acc.gauges == []
+            assert acc.updated_at is None
+            assert acc.error_code == "isolation_unverified"
+    members, err = read_local_members(home, provider)
+    assert not err and all(m["state"] == "isolation_unverified" and m["identity_verified"] is False for m in members)
+
+
+@pytest.mark.parametrize("provider", ["codex", "antigravity"])
+@pytest.mark.parametrize("case", ["signed_out", "switched", "expired", "snapshot_unverified"])
+def test_canary_transient_fails_closed_when_disk_identity_invalid_or_expired(
+    provider, case, request, monkeypatch, capsys,
+):
+    """Transient canary failure must fail closed if any active member fails disk or expiry validation."""
+    env, home, plugin, (key_a, key_b), _prev = _setup_verified_two_accounts(provider, request, capsys)
+    if case == "signed_out":
+        if provider == "codex":
+            (env["dir_a"] / "auth.json").unlink()
+        else:
+            env["token_a"].unlink()
+    elif case == "switched":
+        if provider == "codex":
+            acct_b = env["state"]["profiles"][str(env["dir_b"].resolve())]["account"]
+            auth_b = {"chatgpt_account_id": acct_b["account_id"], "organizations": [{"id": acct_b["org_id"]}]}
+            token_b = _jwt({"https://api.openai.com/auth": auth_b})
+            (env["dir_a"] / "auth.json").write_text(json.dumps({"tokens": {"id_token": token_b}}), encoding="utf-8")
+        else:
+            _write_agy_token(env["dir_a"], env["email_b"], "subject-beta")
+    elif case == "expired":
+        snap = load_snapshot(home)
+        for ch in snap.channels:
+            if ch.id in plugin.channel_ids:
+                target = next(a for a in ch.accounts if a.account_key == key_a)
+                target.gauges = [replace(g, resets_at=utc_iso(time.time() - 60)) for g in target.gauges]
+        save_snapshot(snap, home)
+    elif case == "snapshot_unverified":
+        snap = load_snapshot(home)
+        reg = [
+            {**dict(item), "isolation_verified": False} if item.get("id") == provider else dict(item)
+            for item in snap.provider_registry
+        ]
+        save_snapshot(replace(snap, provider_registry=reg), home)
+
+    monkeypatch.setattr(plugin.account_adapter, "check_isolation_canary", lambda timeout, home=None: (False, "timeout"))
+    snap = run_refresh(home, plugins=[plugin], lock_checker=lambda: False, sleep_fn=lambda _: None)
+    assert next(p["isolation_verified"] for p in snap.provider_registry if p["id"] == provider) is False
+    for ch in snap.channels:
+        if ch.id not in plugin.channel_ids:
+            continue
+        assert ch.accounts_error == "timeout"
+        assert ch.gauges == []
+        for key in (key_a, key_b):
+            acc = next(a for a in ch.accounts if a.account_key == key)
+            assert acc.identity_verified is False
+            assert acc.claim_digest is None
+            assert acc.gauges == []
+            assert acc.updated_at is None
+
+
+@pytest.mark.parametrize("provider", ["codex", "antigravity"])
+def test_canary_transient_cold_start_fails_closed(provider, request, monkeypatch, capsys):
+    """Cold start without a previously verified snapshot must fail closed on canary timeout."""
+    if provider == "codex":
+        env = request.getfixturevalue("codex_env")
+        _seed_codex_auth_files(env)
+        plugin = CodexProvider()
+        _register_ab(env, capsys)
+    else:
+        env = request.getfixturevalue("agy_env")
+        plugin = AntigravityProvider()
+        _register_agy_ab(env, capsys)
+    home = env["home"]
+    snapshot_path(home).unlink(missing_ok=True)
+    monkeypatch.setattr(plugin.account_adapter, "check_isolation_canary", lambda timeout, home=None: (False, "timeout"))
+
+    snap = run_refresh(home, plugins=[plugin], lock_checker=lambda: False, sleep_fn=lambda _: None)
+    assert next(p["isolation_verified"] for p in snap.provider_registry if p["id"] == provider) is False
+    for ch in snap.channels:
+        if ch.id not in plugin.channel_ids:
+            continue
+        assert ch.accounts_error == "timeout"
+        assert ch.gauges == []
+        assert all(not a.identity_verified and a.claim_digest is None and not a.gauges for a in ch.accounts)
+
+
+@pytest.mark.parametrize(
+    ("exc_kind", "expected_err", "expect_stale"),
+    [
+        ("timeout_expired", "timeout", True),
+        ("timeout_error", "timeout", True),
+        ("runtime", "source_unavailable", False),
+    ],
+)
+def test_batch_fetch_probe_future_exceptions_converge(
+    exc_kind, expected_err, expect_stale, codex_env, monkeypatch, capsys,
+):
+    """Exceptions raised by account probe futures must converge cleanly without aborting sibling accounts."""
+    _seed_codex_auth_files(codex_env)
+    home = codex_env["home"]
+    plugin = CodexProvider()
+    key_a, key_b = _register_ab(codex_env, capsys)
+    initial = run_refresh(home, plugins=[plugin], lock_checker=lambda: False)
+    prev_a = next(a for a in next(c for c in initial.channels if c.id == "codex").accounts if a.account_key == key_a)
+    orig_fetch = plugin.account_adapter.fetch_account
+
+    def flaky_fetch(member, home, timeout):
+        if member["account_key"] == key_a:
+            if exc_kind == "timeout_expired":
+                raise subprocess.TimeoutExpired("probe", 0.1)
+            if exc_kind == "timeout_error":
+                raise TimeoutError("probe timed out")
+            raise RuntimeError("probe boom")
+        return orig_fetch(member, home, timeout)
+
+    monkeypatch.setattr(plugin.account_adapter, "fetch_account", flaky_fetch)
+    snap = run_refresh(home, plugins=[plugin], lock_checker=lambda: False, sleep_fn=lambda _: None)
+    assert next(p["isolation_verified"] for p in snap.provider_registry if p["id"] == "codex") is True
+    ch = next(c for c in snap.channels if c.id == "codex")
+    assert ch.accounts_error is None
+    acc_a = next(a for a in ch.accounts if a.account_key == key_a)
+    acc_b = next(a for a in ch.accounts if a.account_key == key_b)
+    assert acc_b.status == "ok" and acc_b.identity_verified is True and acc_b.gauges
+    assert acc_a.error_code == expected_err
+    if expect_stale:
+        assert acc_a.status == "stale" and acc_a.identity_verified is True and acc_a.gauges == prev_a.gauges
+    else:
+        assert acc_a.status == "unknown" and acc_a.identity_verified is False and acc_a.gauges == []
+
+
+def test_canary_transient_with_missing_and_all_missing_members(codex_env, monkeypatch, capsys):
+    """Mixed active+account_missing preserves active stale & revoked missing; all-missing fails closed."""
+    from ai_quota_daemon.account_registry import edit_local_members, local_registry_path
+
+    _seed_codex_auth_files(codex_env)
+    home = codex_env["home"]
+    plugin = CodexProvider()
+    key_a, key_b = _register_ab(codex_env, capsys)
+    run_refresh(home, plugins=[plugin], lock_checker=lambda: False)
+
+    reg_path = local_registry_path(home, "codex")
+    with edit_local_members(reg_path, home=home) as members:
+        for m in members:
+            if m["account_key"] == key_b:
+                m["state"], m["identity_verified"], m["is_default"] = "account_missing", False, False
+
+    monkeypatch.setattr(plugin.account_adapter, "check_isolation_canary", lambda timeout, home=None: (False, "timeout"))
+    snap = run_refresh(home, plugins=[plugin], lock_checker=lambda: False, sleep_fn=lambda _: None)
+    assert next(p["isolation_verified"] for p in snap.provider_registry if p["id"] == "codex") is True
+    ch = next(c for c in snap.channels if c.id == "codex")
+    assert ch.accounts_error is None
+    by_key = {a.account_key: a for a in ch.accounts}
+    assert by_key[key_a].status == "stale" and by_key[key_a].identity_verified is True and by_key[key_a].gauges
+    assert by_key[key_b].error_code == "account_missing" and by_key[key_b].gauges == []
+
+    # When all targets are account_missing, fail closed.
+    with edit_local_members(reg_path, home=home) as members:
+        for m in members:
+            m["state"], m["identity_verified"], m["is_default"] = "account_missing", False, False
+    snap2 = run_refresh(home, plugins=[plugin], lock_checker=lambda: False, sleep_fn=lambda _: None)
+    assert next(p["isolation_verified"] for p in snap2.provider_registry if p["id"] == "codex") is False
+    ch2 = next(c for c in snap2.channels if c.id == "codex")
+    assert ch2.accounts_error == "timeout"
+
+
+def test_codex_canary_reuses_private_sqlite_cache_and_discards_on_failure(codex_env, monkeypatch):
+    """Codex canary uses a fresh empty CODEX_HOME each call while reusing sqlite/_canary and discarding on error."""
+    from ai_quota_daemon.providers import codex as codex_mod
+
+    adapter = CodexProvider.account_adapter
+    home = codex_env["home"]
+    expected_sqlite = home / ".config/ai-quota-hud/accounts/codex/sqlite/_canary"
+
+    assert adapter.check_isolation_canary(15.0, home=home) == (True, None)
+    assert adapter.check_isolation_canary(15.0, home=home) == (True, None)
+    assert expected_sqlite.is_dir()
+    assert stat.S_IMODE(expected_sqlite.stat().st_mode) == 0o700
+
+    entries = [json.loads(line) for line in codex_env["env_log"].read_text(encoding="utf-8").splitlines()]
+    assert len(entries) == 2
+    assert len({e["codex_home"] for e in entries}) == 2
+    assert all("codex-canary-" in e["codex_home"] and not Path(e["codex_home"]).exists() for e in entries)
+    assert {e["sqlite_home"] for e in entries} == {str(expected_sqlite)}
+
+    # home=None must fall back to an ephemeral sqlite_home under codex-runtime-*.
+    assert adapter.check_isolation_canary(15.0, home=None) == (True, None)
+    entries = [json.loads(line) for line in codex_env["env_log"].read_text(encoding="utf-8").splitlines()]
+    assert "codex-runtime-" in entries[-1]["sqlite_home"]
+    assert not Path(entries[-1]["sqlite_home"]).exists()
+
+    # source_unavailable discards _canary without leaving .stale-* siblings.
+    codex_env["state"]["canary"] = {"rpc_error": "canary-broken"}
+    codex_env["save_state"]()
+    assert adapter.check_isolation_canary(15.0, home=home) == (False, "source_unavailable")
+    assert not expected_sqlite.exists()
+    assert not list(expected_sqlite.parent.glob("_canary.stale-*"))
+
+    # timeout also discards _canary cleanly and returns timeout.
+    codex_env["state"]["canary"] = {"signed_in": False, "sleep_sec": 1.0}
+    codex_env["save_state"]()
+    assert adapter.check_isolation_canary(0.2, home=home) == (False, "timeout")
+    assert not expected_sqlite.exists()
+    assert not list(expected_sqlite.parent.glob("_canary.stale-*"))
+
+    # ensure_private_dir OSError falls back to ephemeral sqlite_home and still succeeds.
+    codex_env["state"]["canary"] = {"signed_in": False}
+    codex_env["save_state"]()
+
+    def deny_dir(_path):
+        raise OSError("permission denied")
+
+    monkeypatch.setattr(codex_mod, "ensure_private_dir", deny_dir)
+    assert adapter.check_isolation_canary(15.0, home=home) == (True, None)
+    entries = [json.loads(line) for line in codex_env["env_log"].read_text(encoding="utf-8").splitlines()]
+    assert "codex-runtime-" in entries[-1]["sqlite_home"]
+    assert not Path(entries[-1]["sqlite_home"]).exists()

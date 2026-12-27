@@ -7,6 +7,7 @@ import contextlib
 from dataclasses import replace
 import os
 from pathlib import Path
+import subprocess
 import threading
 import time
 from typing import Any
@@ -997,10 +998,50 @@ class AccountBatch:
                 m["account_key"]: pool.submit(adapter.fetch_account, m, self.home, timeout)
                 for m in active_targets
             }
-            iso_ok, canary_err = canary.result()
-        self.isolation_state[plugin.provider_id] = bool(iso_ok)
+            try:
+                iso_ok, canary_err = canary.result()
+            except (TimeoutError, subprocess.TimeoutExpired):
+                iso_ok, canary_err = False, "timeout"
+            except Exception:
+                iso_ok, canary_err = False, "source_unavailable"
+            if not iso_ok:
+                for fut in probes.values():
+                    with contextlib.suppress(Exception):
+                        fut.result()
         if not iso_ok:
-            if canary_err == "isolation_unverified":
+            if canary_err in ("timeout", "network", "source_unavailable"):
+                snapshot = load_snapshot(self.home)
+                prev_iso_ok = self.capabilities_for(
+                    plugin, existing_snapshot=snapshot,
+                ).get("isolation_verified") is True
+                if prev_iso_ok and active_targets:
+                    stale_by_key: dict[str, dict[str, AccountQuota]] = {}
+                    all_stale_ok = True
+                    for m in active_targets:
+                        stale = self._stale_accounts(plugin, m, snapshot, canary_err)
+                        if not stale:
+                            all_stale_ok = False
+                            break
+                        stale_by_key[m["account_key"]] = stale
+                    if all_stale_ok:
+                        self.isolation_state[plugin.provider_id] = True
+                        default_key = next((m["account_key"] for m in members if m.get("is_default")), None)
+                        return [
+                            self._channel_result(
+                                cid,
+                                [
+                                    _revoked_account_quota(m)
+                                    if m.get("state") == "account_missing"
+                                    else stale_by_key[m["account_key"]][cid]
+                                    for m in targets
+                                ],
+                                target_key=self.account, default_key=default_key, accounts_error=None,
+                            )
+                            for cid in plugin.channel_ids
+                        ]
+            self.isolation_state[plugin.provider_id] = False
+            effective_err = canary_err or "isolation_unverified"
+            if effective_err == "isolation_unverified":
                 try:
                     with edit_local_members(reg_path, home=self.home) as reg:
                         for m in reg:
@@ -1010,10 +1051,11 @@ class AccountBatch:
                 except ValueError:
                     return [self._invalid_registry_result(cid) for cid in plugin.channel_ids]
             return self._fail_all(
-                plugin, members, canary_err or "isolation_unverified",
-                target_key=None if canary_err == "isolation_unverified" else self.account,
-                preserve_round=(canary_err == "isolation_unverified" and self.account is not None),
+                plugin, members, effective_err,
+                target_key=None if effective_err == "isolation_unverified" else self.account,
+                preserve_round=(effective_err == "isolation_unverified" and self.account is not None),
             )
+        self.isolation_state[plugin.provider_id] = True
 
         owner_by_claim = {
             m["claim_digest"]: (m["account_key"], resolve_locator_path(m["locator"], self.home))
@@ -1026,7 +1068,12 @@ class AccountBatch:
             if m.get("state") == "account_missing":
                 raw_outcomes[key] = {"error_code": "account_missing", "identity_verified": False}
                 continue
-            outcome = probes[key].result()
+            try:
+                outcome = probes[key].result()
+            except (TimeoutError, subprocess.TimeoutExpired):
+                outcome = {"consistent_identity": False, "error_code": "timeout"}
+            except Exception:
+                outcome = {"consistent_identity": False, "error_code": "source_unavailable"}
             raw_outcomes[key] = outcome
             claim = outcome.get("claim_digest")
             if outcome.get("consistent_identity") and valid_claim_digest(claim):

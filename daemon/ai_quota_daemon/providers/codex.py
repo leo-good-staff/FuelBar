@@ -40,6 +40,7 @@ from ..credentials import (
     find_executable,
     read_codex_auth,
     read_json_dict,
+    resolve_home,
     sanitize_error_text,
 )
 from ..schema import GaugeWindow, clamp_pct, parse_iso_or_epoch, sort_and_dedupe_gauges, to_utc_iso, utc_iso
@@ -637,28 +638,50 @@ class CodexAccountAdapter:
         codex_bin = find_executable("codex", home, env_var="CODEX_BIN")
         if codex_bin is None:
             return False, "source_missing"
+        canary_sqlite: Path | None = None
+        if home is not None:
+            candidate = local_registry_path(resolve_home(home), "codex").parent / "sqlite" / "_canary"
+            try:
+                ensure_private_dir(candidate.parent.parent)
+                ensure_private_dir(candidate.parent)
+                ensure_private_dir(candidate)
+                canary_sqlite = candidate
+            except OSError:
+                canary_sqlite = None
+        err_code: str | None = None
+        res: dict[str, Any] | None = None
         try:
             with tempfile.TemporaryDirectory(prefix="codex-canary-") as tmp_dir:
                 canary_dir = Path(tmp_dir)
                 os.chmod(canary_dir, 0o700)
-                with _AppServerSession(codex_bin, canary_dir, timeout) as session:
+                with _AppServerSession(codex_bin, canary_dir, timeout, sqlite_home=canary_sqlite) as session:
                     init_err = session.initialize(canary_dir)
                     if init_err:
-                        return False, init_err
-                    res, err = session.call("account/read", {})
-                    if err or res is None:
-                        return False, err or "source_unavailable"
-                    account = res.get("account")
-                    if (
-                        account is not None
-                        or res.get("loggedIn") is True
-                        or res.get("signedIn") is True
-                        or _nonempty_str(res.get("userId")) is not None
-                        or _nonempty_str(res.get("accountId")) is not None
-                    ):
-                        return False, "isolation_unverified"
-                    return True, None
+                        err_code = init_err
+                    else:
+                        res, call_err = session.call("account/read", {})
+                        if call_err or res is None:
+                            err_code = call_err or "source_unavailable"
+            if err_code is not None:
+                if canary_sqlite is not None and err_code in ("timeout", "source_unavailable"):
+                    with suppress(OSError):
+                        self._discard_cold_cache(canary_sqlite)
+                return False, err_code
+            assert res is not None
+            account = res.get("account")
+            if (
+                account is not None
+                or res.get("loggedIn") is True
+                or res.get("signedIn") is True
+                or _nonempty_str(res.get("userId")) is not None
+                or _nonempty_str(res.get("accountId")) is not None
+            ):
+                return False, "isolation_unverified"
+            return True, None
         except OSError:
+            if canary_sqlite is not None:
+                with suppress(OSError):
+                    self._discard_cold_cache(canary_sqlite)
             return False, "source_unavailable"
 
     def inspect_account(self, entry: dict[str, Any], home: Path, timeout: float) -> dict[str, Any]:
