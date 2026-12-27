@@ -11,6 +11,7 @@ import math
 import os
 from pathlib import Path
 import queue
+import re
 import shutil
 import signal
 import socket
@@ -201,6 +202,7 @@ class _AppServerSession:
     def __init__(self, codex_bin: Path, codex_home: Path, timeout: float, sqlite_home: Path | None = None) -> None:
         self.deadline = time.monotonic() + max(0.5, float(timeout))
         self.next_id = 1
+        self.last_rpc_error: dict[str, Any] | None = None
         self.messages: queue.Queue[dict[str, Any] | None] = queue.Queue()
         self._runtime_dir = tempfile.TemporaryDirectory(prefix="codex-runtime-")
         runtime = Path(self._runtime_dir.name)
@@ -214,6 +216,7 @@ class _AppServerSession:
                 [
                     str(codex_bin), "app-server", "--log-dir", str(log_dir),
                     "-c", f'sqlite_home="{sqlite_home}"',
+                    "-c", "mcp_servers={}",
                 ],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
@@ -250,6 +253,7 @@ class _AppServerSession:
             self.messages.put(None)
 
     def call(self, method: str, params: dict[str, Any] | None = None) -> tuple[dict[str, Any] | None, str | None]:
+        self.last_rpc_error = None
         req_id = self.next_id
         self.next_id += 1
         payload: dict[str, Any] = {"jsonrpc": "2.0", "id": req_id, "method": method}
@@ -274,6 +278,8 @@ class _AppServerSession:
             if msg.get("id") != req_id:
                 continue
             if "error" in msg and msg["error"] is not None:
+                err_obj = msg["error"]
+                self.last_rpc_error = err_obj if isinstance(err_obj, dict) else {"message": str(err_obj)}
                 return None, "source_unavailable"
             result = msg.get("result")
             if not isinstance(result, dict):
@@ -497,8 +503,24 @@ def _parse_app_server_gauges(result: dict[str, Any]) -> list[GaugeWindow]:
     return sort_and_dedupe_gauges(list(chosen.values()), "codex")
 
 
+def _classify_rate_limits_rpc_error(rpc_error: dict[str, Any] | None) -> str:
+    if rpc_error is None:
+        return "source_unavailable"
+    code = rpc_error.get("code")
+    if not isinstance(code, bool) and code in (-32700, -32600, -32601, -32602):
+        return "source_unavailable"
+    msg = str(rpc_error.get("message") or "").lower()
+    if re.search(
+        r"\b(401|403)\b|unauthorized|unauthenticated|invalid_grant|token[_ -]?expired|"
+        r"auth[_ -]?required|sign[_ -]?in required|forbidden", msg,
+    ):
+        return "auth_blocked"
+    return "network"
+
+
 def _probe_codex_home(
     codex_bin: Path, codex_home: Path, timeout: float, sqlite_home: Path | None = None,
+    *, expected_claim: str | None = None,
 ) -> dict[str, Any]:
     """Run same-process pre account/read -> rateLimits/read -> post account/read."""
     try:
@@ -516,32 +538,53 @@ def _probe_codex_home(
         signed_in, pre_id, id_err = _extract_account_read_identity(pre_res, codex_home)
         if not signed_in or pre_id is None:
             return {"consistent_identity": False, "error_code": id_err or "identity_unknown"}
+        raw_org = pre_id["org_id"]
+        claim_digest = make_claim_digest("codex", pre_id["account_id"], raw_org)
+        claim_changed = expected_claim is not None and expected_claim != claim_digest
 
-        rl_res, err = session.call("account/rateLimits/read", {})
-        if err or rl_res is None:
-            return {"consistent_identity": False, "error_code": err or "source_unavailable"}
-        rl_account_id, rl_has_org, rl_org, rl_org_conflict = _extract_rate_limits_identity(rl_res)
-        if (rl_account_id is not None and rl_account_id != pre_id["account_id"]) or rl_org_conflict:
-            return {"consistent_identity": False, "error_code": "identity_unknown"}
-        if rl_has_org and rl_org != pre_id["org_id"]:
-            return {"consistent_identity": False, "error_code": "identity_unknown"}
+        def failure(code: str) -> dict[str, Any]:
+            # A token can list both organizations. Never reuse the old one's quota after a switch.
+            if claim_changed:
+                return {"consistent_identity": False, "error_code": "identity_unknown", "_cache_error": code}
+            return {"consistent_identity": False, "error_code": code}
 
+        for attempt in range(2):
+            rl_res, err = session.call("account/rateLimits/read", {})
+            if err is None and rl_res is not None:
+                break
+            rl_err = err if err in ("timeout", "parse") else _classify_rate_limits_rpc_error(session.last_rpc_error)
+            if rl_err != "network":
+                return failure(rl_err)
+            if attempt == 1 or session.deadline - time.monotonic() < 2.0:
+                break
+            time.sleep(min(0.5, max(0.05, session.deadline - time.monotonic() - 1.5)))
+
+        if rl_res is not None:
+            rl_account_id, rl_has_org, rl_org, rl_org_conflict = _extract_rate_limits_identity(rl_res)
+            if (rl_account_id is not None and rl_account_id != pre_id["account_id"]) or rl_org_conflict:
+                return {"consistent_identity": False, "error_code": "identity_unknown"}
+            if rl_has_org and rl_org != pre_id["org_id"]:
+                return {"consistent_identity": False, "error_code": "identity_unknown"}
+
+        # A network failure can reuse old gauges only after the same identity check.
         post_res, err = session.call("account/read", {})
         if err or post_res is None:
-            return {"consistent_identity": False, "error_code": err or "source_unavailable"}
+            return failure(err or "source_unavailable")
         post_signed_in, post_id, post_err = _extract_account_read_identity(post_res, codex_home)
         if not post_signed_in or post_id is None:
-            return {"consistent_identity": False, "error_code": post_err or "identity_unknown"}
+            return failure(post_err or "identity_unknown")
         if post_id["account_id"] != pre_id["account_id"] or post_id["org_id"] != pre_id["org_id"]:
             return {"consistent_identity": False, "error_code": "identity_unknown"}
+        if rl_res is None:
+            return failure("network")
 
-    raw_org = pre_id["org_id"]
+    gauges = _parse_app_server_gauges(rl_res)
+    if claim_changed and not gauges:
+        return {"consistent_identity": False, "error_code": "identity_unknown"}
     raw_org_name = pre_id["org_name"]
-    claim_digest = make_claim_digest("codex", pre_id["account_id"], raw_org)
     fp8 = fingerprint("codex", pre_id["account_id"], raw_org or "")
     sanitized_org = raw_org if safe_label(raw_org) else (fingerprint(raw_org) if raw_org else None)
     sanitized_org_name = raw_org_name if safe_label(raw_org_name) else None
-    gauges = _parse_app_server_gauges(rl_res)
     updated_at = to_utc_iso(rl_res.get("fetchedAt")) or utc_iso()
     return {
         "consistent_identity": True,
@@ -603,18 +646,21 @@ class CodexAccountAdapter:
             return
         shutil.rmtree(stale)
 
-    def _probe_with_cache(self, codex_bin: Path, home: Path, codex_home: Path, timeout: float) -> dict[str, Any]:
+    def _probe_with_cache(
+        self, codex_bin: Path, home: Path, codex_home: Path, timeout: float, *, expected_claim: str | None = None,
+    ) -> dict[str, Any]:
         sqlite_home, cold = self._cache_state(home, codex_home)
         effective_timeout = max(float(timeout), _COLD_MIGRATION_TIMEOUT) if cold else timeout
         try:
-            result = _probe_codex_home(codex_bin, codex_home, effective_timeout, sqlite_home)
+            result = _probe_codex_home(codex_bin, codex_home, effective_timeout, sqlite_home, expected_claim=expected_claim)
         except Exception:
             if cold and sqlite_home is not None:
                 self._discard_cold_cache(sqlite_home)
             raise
+        cache_error = result.pop("_cache_error", result.get("error_code"))
         if sqlite_home is not None and cold and not result.get("consistent_identity"):
             self._discard_cold_cache(sqlite_home)
-        elif sqlite_home is not None and not cold and result.get("error_code") in ("timeout", "source_unavailable"):
+        elif sqlite_home is not None and not cold and cache_error in ("timeout", "source_unavailable"):
             try:
                 (sqlite_home / ".initialized.json").unlink(missing_ok=True)
             except OSError:
@@ -694,7 +740,8 @@ class CodexAccountAdapter:
         target_dir = resolve_locator_path(entry["locator"], home)
         if target_dir is None or not target_dir.is_dir():
             return {"consistent_identity": False, "error_code": "identity_unknown"}
-        return self._probe_with_cache(codex_bin, home, target_dir, timeout)
+        expected_claim = _nonempty_str(entry.get("claim_digest"))
+        return self._probe_with_cache(codex_bin, home, target_dir, timeout, expected_claim=expected_claim)
 
     def prepare_add(
         self,

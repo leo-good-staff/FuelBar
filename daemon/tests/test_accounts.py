@@ -67,6 +67,10 @@ def _write_codex_stub(path: Path, state_file: Path) -> Path:
             msg = json.loads(raw)
             method = msg.get("method")
             req_id = msg.get("id")
+            rpc_log = lookup_profile().get("rpc_log")
+            if rpc_log and method.startswith("account/"):
+                with open(rpc_log, "a", encoding="utf-8") as fh:
+                    fh.write(method + "\\n")
             if method == "initialize":
                 if STATE.get("sleep_sec"):
                     time.sleep(STATE["sleep_sec"])
@@ -87,6 +91,8 @@ def _write_codex_stub(path: Path, state_file: Path) -> Path:
                     continue
                 step_key = "pre_account" if read_count == 1 else "post_account"
                 acct_info = prof.get(step_key) or prof.get("account") or {{}}
+                if acct_info.get("sleep_sec"):
+                    time.sleep(acct_info["sleep_sec"])
                 result = {{
                     "requiresOpenaiAuth": False,
                     "account": {{
@@ -110,9 +116,16 @@ def _write_codex_stub(path: Path, state_file: Path) -> Path:
             elif method == "account/rateLimits/read":
                 prof = lookup_profile()
                 rl = prof.get("rate_limits", {{}})
-                if rl.get("rpc_error"):
-                    send({{"jsonrpc": "2.0", "id": req_id, "error": {{"code": -32000, "message": rl["rpc_error"]}}}})
+                error = rl.pop("rpc_error_once", None) or rl.get("rpc_error")
+                if error is not None:
+                    if isinstance(error, str):
+                        error = {{"code": -32000, "message": error}}
+                    send({{"jsonrpc": "2.0", "id": req_id, "error": error}})
                     continue
+                if rl.get("exit"):
+                    sys.exit(1)
+                if rl.get("sleep_sec"):
+                    time.sleep(rl["sleep_sec"])
                 res = {{
                     "rateLimits": rl.get("rateLimits", {{"limitId": "codex"}}),
                 }}
@@ -708,6 +721,181 @@ def test_missing_codex_cli_never_falls_back_to_auth_json(codex_env, capsys, monk
     ch = snap["channels"][0]
     assert ch["accounts_error"] == "source_missing"
     assert all(not a["identity_verified"] and a["gauges"] == [] and a["updated_at"] is None for a in ch["accounts"])
+
+
+def test_codex_probe_and_canary_disable_mcp_with_minimal_env(codex_env, capsys):
+    _register_ab(codex_env, capsys)
+    entries = [json.loads(line) for line in codex_env["env_log"].read_text().splitlines()]
+    assert any(entry["codex_home"] in codex_env["state"]["profiles"] for entry in entries)
+    assert any("codex-canary-" in entry["codex_home"] for entry in entries)
+    inherited = {"PATH", "HOME", "TMPDIR", "LANG"} & os.environ.keys()
+    for entry in entries:
+        assert entry["argv"][-2:] == ["-c", "mcp_servers={}"]
+        # Python and macOS can add these even when launched with an empty env.
+        keys = set(entry["env_keys"]) - {"LC_CTYPE", "__CF_USER_TEXT_ENCODING"}
+        assert keys == inherited | {"CODEX_HOME", "CODEX_SQLITE_HOME"}
+
+
+_LIMITS_NETWORK_ERROR = {
+    "code": -32603,
+    "message": "failed to fetch codex rate limits: error sending request for url "
+               "(https://chatgpt.com/backend-api/wham/usage)",
+}
+_LIMITS_READ = "account/rateLimits/read"
+
+
+def _refresh_codex_limits(request, capsys, *, post_account=None, active_org=None, **overrides):
+    env, home, plugin, (key_a, key_b), previous = _setup_verified_two_accounts("codex", request, capsys)
+    assert previous["codex"][key_a].status == previous["codex"][key_b].status == "ok"
+    target = str(env["dir_b"].resolve())
+    entries = [json.loads(line) for line in env["env_log"].read_text().splitlines()]
+    marker = Path(next(e["sqlite_home"] for e in entries if e["codex_home"] == target)) / ".initialized.json"
+    assert marker.is_file()
+    env["env_log"].unlink()
+    rpc_log = home / "limits.log"
+    profile = env["state"]["profiles"][target]
+    profile["rpc_log"] = str(rpc_log)
+    if active_org is not None:
+        profile["account"]["org_id"] = profile["rate_limits"]["org_id"] = active_org
+    profile["rate_limits"]["rateLimits"]["primary"]["usedPercent"] = 3
+    profile["rate_limits"].update(overrides)
+    if post_account:
+        profile["post_account"] = {**profile["account"], **post_account}
+    env["save_state"]()
+
+    snap = run_refresh(home, plugins=[plugin], lock_checker=lambda: False)
+    entries = [json.loads(line) for line in env["env_log"].read_text().splitlines()]
+    assert sum(e["codex_home"] == target for e in entries) == 1
+    accounts = {a.account_key: a for c in snap.channels if c.id == "codex" for a in c.accounts}
+    assert accounts[key_a].status == "ok"
+    return accounts[key_b], previous["codex"][key_b], marker, rpc_log.read_text().splitlines()
+
+
+def test_codex_limits_retry_recovers_in_same_session(request, capsys):
+    acc, old, _, calls = _refresh_codex_limits(request, capsys, rpc_error_once=_LIMITS_NETWORK_ERROR)
+    assert (acc.status, acc.error_code, acc.identity_verified) == ("ok", None, True)
+    assert acc.claim_digest == old.claim_digest
+    assert {g.period: g.remaining_pct for g in acc.gauges} == {"5h": 97, "周": 80}
+    assert calls == ["account/read", _LIMITS_READ, _LIMITS_READ, "account/read"]
+
+
+def test_codex_limits_network_preserves_verified_reading_and_cache(request, capsys, codex_env):
+    acc, old, marker, calls = _refresh_codex_limits(request, capsys, rpc_error=_LIMITS_NETWORK_ERROR)
+    assert (acc.status, acc.error_code, acc.identity_verified) == ("stale", "network", True)
+    assert acc.claim_digest == old.claim_digest and acc.claim_digest
+    assert {g.remaining_pct for g in old.gauges} == {60, 80}
+    assert (acc.gauges, acc.updated_at) == (old.gauges, old.updated_at)
+    assert calls == ["account/read", _LIMITS_READ, _LIMITS_READ, "account/read"]
+    assert marker.is_file()
+    members, err = read_local_members(codex_env["home"], "codex")
+    assert not err
+    member = next(m for m in members if m["account_key"] == acc.account_key)
+    assert member["state"] == "active" and member["identity_verified"] is True
+    assert member["claim_digest"] == old.claim_digest
+
+
+def test_codex_limits_short_budget_skips_retry_but_rechecks_identity(codex_env):
+    adapter = CodexProvider.account_adapter
+    target = str(codex_env["dir_b"].resolve())
+    entry = {"locator": {"kind": "codex_home", "path": target}}
+    assert adapter.fetch_account(entry, codex_env["home"], 15.0)["consistent_identity"]
+    profile = codex_env["state"]["profiles"][target]
+    rpc_log = codex_env["home"] / "limits.log"
+    profile["rpc_log"] = str(rpc_log)
+    profile["rate_limits"]["rpc_error_once"] = _LIMITS_NETWORK_ERROR
+    codex_env["save_state"]()
+    result = adapter.fetch_account(entry, codex_env["home"], 1.9)
+    assert result == {"consistent_identity": False, "error_code": "network"}
+    assert rpc_log.read_text().splitlines() == ["account/read", _LIMITS_READ, "account/read"]
+
+
+@pytest.mark.parametrize("post_account", [{"account_id": "changed"}, {"org_id": "changed"}])
+def test_codex_limits_network_rejects_changed_identity(request, capsys, post_account):
+    acc, _, _, calls = _refresh_codex_limits(
+        request, capsys, rpc_error=_LIMITS_NETWORK_ERROR, post_account=post_account,
+    )
+    assert acc.error_code == "identity_unknown"
+    assert acc.gauges == [] and acc.identity_verified is False
+    assert calls == ["account/read", _LIMITS_READ, _LIMITS_READ, "account/read"]
+
+
+@pytest.fixture
+def codex_dual_org(codex_env):
+    profile = codex_env["state"]["profiles"][str(codex_env["dir_b"].resolve())]
+    profile["account"]["organizations"] = [{"id": "ws-beta"}, {"id": "ws-gamma"}]
+    home = codex_env["home"]
+    update_daemon_config(home, provider_timeouts={"codex": 5}, provider_retries={"codex": 0})
+    return home
+
+
+@pytest.mark.parametrize(("limits", "post_account", "calls", "keep_marker"), [
+    pytest.param({"rpc_error": _LIMITS_NETWORK_ERROR}, None,
+                 [_LIMITS_READ, _LIMITS_READ, "account/read"], True, id="network"),
+    pytest.param({"rpc_error_once": _LIMITS_NETWORK_ERROR, "sleep_sec": 7}, None,
+                 [_LIMITS_READ, _LIMITS_READ], False, id="retry-timeout"),
+    pytest.param({"rpc_error": _LIMITS_NETWORK_ERROR}, {"sleep_sec": 7},
+                 [_LIMITS_READ, _LIMITS_READ, "account/read"], False, id="post-timeout"),
+    pytest.param({}, {"sleep_sec": 7}, [_LIMITS_READ, "account/read"], False, id="post-timeout-after-limits"),
+    pytest.param({"exit": True}, None, [_LIMITS_READ], False, id="eof"),
+    pytest.param({"rpc_error": "401 Unauthorized"}, None, [_LIMITS_READ], True, id="auth"),
+    pytest.param({"rateLimits": {}, "rateLimitsByLimitId": {}}, None,
+                 [_LIMITS_READ, "account/read"], True, id="limits-missing"),
+])
+def test_codex_limits_dual_org_failure_revokes_old_reading(
+    request, capsys, codex_dual_org, limits, post_account, calls, keep_marker,
+):
+    acc, old, marker, actual_calls = _refresh_codex_limits(
+        request, capsys, active_org="ws-gamma", post_account=post_account, **limits,
+    )
+    assert old.org_id == "ws-beta" and old.identity_verified and old.claim_digest
+    assert {g.remaining_pct for g in old.gauges} == {60, 80}
+    assert actual_calls == ["account/read", *calls]
+    assert marker.is_file() == keep_marker
+    disk = load_snapshot(codex_dual_org)
+    saved = next(a for c in disk.channels if c.id == "codex" for a in c.accounts if a.account_key == old.account_key)
+    for row in (acc, saved):
+        assert (row.status, row.error_code) == ("unknown", "identity_unknown")
+        assert row.gauges == [] and row.updated_at is None
+        assert row.identity_verified is False and row.claim_digest is None
+    members, err = read_local_members(codex_dual_org, "codex")
+    assert not err and len(members) == 2
+    member = next(m for m in members if m["account_key"] == old.account_key)
+    assert member["state"] == "unknown" and member["identity_verified"] is False
+
+
+def test_codex_limits_dual_org_same_org_keeps_stale(request, capsys, codex_dual_org):
+    acc, old, marker, _ = _refresh_codex_limits(request, capsys, rpc_error=_LIMITS_NETWORK_ERROR)
+    assert (acc.status, acc.error_code, acc.identity_verified) == ("stale", "network", True)
+    assert acc.claim_digest == old.claim_digest and acc.gauges == old.gauges and marker.is_file()
+
+
+def test_codex_limits_dual_org_success_replaces_old_org(request, capsys, codex_dual_org):
+    acc, old, marker, _ = _refresh_codex_limits(
+        request, capsys, active_org="ws-gamma", rpc_error_once=_LIMITS_NETWORK_ERROR,
+    )
+    assert acc.error_code == "account_missing" and not acc.gauges and not acc.identity_verified
+    disk = load_snapshot(codex_dual_org)
+    new = next(a for c in disk.channels if c.id == "codex" for a in c.accounts if a.org_id == "ws-gamma")
+    assert new.account_key != old.account_key and new.claim_digest and new.claim_digest != old.claim_digest
+    assert new.status == "ok" and new.identity_verified and marker.is_file()
+    assert {g.remaining_pct for g in new.gauges} == {97, 80}
+
+
+@pytest.mark.parametrize(("limits", "error", "attempts"), [
+    ({"rpc_error": "401 Unauthorized"}, "auth_blocked", 1),
+    ({"rpc_error": "HTTP 403"}, "auth_blocked", 1),
+    ({"rpc_error": {"code": -32601, "message": "Method not found"}}, "source_unavailable", 1),
+    ({"exit": True}, "source_unavailable", 1),
+    ({"rpc_error_once": _LIMITS_NETWORK_ERROR, "exit": True}, "source_unavailable", 2),
+    ({"rpc_error_once": _LIMITS_NETWORK_ERROR, "rpc_error": "invalid_grant"}, "auth_blocked", 2),
+])
+def test_codex_limits_hard_failures_clear_old_reading(request, capsys, limits, error, attempts):
+    acc, _, marker, calls = _refresh_codex_limits(request, capsys, **limits)
+    assert acc.error_code == error
+    assert acc.status == ("auth_required" if error == "auth_blocked" else "unknown")
+    assert acc.gauges == [] and acc.identity_verified is False
+    assert marker.is_file() == (error == "auth_blocked")
+    assert calls == ["account/read"] + [_LIMITS_READ] * attempts
 
 
 def test_codex_sqlite_home_reused_across_refresh_and_removed_with_registration(codex_env, capsys):
@@ -2400,7 +2588,8 @@ def _seed_codex_auth_files(codex_env) -> None:
     """Write matching auth.json files so directory_view can verify disk identity."""
     for directory in (codex_env["dir_a"], codex_env["dir_b"]):
         acct = codex_env["state"]["profiles"][str(directory.resolve())]["account"]
-        auth = {"chatgpt_account_id": acct["account_id"], "organizations": [{"id": acct["org_id"]}]}
+        auth = {"chatgpt_account_id": acct["account_id"],
+                "organizations": acct.get("organizations", [{"id": acct["org_id"]}])}
         token = _jwt({"https://api.openai.com/auth": auth})
         (directory / "auth.json").write_text(json.dumps({"tokens": {"id_token": token}}), encoding="utf-8")
 
