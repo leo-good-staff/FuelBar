@@ -1630,6 +1630,8 @@ def _display_alert(alert: str) -> str:
 def _translate_ao_state(raw: str) -> str:
     return {
         "app_unobserved": "待确认",
+        "app_user_confirmed": "已确认",
+        "verify_unsupported": "不支持校验",
         "missing": "指纹缺失",
         "unreachable": "不可达",
     }.get(raw, raw)
@@ -2620,11 +2622,109 @@ def _build_tab1_content(ao: AOSnapshot, selected_role: str = "worker") -> Group:
     return Group(role_line, next_line, table)
 
 
+_BRIDGE_CHANNEL_LABELS = {
+    "bailian": "百炼",
+    "workbuddy_billing": "WorkBuddy 计费",
+    "minimax_exec": "MiniMax 执行",
+    "codex_device": "Codex 设备",
+    "minimax_harness": "MiniMax 客户端",
+    "workbuddy_chrome": "WorkBuddy 浏览器",
+}
+
+_BRIDGE_CHANNEL_NAMES = {
+    "codex": "Codex",
+    "antigravity": "Antigravity",
+    "kimi": "Kimi",
+    "minimax": "MiniMax",
+}
+
+_BRIDGE_KIND_LABELS = {
+    "routing": "路由",
+    "exec": "运行",
+    "monitor": "监控",
+}
+
+_BRIDGE_ACTION_LABELS = {
+    "ao_pool_refresh": "池刷新",
+    "workbuddy_billing_refresh": "账单刷新",
+    "minimax_sync": "密钥同步",
+    "codex_switch": "切号",
+    "switch": "切号",
+}
+
+_BRIDGE_ACTION_STATE_LABELS = {
+    "done": "完成",
+    "superseded": "已覆盖",
+    "skipped": "已跳过",
+    "pending": "待确认",
+    "needs_confirm": "待确认",
+    "failed": "失败",
+    "error": "失败",
+    "app_user_confirmed": "已确认",
+    "verify_unsupported": "不支持校验",
+}
+
+
+def _display_bridge_channel(identity_id: str) -> str:
+    if identity_id in _BRIDGE_CHANNEL_NAMES:
+        return _BRIDGE_CHANNEL_NAMES[identity_id]
+    label = _BRIDGE_CHANNEL_LABELS.get(identity_id)
+    if label is not None:
+        return _t(label)
+    return public_text(identity_id) or _t("未知")
+
+
+def _display_bridge_kind(kind: str) -> str:
+    label = _BRIDGE_KIND_LABELS.get(kind)
+    if label is not None:
+        return _t(label)
+    return public_text(kind) or _t("未知")
+
+
+def _display_fp_status(ch: BridgeChannel) -> tuple[str, str]:
+    if ch.fp_status == "ok":
+        return (_t("已验证") + (f" ({ch.fp8})" if ch.fp8 else ""), "#33CC73")
+    if ch.fp_status == "unsupported":
+        return (_t("无需指纹"), "grey62")
+    if ch.fp_status == "missing":
+        if ch.identity_id == "workbuddy_billing":
+            return (_t("未启用"), "grey62")
+        return (_t("缺失"), "#F56157")
+    if ch.fp_status == "unreachable":
+        return (_t("不可达"), "grey62" if ch.kind == "monitor" else "#F56157")
+    style = "grey62" if ch.kind == "monitor" else "#F2A626"
+    return (public_text(ch.fp_status) or _t("未知"), style)
+
+
+def _display_bridge_action(ch: BridgeChannel) -> str:
+    if ch.last_action:
+        act = _BRIDGE_ACTION_LABELS.get(ch.last_action)
+        act_label = _t(act) if act is not None else (public_text(ch.last_action) or _t("未知"))
+        parts = [act_label]
+        if ch.last_action_state:
+            st = _BRIDGE_ACTION_STATE_LABELS.get(ch.last_action_state)
+            if st is not None:
+                st_label = _t(st)
+            else:
+                translated = _translate_ao_state(ch.last_action_state)
+                st_label = _t(translated) if translated != ch.last_action_state else (public_text(translated) or _t("未知"))
+            parts.append(st_label)
+        act_str = " · ".join(parts)
+        if ch.last_change_age_s is not None:
+            act_str += f" ({format_age(ch.last_change_age_s)})"
+        return act_str
+    if ch.last_change_age_s is not None:
+        return f"— ({format_age(ch.last_change_age_s)})"
+    return "—"
+
+
 def _translate_channel_status(ch: BridgeChannel) -> tuple[str, str]:
     if ch.identity_id == "workbuddy_billing" and ch.fp_status == "missing":
-        return (_t("预期无计费凭据"), "grey62")
+        return (_t("无需凭据"), "grey62")
     if ch.last_action_state and ch.last_action_state not in _NON_ALERT_ACTION_STATES:
-        return (_t(_translate_ao_state(ch.last_action_state)), "#F2A626")
+        translated = _translate_ao_state(ch.last_action_state)
+        label = _t(translated) if translated != ch.last_action_state else (public_text(translated) or _t("未知"))
+        return (label, "#F2A626")
     if ch.fp_status == "missing":
         return (_t("指纹缺失"), "#F56157")
     if ch.fp_status == "unreachable":
@@ -2651,48 +2751,30 @@ def _build_tab2_content(ao: AOSnapshot) -> Group:
         summary.append(f"  active={ao.codex_active_fp8}", style="grey70")
     if ao.codex_device_fp8:
         summary.append(f"  device={ao.codex_device_fp8}", style="grey70")
-    if ao.codex_plan:
+    if ao.codex_plan and ao.codex_plan.strip().lower() != "other":
         summary.append(f"  plan={ao.codex_plan}", style="grey70")
 
     table = Table(
         box=box.SIMPLE_HEAD,
         expand=True,
         pad_edge=False,
+        padding=(0, 1),
         header_style="bold grey74",
     )
-    table.add_column(Text(_t("身份通道")), no_wrap=True)
+    table.add_column(Text(_t("渠道")), no_wrap=True)
     table.add_column(Text(_t("类型")), no_wrap=True)
-    table.add_column(Text(_t("指纹状态")), no_wrap=True)
-    table.add_column(Text(_t("最近动作")), overflow="ellipsis", no_wrap=True)
+    table.add_column(Text(_t("身份识别")), no_wrap=True)
+    table.add_column(Text(_t("最近同步")), overflow="ellipsis", no_wrap=True)
     table.add_column(Text(_t("状态")), no_wrap=True)
 
     for ch in ao.channels:
-        fp_text = Text()
-        fp_style = (
-            "#33CC73"
-            if ch.fp_status == "ok"
-            else ("grey62" if ch.kind == "monitor" or ch.identity_id == "workbuddy_billing" else "#F56157")
-        )
-        fp_text.append(f"{ch.fp_status} ({ch.fp8 or '—'})", style=fp_style)
-
-        if ch.last_action:
-            act_parts = [ch.last_action]
-            if ch.last_action_state:
-                act_parts.append(ch.last_action_state)
-            act_str = " · ".join(act_parts)
-            if ch.last_change_age_s is not None:
-                act_str += f" ({format_age(ch.last_change_age_s)})"
-        elif ch.last_change_age_s is not None:
-            act_str = f"— ({format_age(ch.last_change_age_s)})"
-        else:
-            act_str = "—"
-
+        fp_label, fp_style = _display_fp_status(ch)
         st_label, st_style = _translate_channel_status(ch)
         table.add_row(
-            ch.identity_id,
-            ch.kind,
-            fp_text,
-            act_str,
+            _display_bridge_channel(ch.identity_id),
+            _display_bridge_kind(ch.kind),
+            Text(fp_label, style=fp_style),
+            _display_bridge_action(ch),
             Text(st_label, style=st_style),
         )
 

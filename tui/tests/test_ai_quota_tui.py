@@ -293,8 +293,8 @@ def test_rich_rendering_full_compact_tab1_tab2():
         width=108,
     )
     assert "da446d82" in full_t2
-    assert "workbuddy_billing" in full_t2
-    assert "预期无计费凭据" in full_t2
+    assert "WorkBuddy 计费" in full_t2
+    assert "无需凭据" in full_t2
     assert "探测中..." in full_t2
 
     compact_out = render_to_str(
@@ -3192,6 +3192,218 @@ def test_details_tabs_sync_and_offline_copy(dashboard_en):
         "AO service offline. Connection status unavailable." if dashboard_en else "AO 服务离线，无法读取连接与身份状态。",
     ), 1):
         assert msg in render_to_str(tui.build_details_panel(offline, tab))
+
+
+def test_tab2_all_10_channels_style_width_and_plan_other(dashboard_en):
+    from rich.cells import cell_len
+
+    payload = make_full_ao_payload()
+    payload["codex"]["plan"] = "other"
+    payload["channels"] = [
+        {"identity_id": "codex", "kind": "routing", "fp8": "da446d82", "fp_status": "ok", "last_change_age_s": 120.0, "last_action": "ao_pool_refresh", "last_action_state": "done"},
+        {"identity_id": "antigravity", "kind": "routing", "fp8": "deadbeef", "fp_status": "unsupported", "last_change_age_s": 86400.0, "last_action": "ao_pool_refresh", "last_action_state": "superseded"},
+        {"identity_id": "kimi", "kind": "routing", "fp8": "11223344", "fp_status": "ok", "last_change_age_s": 3600.0, "last_action": "ao_pool_refresh", "last_action_state": "skipped"},
+        {"identity_id": "bailian", "kind": "routing", "fp8": "5b54a326", "fp_status": "ok", "last_change_age_s": 300.0, "last_action": "ao_pool_refresh", "last_action_state": "done"},
+        {"identity_id": "minimax", "kind": "routing", "fp8": "66778899", "fp_status": "ok", "last_change_age_s": 45.0, "last_action": "codex_switch", "last_action_state": "pending"},
+        {"identity_id": "workbuddy_billing", "kind": "routing", "fp8": None, "fp_status": "missing", "last_change_age_s": 720.0, "last_action": "workbuddy_billing_refresh", "last_action_state": "superseded"},
+        {"identity_id": "minimax_exec", "kind": "exec", "fp8": "aabbccdd", "fp_status": "ok", "last_change_age_s": 180.0, "last_action": "switch", "last_action_state": "failed"},
+        {"identity_id": "codex_device", "kind": "monitor", "fp8": "a1d6801f", "fp_status": "ok", "last_change_age_s": 60.0, "last_action": None, "last_action_state": None},
+        {"identity_id": "minimax_harness", "kind": "monitor", "fp8": None, "fp_status": "unsupported", "last_change_age_s": None, "last_action": None, "last_action_state": None},
+        {"identity_id": "workbuddy_chrome", "kind": "monitor", "fp8": "7345fb17", "fp_status": "unreachable", "last_change_age_s": 900.0, "needs_app_refresh": True},
+    ]
+    ao = tui.parse_ao_snapshot(payload, make_health_payload())
+    panel = tui.build_details_panel(ao, 2)
+    out = render_to_str(panel, width=108)
+
+    assert "plan=other" not in out
+    assert "active=da446d82  device=a1d6801f" in out
+    assert "plan=Other" not in render_to_str(tui.build_details_panel(replace(ao, codex_plan="Other"), 2), width=108)
+    assert "plan=pro" in render_to_str(tui.build_details_panel(replace(ao, codex_plan="pro"), 2), width=108)
+
+    assert "…" not in out and "..." not in out
+    assert max(map(cell_len, out.splitlines())) <= 108
+    if dashboard_en:
+        assert not re.search("[一-龥]", out)
+
+    for raw_token in (
+        "workbuddy_billing",
+        "minimax_exec",
+        "codex_device",
+        "minimax_harness",
+        "workbuddy_chrome",
+        "ao_pool_refresh",
+        "workbuddy_billing_refresh",
+        "codex_switch",
+        "superseded",
+        "unsupported",
+        "routing",
+        "monitor",
+        "deadbeef",
+        "预期无计费凭据",
+    ):
+        assert raw_token not in out, raw_token
+
+    headers = ("Channel", "Type", "Identity", "Last Sync", "Status") if dashboard_en else ("渠道", "类型", "身份识别", "最近同步", "状态")
+    for h in headers:
+        assert h in out
+
+    expected_rows = (
+        ("Codex", "Route", "Verified (da446d82)", "Pool refresh · Done (2m ago)", "OK") if dashboard_en
+        else ("Codex", "路由", "已验证 (da446d82)", "池刷新 · 完成 (2m前)", "正常"),
+        ("Antigravity", "Route", "Not needed", "Pool refresh · Replaced (1d ago)", "OK") if dashboard_en
+        else ("Antigravity", "路由", "无需指纹", "池刷新 · 已覆盖 (1d前)", "正常"),
+        ("Kimi", "Route", "Verified (11223344)", "Pool refresh · Skipped (1h ago)", "skipped") if dashboard_en
+        else ("Kimi", "路由", "已验证 (11223344)", "池刷新 · 已跳过 (1h前)", "skipped"),
+        ("Bailian", "Route", "Verified (5b54a326)", "Pool refresh · Done (5m ago)", "OK") if dashboard_en
+        else ("百炼", "路由", "已验证 (5b54a326)", "池刷新 · 完成 (5m前)", "正常"),
+        ("MiniMax", "Route", "Verified (66778899)", "Switch · Pending (45s ago)", "pending") if dashboard_en
+        else ("MiniMax", "路由", "已验证 (66778899)", "切号 · 待确认 (45s前)", "pending"),
+        ("WorkBuddy Billing", "Route", "Not set", "Billing refresh · Replaced (12m ago)", "No key needed") if dashboard_en
+        else ("WorkBuddy 计费", "路由", "未启用", "账单刷新 · 已覆盖 (12m前)", "无需凭据"),
+        ("MiniMax Exec", "Exec", "Verified (aabbccdd)", "Switch · Failed (3m ago)", "failed") if dashboard_en
+        else ("MiniMax 执行", "运行", "已验证 (aabbccdd)", "切号 · 失败 (3m前)", "failed"),
+        ("Codex Device", "Watch", "Verified (a1d6801f)", "— (1m ago)", "OK") if dashboard_en
+        else ("Codex 设备", "监控", "已验证 (a1d6801f)", "— (1m前)", "正常"),
+        ("MiniMax Client", "Watch", "Not needed", "—", "OK") if dashboard_en
+        else ("MiniMax 客户端", "监控", "无需指纹", "—", "正常"),
+        ("WorkBuddy Browser", "Watch", "Unreachable", "— (15m ago)", "Unreachable") if dashboard_en
+        else ("WorkBuddy 浏览器", "监控", "不可达", "— (15m前)", "不可达"),
+    )
+    lines = out.splitlines()
+    for tokens in expected_rows:
+        row_line = next(line for line in lines if tokens[0] in line and (tokens[0] != "Codex" or "Device" not in line and "设备" not in line) and (tokens[0] != "MiniMax" or all(s not in line for s in ("Exec", "Client", "执行", "客户端"))))
+        for token in tokens:
+            assert token in row_line, (token, row_line)
+
+    # Verify antigravity unsupported uses grey62 instead of alert red #F56157.
+    console = Console(width=108, force_terminal=True, color_system="truecolor")
+    agy_label = "Not needed" if dashboard_en else "无需指纹"
+    segments = list(console.render(panel, console.options))
+    line_segs: list = []
+    agy_fp_styles = []
+    for seg in segments:
+        line_segs.append(seg)
+        if "\n" in seg.text:
+            joined = "".join(s.text for s in line_segs)
+            if "Antigravity" in joined:
+                for s in line_segs:
+                    if agy_label in s.text:
+                        agy_fp_styles.append(s.style)
+            line_segs = []
+    assert agy_fp_styles, "Antigravity fingerprint segment not found"
+    for style in agy_fp_styles:
+        assert style is not None and style.color is not None
+        assert style.color.name.lower() == "grey62", style
+        assert style.color.name.lower() != "#f56157", style
+
+    # Direct helper checks for remaining edge cases.
+    def _ch(ident, kind="routing", fp_status="ok", fp8=None, act=None, st=None, age=None):
+        return tui.BridgeChannel(ident, kind, fp8, fp_status, age, act, st, False)
+
+    assert tui._display_fp_status(_ch("codex", fp_status="ok", fp8=None)) == ("Verified" if dashboard_en else "已验证", "#33CC73")
+    assert tui._display_fp_status(_ch("antigravity", fp_status="unsupported")) == (agy_label, "grey62")
+    assert tui._display_fp_status(_ch("codex", fp_status="missing")) == ("Missing" if dashboard_en else "缺失", "#F56157")
+    assert tui._display_fp_status(_ch("codex", fp_status="unreachable")) == ("Unreachable" if dashboard_en else "不可达", "#F56157")
+    assert tui._display_fp_status(_ch("codex", fp_status="mystery")) == ("mystery", "#F2A626")
+    assert tui._display_fp_status(_ch("codex_device", kind="monitor", fp_status="mystery")) == ("mystery", "grey62")
+    assert tui._display_bridge_channel("custom_chan") == "custom_chan"
+    assert tui._display_bridge_kind("custom_kind") == "custom_kind"
+    assert tui._display_bridge_action(_ch("codex", act="ao_pool_refresh", st="needs_confirm")) == ("Pool refresh · Pending" if dashboard_en else "池刷新 · 待确认")
+    assert tui._display_bridge_action(_ch("codex", act="switch", st="error")) == ("Switch · Failed" if dashboard_en else "切号 · 失败")
+    assert tui._display_bridge_action(_ch("codex", act="custom_act", st="app_unobserved")) == ("custom_act · Pending" if dashboard_en else "custom_act · 待确认")
+    assert tui._display_bridge_action(_ch("codex", act="ao_pool_refresh", st=None)) == ("Pool refresh" if dashboard_en else "池刷新")
+
+
+def test_tab2_sensitive_unknown_fields_not_echoed(dashboard_en):
+    sensitive_samples = (
+        "user" + "@" + "example.com",
+        "f" * 16,
+        "external_ref_abc",
+        "sk-" + "1234567890",
+        "bearer " + "secret123",
+        "token=abc123",
+        "cookie:xyz",
+        "key=secret",
+    )
+    unknown_label = "Unknown" if dashboard_en else "未知"
+    for field in ("identity_id", "kind", "fp_status", "last_action"):
+        for sample in sensitive_samples:
+            assert tui.public_text(sample) == "", (field, sample)
+            ch = {
+                "identity_id": "codex",
+                "kind": "routing",
+                "fp8": "da446d82",
+                "fp_status": "ok",
+                "last_change_age_s": 60.0,
+                "last_action": "ao_pool_refresh",
+                "last_action_state": "done",
+            }
+            ch[field] = sample
+            ao = tui.parse_ao_snapshot({"codex": {"alignment": "aligned"}, "channels": [ch]})
+            out = render_to_str(tui.build_details_panel(ao, 2), width=108)
+            assert sample not in out, (field, sample, out)
+            assert unknown_label in out, (field, sample, out)
+
+    safe_ch = {
+        "identity_id": "custom_chan",
+        "kind": "custom_kind",
+        "fp8": "da446d82",
+        "fp_status": "mystery",
+        "last_change_age_s": 60.0,
+        "last_action": "custom_act",
+        "last_action_state": "done",
+    }
+    ao_safe = tui.parse_ao_snapshot({"codex": {"alignment": "aligned"}, "channels": [safe_ch]})
+    out_safe = render_to_str(tui.build_details_panel(ao_safe, 2), width=108)
+    for token in ("custom_chan", "custom_kind", "mystery", "custom_act"):
+        assert token in out_safe
+
+
+@pytest.mark.parametrize("state,zh_state,en_state,zh_status,en_status,expect_alert,expect_style", [
+    ("app_user_confirmed", "已确认", "Confirmed", "正常", "OK", False, "#33CC73"),
+    ("verify_unsupported", "不支持校验", "No verify", "不支持校验", "No verify", True, "#F2A626"),
+])
+def test_tab2_minimax_sync_states_at_108_columns(
+    dashboard_en, state, zh_state, en_state, zh_status, en_status, expect_alert, expect_style
+):
+    from rich.cells import cell_len
+
+    payload = make_full_ao_payload()
+    payload["codex"]["plan"] = "other"
+    payload["channels"] = [
+        {"identity_id": "codex", "kind": "routing", "fp8": "da446d82", "fp_status": "ok", "last_change_age_s": 120.0, "last_action": "ao_pool_refresh", "last_action_state": "done"},
+        {"identity_id": "antigravity", "kind": "routing", "fp8": "deadbeef", "fp_status": "unsupported", "last_change_age_s": 86400.0, "last_action": "ao_pool_refresh", "last_action_state": "superseded"},
+        {"identity_id": "kimi", "kind": "routing", "fp8": "11223344", "fp_status": "ok", "last_change_age_s": 3600.0, "last_action": "ao_pool_refresh", "last_action_state": "skipped"},
+        {"identity_id": "bailian", "kind": "routing", "fp8": "5b54a326", "fp_status": "ok", "last_change_age_s": 300.0, "last_action": "ao_pool_refresh", "last_action_state": "done"},
+        {"identity_id": "minimax", "kind": "routing", "fp8": "66778899", "fp_status": "ok", "last_change_age_s": 45.0, "last_action": "codex_switch", "last_action_state": "pending"},
+        {"identity_id": "workbuddy_billing", "kind": "routing", "fp8": None, "fp_status": "missing", "last_change_age_s": 720.0, "last_action": "workbuddy_billing_refresh", "last_action_state": "superseded"},
+        {"identity_id": "minimax_exec", "kind": "exec", "fp8": "aabbccdd", "fp_status": "ok", "last_change_age_s": 180.0, "last_action": "minimax_sync", "last_action_state": state},
+        {"identity_id": "codex_device", "kind": "monitor", "fp8": "a1d6801f", "fp_status": "ok", "last_change_age_s": 60.0, "last_action": None, "last_action_state": None},
+        {"identity_id": "minimax_harness", "kind": "monitor", "fp8": None, "fp_status": "unsupported", "last_change_age_s": None, "last_action": None, "last_action_state": None},
+        {"identity_id": "workbuddy_chrome", "kind": "monitor", "fp8": "7345fb17", "fp_status": "unreachable", "last_change_age_s": 900.0, "needs_app_refresh": True},
+    ]
+    ao = tui.parse_ao_snapshot(payload, make_health_payload())
+    exec_ch = next(c for c in ao.channels if c.identity_id == "minimax_exec")
+    assert any("minimax_exec" in a for a in ao.alerts) is expect_alert
+    assert tui._translate_channel_status(exec_ch) == (en_status if dashboard_en else zh_status, expect_style)
+
+    out = render_to_str(tui.build_details_panel(ao, 2), width=108)
+    assert "…" not in out and "..." not in out
+    assert max(map(cell_len, out.splitlines())) <= 108
+    if dashboard_en:
+        assert not re.search("[一-龥]", out)
+    for raw in ("minimax_sync", "app_user_confirmed", "verify_unsupported"):
+        assert raw not in out
+    for fp8 in ("da446d82", "11223344", "5b54a326", "66778899", "aabbccdd", "a1d6801f"):
+        assert fp8 in out
+
+    exec_label = "MiniMax Exec" if dashboard_en else "MiniMax 执行"
+    row_line = next(line for line in out.splitlines() if exec_label in line)
+    expected_action = f"Key sync · {en_state} (3m ago)" if dashboard_en else f"密钥同步 · {zh_state} (3m前)"
+    expected_status = en_status if dashboard_en else zh_status
+    assert expected_action in row_line
+    assert expected_status in row_line
+    assert "aabbccdd" in row_line
 
 
 def test_candidate_pacing_and_status_at_108_columns(dashboard_en):
