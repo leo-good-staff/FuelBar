@@ -401,6 +401,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             add(L10n.tr(HUDRestartTarget.bridge.title), enabled: !state.restartsInProgress.contains(.bridge),
                 action: state.onRestartBridge)
         }
+        add(L10n.tr("★ 在 GitHub 点 Star…"), action: HUDContextMenu.openGitHub)
         menu.addItem(.separator())
         add(L10n.tr("退出 AIQuotaHUD"), action: state.onQuit)
         return menu

@@ -4,6 +4,8 @@
 
 **在 macOS 菜单栏看 AI 余量。悬停查看重置时间，切换账号，对比各渠道的剩余额度。**
 
+[![GitHub Stars](https://img.shields.io/github/stars/leo-good-staff/mac-ai-quota-widget?style=flat-square&logo=github&label=Stars&color=F59E0B)](https://github.com/leo-good-staff/mac-ai-quota-widget)
+[![最新发布版本](https://img.shields.io/github/v/release/leo-good-staff/mac-ai-quota-widget?style=flat-square&color=2563EB)](https://github.com/leo-good-staff/mac-ai-quota-widget/releases)
 ![macOS 14+](https://img.shields.io/badge/macOS-14%2B-111827?style=flat-square&logo=apple&logoColor=white)
 ![Architecture](https://img.shields.io/badge/Arch-Apple%20Silicon%20%26%20Intel-2563EB?style=flat-square)
 ![Stack](https://img.shields.io/badge/Stack-SwiftUI%20%2B%20Python%203.11%2B-0EA5E9?style=flat-square)
@@ -31,13 +33,33 @@
 
 <sub>明暗两套展示图均用原生浮窗和合成数据生成。Antigravity 把 Gemini 和 Claude 并排显示，外层切号同时切换两栏。</sub>
 
+如果 AIQuotaHUD 帮你提前发现 5 小时或每周额度快用完了，欢迎[在 GitHub 点颗 ★](https://github.com/leo-good-staff/mac-ai-quota-widget)，让更多 Mac 开发者找到它。
+
 </div>
+
+## 为什么选择 AIQuotaHUD？
+
+| 功能 | 能帮你做什么 |
+|---|---|
+| 原生 macOS 浮窗 | 菜单栏小组件使用 SwiftUI，省去加载 Electron 运行时的内存开销。 |
+| 一屏查看七组余量 | 同心环展示 Codex、Gemini、Claude、Kimi、百炼、MiniMax 和 WorkBuddy 的余量，悬停可看重置时间。 |
+| 多账号隔离 | Codex 和 Antigravity 的 OAuth 登录资料按账号分目录保存。切换展示账号不会改变命令行工具的默认登录。 |
+| 本地存储 | 余量快照只保存在本机，文件仅本人可读写（`0600`）。应用不发送遥测数据。 |
+| 工具与语言扩展 | 可选装零依赖的模型上下文协议（MCP）服务和 Agent Skill 来添加工具。增删 JSON 语言包无需重启。 |
 
 <a id="30-秒快速开始"></a>
 
 ## 快速开始
 
 > 需要 macOS 14+、Xcode Command Line Tools（`xcode-select --install`，提供 `swiftc`）、Python `>= 3.11`（使用终端界面还需安装 `rich`，如 `pip install rich`）。
+
+首次安装可用一行命令将源码放在 `~/.local/src` 下并运行安装脚本。
+
+```bash
+git clone --depth 1 https://github.com/leo-good-staff/mac-ai-quota-widget.git ~/.local/src/mac-ai-quota-widget && ~/.local/src/mac-ai-quota-widget/install.sh
+```
+
+也可以在当前目录分步下载和安装。
 
 ```bash
 git clone https://github.com/leo-good-staff/mac-ai-quota-widget.git
@@ -51,7 +73,7 @@ cd mac-ai-quota-widget
 2. 点右上角的 **上箭头** 折叠成同心圆胶囊。悬停圆环看明细，点右侧刷新按钮直接原地更新，点下箭头展开。
 3. 点 **编辑布局** 整理首页；从右键菜单或工具箱进入 **采集设置**，可自定义周期配色、渠道图标与采集通道。终端用户可运行 `ai-quota-tui --once` 查看同一份本地快照。
 
-**从旧版升级**时，请在同一份新版源码中重新运行 `./install.sh`，一起更新采集服务、浮窗和终端。使用 MCP 的用户请加 `--with-mcp`。重新打开终端面板并重启已连接的 MCP 进程，再刷新一次，让各端读到新的渠道声明。
+**从旧版升级**时，先进入已有源码目录（一行安装的用户可运行 `cd ~/.local/src/mac-ai-quota-widget`），再执行 `git pull --ff-only && ./install.sh`。使用 MCP 的用户请加 `--with-mcp`。重新打开终端面板并重启已连接的 MCP 进程，再刷新一次，让各端读到新的渠道声明。
 
 <details>
 <summary>安装选项与卸载</summary>
@@ -334,6 +356,12 @@ ai-quota-daemon config reset                                 # 恢复为默认�
 2. **本地文件权限**：配置目录 `0700`、快照、采集配置与会话文件 `0600` 原子写入 `~/.config/ai-quota-hud/`；周期配色以相同权限本地保存在 `~/Library/Application Support/AIQuotaHUD/period-colors.json`。
 3. **钥匙串安全隔离**：2FA TOTP 密钥存入 macOS Keychain（支持当前会话内存缓存减少重复授权弹窗）。
 4. **脱敏与沙箱边界**：错误输出自动脱敏敏感凭据，本地 HTML 工具箱通过 `aihud-bundle://` 严格限定在沙箱根目录内访问。
+
+## 支持与参与
+
+想支持项目，欢迎在[仓库首页](https://github.com/leo-good-staff/mac-ai-quota-widget)点 **★ Star**。右键点击浮窗或菜单栏图标、打开工具箱，或在终端按 `s` 后按大写 `G`，都能找到仓库入口。应用只打开页面，是否点 Star 由你决定。
+
+希望支持新渠道，欢迎[提交 Issue](https://github.com/leo-good-staff/mac-ai-quota-widget/issues/new)，写明服务名称和想看的额度周期。也欢迎按[语言包说明](#外置-json-语言包热插拔)提交 `locales/<code>.json`，分享你的翻译。
 
 ## License
 

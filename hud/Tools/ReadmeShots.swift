@@ -53,12 +53,13 @@ struct ReadmeShots {
         let codex = rings.first { $0.id == "codex" }!
         precondition(codex.channels.first?.accountCount == 2)
         let accountLoader = try await makeLoader(in: root.path, accountsOnly: true)
+        let capsule = VStack(alignment: .leading, spacing: 10) {
+            CollapsedCapsule(loader: loader, state: state, icons: icons)
+            CapsuleCard(ring: codex, icons: icons, onCycleAccount: { _, _ in })
+        }
         for dark in [false, true] {
             let shots = ReadmeShots(dark: dark, directory: destination)
-            try await shots.save("capsule", VStack(alignment: .leading, spacing: 10) {
-                CollapsedCapsule(loader: loader, state: state, icons: icons)
-                CapsuleCard(ring: codex, icons: icons, onCycleAccount: { _, _ in })
-            })
+            try await shots.save("capsule", capsule)
             try await shots.save("overview", ExpandedCard(loader: loader, state: state).environment(\.channelIcons, icons))
             let accounts = AccountManagerView(loader: accountLoader, onBack: {})
                 .environment(\.channelIcons, icons).padding(14).frame(width: 428)
@@ -70,6 +71,17 @@ struct ReadmeShots {
             if lang == "zh-Hans" {
                 try await shots.compare()
             }
+        }
+        if lang == "en" {
+            let defaults = UserDefaults(suiteName: UUID().uuidString)!
+            let layout = OverviewLayout(preferredColumns: 2, order: [.channel("codex"), .channel("kimi")])
+            guard OverviewStore(defaults: defaults).write(layout) else { throw CocoaError(.fileWriteUnknown) }
+            let preview = HUDState(defaults: defaults)
+            preview.observeOverview(loader)
+            let overview = ExpandedCard(loader: loader, state: preview)
+                .environment(\.channelIcons, icons)
+                .background(Color(nsColor: .windowBackgroundColor), in: RoundedRectangle(cornerRadius: 22))
+            try await socialPreview(capsule: capsule, overview: overview)
         }
     }
 
@@ -158,9 +170,16 @@ struct ReadmeShots {
             .background(LinearGradient(colors: dark ? [Color(red: 0.14, green: 0.20, blue: 0.28), .black]
                                          : [Color(red: 0.84, green: 0.91, blue: 0.98), .white],
                                        startPoint: .topLeading, endPoint: .bottomTrailing))
+        let bitmap = try await Self.capture(page, dark: dark, openLogin: openLogin)
+        let path = directory + "/" + name + suffix
+        try bitmap.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: path))
+        print(path, bitmap.size, bitmap.pixelsWide, bitmap.pixelsHigh)
+    }
+
+    static func capture(_ page: some View, dark: Bool, openLogin: Bool = false) async throws -> NSBitmapImageRep {
+        let host = NSHostingView(rootView: page.fixedSize()
             .environment(\.accessibilityEnabled, true)
-            .environment(\.colorScheme, dark ? .dark : .light)
-        let host = NSHostingView(rootView: page)
+            .environment(\.colorScheme, dark ? .dark : .light))
         let panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
                             backing: .buffered, defer: false)
         panel.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
@@ -188,13 +207,47 @@ struct ReadmeShots {
             bitmap.size = bounds.size
         }
         host.cacheDisplay(in: bounds, to: bitmap)
-        let path = directory + "/" + name + suffix
-        try bitmap.representation(using: .png, properties: [:])!.write(to: URL(fileURLWithPath: path))
-        print(path, bounds.size, bitmap.pixelsWide, bitmap.pixelsHigh)
+        return bitmap
+    }
+
+    static func socialPreview(capsule: some View, overview: some View) async throws {
+        func artwork(_ bitmap: NSBitmapImageRep) -> some View {
+            let image = NSImage(size: bitmap.size)
+            image.addRepresentation(bitmap)
+            return Image(nsImage: image).resizable().interpolation(.high).scaledToFit()
+                .shadow(color: .black.opacity(0.32), radius: 20, y: 12)
+        }
+        let rings = try await capture(capsule, dark: true)
+        let dashboard = try await capture(overview, dark: false)
+        let cover = HStack(spacing: 72) {
+            VStack(alignment: .leading, spacing: 44) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("AIQuotaHUD")
+                        .font(.system(size: 78, weight: .bold, design: .rounded))
+                        .foregroundStyle(.white)
+                    Text("Native macOS AI Quota Widget & TUI")
+                        .font(.system(size: 32, weight: .medium))
+                        .foregroundStyle(Color(red: 0.76, green: 0.86, blue: 1))
+                }
+                artwork(rings).frame(width: 646)
+            }
+            artwork(dashboard).frame(width: 432)
+        }
+        .frame(width: 1280, height: 640)
+        .background(LinearGradient(colors: [Color(red: 0.04, green: 0.07, blue: 0.14),
+                                            Color(red: 0.11, green: 0.20, blue: 0.34),
+                                            Color(red: 0.22, green: 0.32, blue: 0.51)],
+                                   startPoint: .bottomLeading, endPoint: .topTrailing))
+        let renderer = ImageRenderer(content: cover)
+        guard let image = renderer.cgImage else { throw CocoaError(.fileWriteUnknown) }
+        let path = "../docs/assets/social-preview.png"
+        try NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:])!
+            .write(to: URL(fileURLWithPath: path))
+        print(path, image.width, image.height)
     }
 
     // Ask the mounted account view to reveal the two login options. Never submit a login.
-    func expandForm(_ host: NSView, _ panel: NSPanel) async throws {
+    static func expandForm(_ host: NSView, _ panel: NSPanel) async throws {
         for _ in 0..<15 {
             for y in stride(from: Int(host.bounds.height) - 4, through: 0, by: -6) {
                 for x in stride(from: Int(host.bounds.width) - 10, through: 0, by: -15) {

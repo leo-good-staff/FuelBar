@@ -6,7 +6,7 @@
    ]},
   {"provider_id":"antigravity","quota_scope":"multi_isolated","manage_mode":"local_registry","isolation_verified":true,"supports_add_remove":true,
    "accounts":[
-     {"account_key":"acc_demo3","is_default":true,"email":"lab@acme.test"},
+     {"account_key":"acc_demo3","is_default":true,"email":"lab@acme.test","plan":"Pro"},
      {"account_key":"acc_demo4","is_default":false,"email":"studio@studio.test"}
    ]}
 ]

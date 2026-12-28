@@ -343,6 +343,12 @@ struct HUDRootView: View {
 }
 
 struct HUDContextMenu: View {
+    static let githubURL = URL(string: "https://github.com/leo-good-staff/mac-ai-quota-widget")!
+
+    static func openGitHub() {
+        NSWorkspace.shared.open(githubURL)
+    }
+
     @ObservedObject var loader: DataLoader
     @ObservedObject var state: HUDState
 
@@ -387,6 +393,7 @@ struct HUDContextMenu: View {
         }
         Button(L10n.tr("贴靠菜单栏下方")) { state.onSnapToMenuBar() }
         Button(L10n.tr("重置到左上角")) { state.onResetPosition() }
+        Button(L10n.tr("★ 在 GitHub 点 Star…"), action: Self.openGitHub)
         Divider()
         Button(L10n.tr("退出 AIQuotaHUD")) { state.onQuit() }
     }
@@ -654,6 +661,8 @@ extension EnvironmentValues {
 /// Keep the title and dials anchored even when the reset or credits line is absent.
 private struct QuotaCard<Trailing: View, Dials: View>: View {
     let title: String
+    var subtitle: String? = nil
+    var badge: String? = nil
     var credits: String? = nil
     var channel: ChannelQuota? = nil
     var merged = false
@@ -670,9 +679,27 @@ private struct QuotaCard<Trailing: View, Dials: View>: View {
                 }
                 Text(title)
                     .font(.system(size: 10.5, weight: .semibold))
-                    .minimumScaleFactor(0.75)
-                    .layoutPriority(1)
-                Spacer(minLength: 0)
+                    .fixedSize(horizontal: true, vertical: false)
+                if let subtitle {
+                    Text(verbatim: "· " + subtitle)
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(merged ? .middle : .tail)
+                        .layoutPriority(0)
+                }
+                if merged, let badge {
+                    ViewThatFits(in: .horizontal) {
+                        Text(verbatim: badge).fixedSize()
+                        Text(verbatim: badge).truncationMode(.tail)
+                    }
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(Color.primary.opacity(0.07), in: Capsule())
+                }
+                Spacer(minLength: 4)
                 trailing()
             }
             .frame(height: 16)
@@ -743,11 +770,9 @@ struct ProviderCard: View {
         guard let paired else { return false }
         return paired.channel.selectedKey != channel.selectedKey
     }
-    private var title: String {
-        let name = paired == nil ? channel.localizedName : "Antigravity"
-        guard !separateAccounts, let label = account?.compactAccountLabel(maxPrefix: paired == nil ? 8 : 12)
-        else { return name }
-        return "\(name) · \(label)"
+    private var badge: String? {
+        guard paired != nil, !separateAccounts, let account else { return nil }
+        return account.plan ?? (account.count > 1 && account.isDefault ? L10n.tr("默认") : nil)
     }
 
     private var tooltip: String? {
@@ -765,7 +790,9 @@ struct ProviderCard: View {
     }
 
     private var cardContent: some View {
-        QuotaCard(title: title, credits: paired == nil && channel.gauges.count <= 1 ? subText : nil,
+        QuotaCard(title: paired == nil ? channel.localizedName : "Antigravity",
+                  subtitle: separateAccounts ? nil : account?.headerAccountText(wide: paired != nil),
+                  badge: badge, credits: paired == nil && channel.gauges.count <= 1 ? subText : nil,
                   channel: channel, merged: paired != nil) {
             if isRefreshing {
                 BreathingDot()
@@ -804,9 +831,9 @@ struct ProviderCard: View {
                 if let icons {
                     ChannelIcon(channelID: card.id, icons: icons, defaultIcon: card.defaultIcon, size: 10)
                 }
-                Text(card.localizedName)
-                if separateAccounts, let label = account?.compactAccountLabel(maxPrefix: 8) {
-                    Text("· " + label)
+                Text(card.localizedName).fixedSize(horizontal: true, vertical: false)
+                if separateAccounts, let label = account?.headerAccountText(wide: false) {
+                    Text(verbatim: "· " + label).truncationMode(.tail)
                 }
             }
             .font(.system(size: 9, weight: .semibold))

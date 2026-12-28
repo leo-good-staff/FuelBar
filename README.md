@@ -4,6 +4,8 @@
 
 **Check your AI quotas in the macOS menu bar. Hover to see reset times, switch accounts and compare usage across providers.**
 
+[![GitHub Stars](https://img.shields.io/github/stars/leo-good-staff/mac-ai-quota-widget?style=flat-square&logo=github&label=Stars&color=F59E0B)](https://github.com/leo-good-staff/mac-ai-quota-widget)
+[![Latest Release](https://img.shields.io/github/v/release/leo-good-staff/mac-ai-quota-widget?style=flat-square&color=2563EB)](https://github.com/leo-good-staff/mac-ai-quota-widget/releases)
 ![macOS 14+](https://img.shields.io/badge/macOS-14%2B-111827?style=flat-square&logo=apple&logoColor=white)
 ![Architecture](https://img.shields.io/badge/Arch-Apple%20Silicon%20%26%20Intel-2563EB?style=flat-square)
 ![Stack](https://img.shields.io/badge/Stack-SwiftUI%20%2B%20Python%203.11%2B-0EA5E9?style=flat-square)
@@ -31,11 +33,31 @@
 
 <sub>Both themes use the native heads-up display (HUD) and synthetic data. Gemini and Claude share one Antigravity card with a single account switcher.</sub>
 
+If AIQuotaHUD helps you avoid surprise 5-hour or weekly limits, please consider [giving it a ★ on GitHub](https://github.com/leo-good-staff/mac-ai-quota-widget) so other Mac developers can find it.
+
 </div>
+
+## Why AIQuotaHUD?
+
+| Feature | What you get |
+|---|---|
+| Native macOS HUD | SwiftUI keeps the menu bar widget lightweight by avoiding the memory overhead of an Electron runtime. |
+| Seven quotas at a glance | Concentric rings show Codex, Gemini, Claude, Kimi, Bailian, MiniMax and WorkBuddy. Hover to see when each limit resets. |
+| Separate logins | Codex and Antigravity keep OAuth profiles in separate directories. Switching the displayed account leaves your CLI login unchanged. |
+| Local storage | Quota snapshots stay on your Mac in owner-only files (`0600`). The app sends no telemetry. |
+| Extensions | Add tools with the optional zero-dependency Model Context Protocol (MCP) server and Agent Skill. Load JSON language packs without restarting. |
 
 ## Quick Start
 
 > Requires macOS 14+, Xcode Command Line Tools (`xcode-select --install` for `swiftc`), Python `>= 3.11` (`rich` is required for `ai-quota-tui`, e.g. `pip install rich`).
+
+For a first install in `~/.local/src`, run this one line.
+
+```bash
+git clone --depth 1 https://github.com/leo-good-staff/mac-ai-quota-widget.git ~/.local/src/mac-ai-quota-widget && ~/.local/src/mac-ai-quota-widget/install.sh
+```
+
+Or clone into the current directory and install step by step.
 
 ```bash
 git clone https://github.com/leo-good-staff/mac-ai-quota-widget.git
@@ -49,7 +71,7 @@ The installer sets up the collector (`ai-quota-daemon`), the native HUD (`/Appli
 2. **Click the up arrow** at the top right to collapse the HUD into the concentric-ring capsule. Hover over a ring for details, click the refresh button to update all channels in place, or click the down arrow to expand.
 3. **Choose Edit Layout** to arrange cards. Open **Polling Settings** from the right-click menu or Toolbox to customize period colors, channel icons, and custom polling lanes. Run `ai-quota-tui --once` to see the same local snapshot in your terminal.
 
-**Upgrading from an older version?** Run `./install.sh` from the updated checkout to upgrade the collector, HUD and terminal dashboard together. Add `--with-mcp` if you use MCP. Reopen the terminal dashboard, restart any connected MCP server and refresh once to load the new channel definitions.
+**Updating?** In your existing checkout (`cd ~/.local/src/mac-ai-quota-widget` for the one-line install), run `git pull --ff-only && ./install.sh`. Add `--with-mcp` if you use MCP. Reopen the terminal dashboard, restart any connected MCP server and refresh once to load the new channel definitions.
 
 <details>
 <summary>Installer options and uninstall commands</summary>
@@ -324,6 +346,12 @@ Providers accept aliases (`agy` / `bailian` / `codebuddy` / `kimi-code`) plus an
 2. **Least-Privilege Persistence**: Snapshots, polling configs, and sessions are written atomically (`0700` dir / `0600` file) under `~/.config/ai-quota-hud/`. Period colors are stored locally with the same permissions at `~/Library/Application Support/AIQuotaHUD/period-colors.json`.
 3. **Keychain Storage**: 2FA TOTP secrets are stored in macOS Keychain with in-session memory caching to minimize prompts.
 4. **Redaction & Sandbox**: Error logs redact credentials automatically, and `web_bundle` pages are strictly confined to their bundle root via `aihud-bundle://`.
+
+## Support & Contributing
+
+To give the project a **★ Star**, open [the repository](https://github.com/leo-good-staff/mac-ai-quota-widget) and click **Star**. The HUD and menu bar context menus, Toolbox, and terminal settings (`s` then uppercase `G`) open the same page. Only you can star it.
+
+[Open an issue](https://github.com/leo-good-staff/mac-ai-quota-widget/issues/new) to request a provider and tell us which quota windows you need. To share a translation, submit your [language pack](#hot-pluggable-language-packs) as `locales/<code>.json`.
 
 ## License
 

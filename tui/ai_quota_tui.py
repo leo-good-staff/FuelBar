@@ -27,6 +27,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import webbrowser
 from xml.parsers.expat import ExpatError
 from typing import Any, Iterator
 
@@ -58,6 +59,7 @@ DEFAULT_MANUAL_SNAPSHOT_PATH = (
     Path.home() / ".ao" / "state" / "quota-bridge" / "manual-widget-snapshot.json"
 )
 DEFAULT_AO_URL = "http://127.0.0.1:17786"
+GITHUB_URL = "https://github.com/leo-good-staff/mac-ai-quota-widget"
 EPOCH_CUTOFF = 946_684_800  # 2000-01-01T00:00:00Z
 STALE_AFTER_SECONDS = 15 * 60
 
@@ -3290,8 +3292,10 @@ def build_settings_footer(status_msg: str | None = None) -> Table:
     language = pack.display_name if pack else _t("跟随系统")
     if pack and i18n.selection == "system" and not os.getenv("AI_QUOTA_LANG"):
         language = _t("跟随系统") + " (" + language + ")"
-    hints.append("  [g]", style="bold cyan")
+    hints.append("\n[g]", style="bold cyan")
     hints.append(" " + _t("语言 / Language") + ": " + language, style="grey74")
+    hints.append("  [G]", style="bold cyan")
+    hints.append(" ★ " + _t("在 GitHub 点 Star"), style="grey74")
     grid = Table.grid(expand=True)
     grid.add_column(justify="left")
     if status_msg:
@@ -4277,6 +4281,13 @@ class TUIController:
             with self.lock:
                 self.settings_row = (self.settings_row + 1) % len(rows)
             self.wake_event.set()
+            return True
+        if key == "G":
+            try:
+                opened = webbrowser.open(GITHUB_URL)
+            except (OSError, webbrowser.Error):
+                opened = False
+            self.settings_status = _t("已打开 GitHub") if opened else _t("无法打开 GitHub")
             return True
         if key == "g":
             choices = ["system", *(code for code, _ in i18n.available_languages)]

@@ -6,6 +6,8 @@ extension CardID {
 
 struct OverviewAccount {
     let email: String?
+    let plan: String?
+    let isDefault: Bool
     let count: Int
     let index: Int?
     private let alias: String?
@@ -22,11 +24,22 @@ struct OverviewAccount {
         index = selected
         alias = AccountText.readable(member?.name.alias) ?? AccountText.readable(snapshotName?.alias)
         email = AccountText.readable(member?.email)
+        plan = AccountText.readable(member?.plan).flatMap { AccountText.looksSensitive($0) ? nil : $0 }
+        isDefault = member?.is_default == true && member?.readonly != true
         organization = AccountText.readable(member?.name.organization) ?? AccountText.readable(snapshotName?.organization)
     }
 
     var menuLabel: String {
         alias ?? email ?? organization ?? L10n.fmt("账号{0}", String((index ?? 0) + 1))
+    }
+
+    func headerAccountText(wide: Bool) -> String? {
+        if wide, let alias, let email, alias != email { return "\(alias) (\(email))" }
+        if let alias { return alias }
+        if let email { return wide ? email : String(email.prefix { $0 != "@" }) }
+        if let organization { return organization }
+        guard count > 1, let index else { return nil }
+        return L10n.fmt("账号{0}", String(index + 1))
     }
 
     func compactAccountLabel(maxPrefix: Int) -> String? {

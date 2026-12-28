@@ -175,6 +175,8 @@
     "删除工具？": "Delete Tool?",
     "将从工具箱移除“{0}”，此操作仅删除快捷入口，不影响目标服务。": "Remove “{0}” from the toolbox? This only removes the shortcut. The service won’t be affected.",
     "工具箱": "Toolbox",
+    "在 GitHub 点 Star": "Star on GitHub",
+    "觉得好用？去 GitHub 点颗 Star 支持开源": "Enjoying AIQuotaHUD? Star on GitHub",
     "打开 toolbox.json": "Open toolbox.json",
     "内置工具": "Built-in Tools",
     "本地钥匙串 TOTP · 与 LocalTOTP 互通": "TOTP codes shared with LocalTOTP via Keychain",

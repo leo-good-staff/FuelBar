@@ -99,6 +99,9 @@ struct AccountTests {
         precondition(source.contains(#"selected ? L10n.tr("当前显示") : L10n.tr("设为显示")"#))
         precondition(source.contains(".help(L10n.tr(\"\(help)\"))"))
         precondition(L10n.tr("当前显示") == "Showing" && L10n.tr("设为显示") == "Show in HUD")
+        precondition(HUDContextMenu.githubURL.absoluteString == "https://github.com/leo-good-staff/mac-ai-quota-widget")
+        precondition(L10n.tr("★ 在 GitHub 点 Star…") == "★ Star on GitHub…")
+        precondition(L10n.tr("觉得好用？去 GitHub 点颗 Star 支持开源") == "Enjoying AIQuotaHUD? Star on GitHub")
         precondition(L10n.tr(help) == "Only changes which account's quota the HUD shows. The CLI default login is unchanged.")
 
         let files = ["AppMain", "DataLoader", "HUDView", "Models", "CapsuleRings", "CapsuleHover",
@@ -333,6 +336,29 @@ struct AccountTests {
         for (item, expected) in cases {
             let label = item.compactAccountLabel(maxPrefix: 8)
             precondition(label == expected && label?.hasPrefix("acc_") != true)
+        }
+
+        precondition(multi.headerAccountText(wide: true) == email)
+        precondition(multi.headerAccountText(wide: false) == "usr10042991234")
+        let lab: Row = ["account_key": "acc_b", "email": "lab@acme.test", "plan": "Pro", "is_default": true]
+        let merged = try account([first, second], [first, lab])
+        precondition(merged.headerAccountText(wide: true) == "lab@acme.test")
+        precondition(merged.headerAccountText(wide: false) == "lab")
+        precondition(merged.plan == "Pro" && merged.isDefault)
+        let alias = "Research Studio"
+        let studio = try account([second], [lab.merging(["alias": alias]) { _, new in new }])
+        precondition(studio.headerAccountText(wide: true) == "\(alias) (lab@acme.test)")
+        precondition(studio.headerAccountText(wide: false) == alias)
+        let readonly = try account([], [lab.merging(["readonly": true]) { _, new in new }])
+        precondition(!readonly.isDefault && readonly.plan == "Pro")
+        let org = try account([second], [["account_key": "acc_b", "org_name": "Research Studio", "plan": "aoa_hidden"]])
+        let anonymous = try account([first, second], [["account_key": "acc_b", "plan": "0123456789abcdef"]])
+        let missing = try account([second], [first])
+        precondition(org.plan == nil && anonymous.plan == nil && !missing.isDefault)
+        for wide in [false, true] {
+            precondition(org.headerAccountText(wide: wide) == "Research Studio")
+            precondition(anonymous.headerAccountText(wide: wide) == "账号2")
+            precondition(missing.headerAccountText(wide: wide) == nil)
         }
     }
 

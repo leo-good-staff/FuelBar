@@ -3261,3 +3261,32 @@ def test_four_role_routing_at_108_columns(tmp_path, monkeypatch, language):
     for role in ("planner", "reviewer", "worker"):
         ctrl.handle_key("]")
         assert ctrl.selected_role == role
+
+
+@pytest.mark.parametrize("language,hint,opened,failed", [
+    ("en", "★ Star on GitHub", "Opened GitHub", "Could not open GitHub"),
+    ("zh-Hans", "★ 在 GitHub 点 Star", "已打开 GitHub", "无法打开 GitHub"),
+])
+def test_settings_github_shortcut(tmp_path, monkeypatch, language, hint, opened, failed):
+    import webbrowser
+    from rich.cells import cell_len
+
+    monkeypatch.setenv("AI_QUOTA_LANG", language)
+    monkeypatch.setenv("AI_QUOTA_HOME", str(tmp_path))
+    monkeypatch.setenv("COLUMNS", "108")
+    monkeypatch.setattr(tui, "i18n", tui.LocaleCatalog())
+    urls = []
+    monkeypatch.setattr(webbrowser, "open", lambda url: urls.append(url) is None)
+    ctrl = tui.TUIController(tmp_path / "stub", "http://127.0.0.1:1", 1, False)
+    ctrl.handle_key("s")
+    ctrl.handle_key("DOWN")
+    out = render_to_str(ctrl.snapshot_renderable(108))
+    assert f"[G] {hint}" in out and "[g]" in out and "…" not in out and not urls
+    assert ctrl.handle_key("G") and ctrl.settings_open and ctrl.settings_row == 1
+    assert urls == ["https://github.com/leo-good-staff/mac-ai-quota-widget"]
+    assert opened in render_to_str(ctrl.snapshot_renderable(108))
+    monkeypatch.setattr(webbrowser, "open", lambda url: False)
+    assert ctrl.handle_key("G")
+    out = render_to_str(ctrl.snapshot_renderable(108))
+    assert failed in out and hint in out
+    assert all(cell_len(line) <= 108 for line in out.splitlines())

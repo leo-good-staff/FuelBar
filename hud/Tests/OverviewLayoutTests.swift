@@ -207,10 +207,42 @@ struct OverviewLayoutTests {
         [view] + view.subviews.flatMap(descendants)
     }
 
+    static func headerBadgeTests(_ channels: [ChannelQuota]) async throws {
+        let gemini = channels.first { $0.id == "agy-gemini" }!
+        let claude = channels.first { $0.id == "agy-claude" }!
+        let width = 2 * OverviewPlan.card.width + OverviewPlan.gap
+        for plan in [nil, "Pro", String(repeating: "W", count: 48)] {
+            var member: [String: Any] = ["account_key": "acc_a", "is_default": true,
+                                         "email": "research-studio-account@acme.test"]
+            member["plan"] = plan
+            let data = try JSONSerialization.data(withJSONObject: ["provider_id": "antigravity", "accounts": [member]])
+            let directory = try JSONDecoder().decode(AccountDirectory.self, from: data)
+            let account = OverviewAccount(channel: gemini, directory: directory)
+            let view = ProviderCard(channel: gemini, account: account, paired: .init(channel: claude, alert: nil),
+                                    pairedAccount: account, onCycle: { _ in })
+                .frame(width: width, height: OverviewPlan.card.height)
+                .environment(\.accessibilityEnabled, true)
+            let host = NSHostingView(rootView: view)
+            let panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
+                                backing: .buffered, defer: false)
+            panel.contentView = host
+            defer { panel.contentView = nil }
+            panel.setContentSize(host.fittingSize)
+            try await Task.sleep(for: .milliseconds(50))
+            host.layoutSubtreeIfNeeded()
+            let texts = (host.accessibilityChildren() ?? []).compactMap { ($0 as AnyObject).accessibilityValue?() as String? }
+            check(texts.contains(plan ?? "默认"), "wide header shows plan or default")
+            let buttons = descendants(host).compactMap { $0 as? OverviewButton.Button }
+            check(buttons.count == 2 && buttons.allSatisfy { host.bounds.contains($0.convert($0.bounds, to: host)) },
+                  "both arrows stay inside the wide card with a \(plan?.count ?? 0)-character plan")
+        }
+    }
+
     static func switcherTests(in directory: URL) async throws {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let loader = try await fixture(directory, multipleAccounts: true)
         defer { loader.stop() }
+        try await headerBadgeTests(loader.widget!.channels)
         let state = HUDState(defaults: LayoutDefaults())
         state.observeOverview(loader)
         let session = state.overview
@@ -255,8 +287,30 @@ struct OverviewLayoutTests {
                 check(labels.allSatisfy(inside.contains) && inside.contains("周") && inside.contains("5h"),
                       "\(columns) columns: \(labels) in bounds \(inside)")
             }
-            check(texts.contains { $0.0 == "Codex · usr10042..." } &&
-                  texts.contains { $0.0 == "Antigravity · usr100429912..." }, "compact titles")
+            for (id, title) in [("codex", "Codex"), ("agy-gemini", "Antigravity")] {
+                let slot = plan.slots.first { $0.id == .channel(id) }!
+                let bounds = slot.frame.offsetBy(dx: plan.bodyOrigin.x, dy: plan.bodyOrigin.y)
+                let subtitle = "· usr100429912345"
+                let labels = texts.filter { bounds.contains($0.1) }
+                let switches = arrows("‹").map { button -> CGRect in
+                    let rect = button.convert(button.bounds, to: nil)
+                    return CGRect(x: rect.minX, y: host.bounds.height - rect.maxY, width: rect.width, height: rect.height)
+                }
+                guard let name = labels.first(where: { $0.0 == title })?.1,
+                      let account = labels.first(where: { $0.0 == subtitle })?.1,
+                      let arrow = switches.first(where: bounds.contains) else {
+                    check(false, "\(columns) columns: missing \(title) header, account or arrow")
+                    continue
+                }
+                let titleWidth = (title as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 10.5, weight: .semibold)]).width
+                check(abs(name.width - titleWidth) <= 1, "\(title) full-size title")
+                check(name.maxX <= account.minX && account.width > 0 && account.maxX <= arrow.minX,
+                      "\(title) account fits between title and switcher")
+                if slot.pairedID != nil {
+                    let width = (subtitle as NSString).size(withAttributes: [.font: NSFont.systemFont(ofSize: 10, weight: .medium)]).width
+                    check(account.width >= width - 1, "wide header displays the entire account")
+                }
+            }
             check(!texts.contains { $0.0.contains("acc_") }, "no internal key in titles")
             check(arrows("‹").count == 2 && arrows("›").count == 2, "one switcher per multi-account card")
             if let path = ProcessInfo.processInfo.environment["HUD_TEST_PREVIEW"],

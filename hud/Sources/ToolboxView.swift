@@ -286,6 +286,12 @@ struct ToolboxView: View {
             }
             Text(L10n.tr("工具箱")).font(.system(size: 13, weight: .semibold))
             Spacer()
+            Button(action: HUDContextMenu.openGitHub) {
+                Label(L10n.tr("在 GitHub 点 Star"), systemImage: "star")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
+            .help(L10n.tr("觉得好用？去 GitHub 点颗 Star 支持开源"))
             Button {
                 if model.showingForm {
                     model.cancelForm()
