@@ -59,7 +59,12 @@ def _write_codex_stub(path: Path, state_file: Path) -> Path:
                 return profiles[CODEX_HOME]
             return STATE.get("canary", {{"signed_in": False}})
 
-        read_count = 0
+        def format_rpc_error(error):
+            if isinstance(error, str):
+                return {{"code": -32000, "message": error}}
+            return error
+
+        pre_succeeded = False
         for raw in sys.stdin:
             raw = raw.strip()
             if not raw:
@@ -67,32 +72,50 @@ def _write_codex_stub(path: Path, state_file: Path) -> Path:
             msg = json.loads(raw)
             method = msg.get("method")
             req_id = msg.get("id")
-            rpc_log = lookup_profile().get("rpc_log")
+            prof = lookup_profile()
+            rpc_log = prof.get("rpc_log")
             if rpc_log and method.startswith("account/"):
                 with open(rpc_log, "a", encoding="utf-8") as fh:
                     fh.write(method + "\\n")
             if method == "initialize":
                 if STATE.get("sleep_sec"):
                     time.sleep(STATE["sleep_sec"])
-                prof = lookup_profile()
+                init_err = prof.pop("init_rpc_error_once", None) or prof.get("init_rpc_error")
+                if init_err is not None:
+                    send({{"jsonrpc": "2.0", "id": req_id, "error": format_rpc_error(init_err)}})
+                    continue
+                if prof.get("init_exit"):
+                    sys.exit(1)
                 send({{"jsonrpc": "2.0", "id": req_id, "result": {{"userAgent": "codex-stub/0.180.0", "codexHome": prof.get("init_home", CODEX_HOME)}}}})
             elif method == "initialized":
                 continue
             elif method == "account/read":
-                read_count += 1
-                prof = lookup_profile()
                 if prof.get("sleep_sec"):
                     time.sleep(prof["sleep_sec"])
+                step_prefix = "post" if pre_succeeded else "pre"
+                step_err = prof.pop(step_prefix + "_rpc_error_once", None) or prof.get(step_prefix + "_rpc_error")
+                if step_err is not None:
+                    send({{"jsonrpc": "2.0", "id": req_id, "error": format_rpc_error(step_err)}})
+                    continue
+                if prof.get(step_prefix + "_exit"):
+                    sys.exit(1)
                 if prof.get("rpc_error"):
-                    send({{"jsonrpc": "2.0", "id": req_id, "error": {{"code": -32000, "message": prof["rpc_error"]}}}})
+                    send({{"jsonrpc": "2.0", "id": req_id, "error": format_rpc_error(prof["rpc_error"])}})
                     continue
                 if not prof.get("signed_in", False):
                     send({{"jsonrpc": "2.0", "id": req_id, "result": {{"account": None, "requiresOpenaiAuth": True}}}})
                     continue
-                step_key = "pre_account" if read_count == 1 else "post_account"
+                step_key = "post_account" if pre_succeeded else "pre_account"
                 acct_info = prof.get(step_key) or prof.get("account") or {{}}
                 if acct_info.get("sleep_sec"):
                     time.sleep(acct_info["sleep_sec"])
+                acct_err = acct_info.pop("rpc_error_once", None) or acct_info.get("rpc_error")
+                if acct_err is not None:
+                    send({{"jsonrpc": "2.0", "id": req_id, "error": format_rpc_error(acct_err)}})
+                    continue
+                if acct_info.get("exit"):
+                    sys.exit(1)
+                pre_succeeded = True
                 result = {{
                     "requiresOpenaiAuth": False,
                     "account": {{
@@ -2917,3 +2940,424 @@ def test_codex_canary_reuses_private_sqlite_cache_and_discards_on_failure(codex_
     entries = [json.loads(line) for line in codex_env["env_log"].read_text(encoding="utf-8").splitlines()]
     assert "codex-runtime-" in entries[-1]["sqlite_home"]
     assert not Path(entries[-1]["sqlite_home"]).exists()
+
+
+_STEP_TIMEOUT_RPC_ERROR = {"code": -32603, "message": "request timed out while contacting upstream"}
+_STEP_NETWORK_RPC_ERROR = _LIMITS_NETWORK_ERROR
+
+
+def _prepare_codex_step_env(
+    request, capsys, *, dual_org: bool = False, retries: int = 0, profile_updates: dict | None = None,
+    limits_updates: dict | None = None,
+):
+    env, home, plugin, (key_a, key_b), previous = _setup_verified_two_accounts("codex", request, capsys)
+    target = str(env["dir_b"].resolve())
+    profile = env["state"]["profiles"][target]
+    if dual_org:
+        profile["account"]["organizations"] = [{"id": "ws-beta"}, {"id": "ws-gamma"}]
+        acct = profile["account"]
+        auth = {"chatgpt_account_id": acct["account_id"], "organizations": acct["organizations"]}
+        token = _jwt({"https://api.openai.com/auth": auth})
+        (env["dir_b"] / "auth.json").write_text(json.dumps({"tokens": {"id_token": token}}), encoding="utf-8")
+    # Set week remaining to 82% on dir_b to match the incident baseline shape (82% / 60%).
+    profile["rate_limits"]["rateLimits"]["secondary"]["usedPercent"] = 18
+    profile["rate_limits"]["rateLimits"]["primary"]["usedPercent"] = 40
+    env["save_state"]()
+    seed_snap = run_refresh(home, plugins=[plugin], lock_checker=lambda: False)
+    old_b = next(a for c in seed_snap.channels if c.id == "codex" for a in c.accounts if a.account_key == key_b)
+    assert {g.period: g.remaining_pct for g in old_b.gauges} == {"5h": 60.0, "周": 82.0}
+
+    env["env_log"].unlink(missing_ok=True)
+    rpc_log = home / "step_rpc.log"
+    profile["rpc_log"] = str(rpc_log)
+    if profile_updates:
+        profile.update(profile_updates)
+    if limits_updates:
+        profile["rate_limits"].update(limits_updates)
+    env["save_state"]()
+    update_daemon_config(home, provider_timeouts={"codex": 5}, provider_retries={"codex": retries})
+    stats: dict[str, str] = {}
+    snap = run_refresh(
+        home, plugins=[plugin], lock_checker=lambda: False,
+        retry_delay_sec=0.0, sleep_fn=lambda _: None, stats_out=stats,
+    )
+    entries = [json.loads(line) for line in env["env_log"].read_text(encoding="utf-8").splitlines()]
+    spawns = sum(e["codex_home"] == target for e in entries)
+    accounts = {a.account_key: a for c in snap.channels if c.id == "codex" for a in c.accounts}
+    assert accounts[key_a].status == "ok"
+    calls = rpc_log.read_text(encoding="utf-8").splitlines() if rpc_log.exists() else []
+    members, reg_err = read_local_members(home, "codex")
+    assert not reg_err
+    member_b = next(m for m in members if m["account_key"] == key_b)
+    return env, accounts[key_b], old_b, member_b, calls, spawns, stats
+
+
+@pytest.mark.parametrize("stage", ["pre", "post", "limits"])
+@pytest.mark.parametrize("rpc_error", [_STEP_TIMEOUT_RPC_ERROR, _STEP_NETWORK_RPC_ERROR], ids=["timeout", "network"])
+def test_codex_step_transient_rpc_recovers_in_same_session(request, capsys, stage, rpc_error):
+    """Single transient timeout/network RPC error on pre/post/limits retries once in-session and recovers."""
+    if stage == "pre":
+        prof_upd = {"pre_rpc_error_once": rpc_error}
+        lim_upd = None
+        expected_calls = ["account/read", "account/read", _LIMITS_READ, "account/read"]
+    elif stage == "post":
+        prof_upd = {"post_rpc_error_once": rpc_error}
+        lim_upd = None
+        expected_calls = ["account/read", _LIMITS_READ, "account/read", "account/read"]
+    else:
+        prof_upd = None
+        lim_upd = {"rpc_error_once": rpc_error}
+        expected_calls = ["account/read", _LIMITS_READ, _LIMITS_READ, "account/read"]
+
+    _env, acc, old, member, calls, spawns, _stats = _prepare_codex_step_env(
+        request, capsys, retries=1, profile_updates=prof_upd, limits_updates=lim_upd,
+    )
+    assert (acc.status, acc.error_code, acc.identity_verified) == ("ok", None, True)
+    assert acc.claim_digest == old.claim_digest
+    assert {g.period: g.remaining_pct for g in acc.gauges} == {"5h": 60.0, "周": 82.0}
+    assert member["state"] == "active" and member["identity_verified"] is True
+    assert spawns == 1
+    assert calls == expected_calls
+
+
+@pytest.mark.parametrize("stage", ["init", "pre", "post", "limits"])
+@pytest.mark.parametrize(
+    ("rpc_error", "expected_code", "expect_batch_retry"),
+    [
+        (_STEP_TIMEOUT_RPC_ERROR, "timeout", True),
+        (_STEP_NETWORK_RPC_ERROR, "network", False),
+    ],
+    ids=["timeout", "network"],
+)
+def test_codex_single_org_persistent_rpc_error_classifies_and_keeps_stale(
+    request, capsys, stage, rpc_error, expected_code, expect_batch_retry,
+):
+    """Persistent timeout/network RPC error at any phase keeps single-org 82%/60% stale; timeout batch-retries."""
+    if stage == "init":
+        prof_upd = {"init_rpc_error": rpc_error}
+        lim_upd = None
+        per_spawn_calls = []
+    elif stage == "pre":
+        prof_upd = {"pre_rpc_error": rpc_error}
+        lim_upd = None
+        per_spawn_calls = ["account/read", "account/read"]
+    elif stage == "post":
+        prof_upd = {"post_rpc_error": rpc_error}
+        lim_upd = None
+        per_spawn_calls = ["account/read", _LIMITS_READ, "account/read", "account/read"]
+    else:
+        prof_upd = None
+        lim_upd = {"rpc_error": rpc_error}
+        per_spawn_calls = ["account/read", _LIMITS_READ, _LIMITS_READ, "account/read"]
+
+    _env, acc, old, member, calls, spawns, stats = _prepare_codex_step_env(
+        request, capsys, retries=1, profile_updates=prof_upd, limits_updates=lim_upd,
+    )
+    assert (acc.status, acc.error_code, acc.identity_verified) == ("stale", expected_code, True)
+    assert acc.claim_digest == old.claim_digest
+    assert {g.period: g.remaining_pct for g in acc.gauges} == {"5h": 60.0, "周": 82.0}
+    assert (acc.gauges, acc.updated_at) == (old.gauges, old.updated_at)
+    assert member["state"] == "active" and member["identity_verified"] is True
+    expected_spawns = 2 if expect_batch_retry else 1
+    assert spawns == expected_spawns
+    assert calls == per_spawn_calls * expected_spawns
+    if expect_batch_retry:
+        assert stats["codex"].startswith("codex=timeout(") and "retry=1" in stats["codex"]
+    else:
+        assert not stats["codex"].startswith("codex=timeout(")
+
+
+@pytest.mark.parametrize(
+    ("prof_upd", "expected_status", "expected_code", "expected_calls"),
+    [
+        ({"pre_rpc_error": {"code": -32603, "message": "401 Unauthorized"}}, "auth_required", "auth_blocked", ["account/read"]),
+        ({"pre_rpc_error": {"code": -32603, "message": "invalid_grant"}}, "auth_required", "auth_blocked", ["account/read"]),
+        ({"pre_rpc_error": {"code": -32601, "message": "Method not found"}}, "unknown", "source_unavailable", ["account/read"]),
+        ({"pre_rpc_error": "injected-unavailable"}, "unknown", "source_unavailable", ["account/read"]),
+        ({"pre_exit": True}, "unknown", "source_unavailable", ["account/read"]),
+    ],
+    ids=["401", "invalid_grant", "method_not_found", "unknown_msg", "exit_eof"],
+)
+def test_codex_pre_read_hard_failures_stay_non_transient_and_clear_old(
+    request, capsys, prof_upd, expected_status, expected_code, expected_calls,
+):
+    """Auth errors, protocol errors, unknown messages, and EOF on pre account/read must clear old readings."""
+    _env, acc, _old, member, calls, spawns, _stats = _prepare_codex_step_env(
+        request, capsys, retries=1, profile_updates=prof_upd,
+    )
+    assert (acc.status, acc.error_code, acc.identity_verified) == (expected_status, expected_code, False)
+    assert acc.gauges == [] and acc.updated_at is None and acc.claim_digest is None
+    assert member["identity_verified"] is False
+    assert spawns == 1
+    assert calls == expected_calls
+
+
+@pytest.mark.parametrize("stage", ["init", "pre", "post"])
+@pytest.mark.parametrize(
+    ("rpc_error", "expected_status", "expected_code"),
+    [
+        (_STEP_TIMEOUT_RPC_ERROR, "timeout", "timeout"),
+        (_STEP_NETWORK_RPC_ERROR, "unknown", "network"),
+    ],
+    ids=["timeout", "network"],
+)
+def test_codex_dual_org_unconfirmed_transient_error_fails_closed(
+    request, capsys, stage, rpc_error, expected_status, expected_code,
+):
+    """Dual-org accounts must fail closed when init/pre/post fails even if active_org stayed ws-beta."""
+    from ai_quota_daemon.account_identity import directory_view
+
+    key = f"{stage}_rpc_error"
+    env, acc, old, member, _calls, _spawns, _stats = _prepare_codex_step_env(
+        request, capsys, dual_org=True, retries=0, profile_updates={key: rpc_error},
+    )
+    assert directory_view("codex", env["dir_b"]).ambiguous is True
+    assert directory_view("codex", env["dir_a"]).ambiguous is False
+    assert old.org_id == "ws-beta"
+    assert (acc.status, acc.error_code, acc.identity_verified) == (expected_status, expected_code, False)
+    assert acc.gauges == [] and acc.updated_at is None and acc.claim_digest is None
+    assert member["state"] == "unknown" and member["identity_verified"] is False
+
+
+@pytest.mark.parametrize(
+    ("rpc_error", "expected_code"),
+    [(_STEP_TIMEOUT_RPC_ERROR, "timeout"), (_STEP_NETWORK_RPC_ERROR, "network")],
+    ids=["timeout", "network"],
+)
+def test_codex_dual_org_limits_only_failure_keeps_stale_when_pre_post_confirm(
+    request, capsys, rpc_error, expected_code,
+):
+    """Dual-org accounts keep stale when both pre and post confirm ws-beta and only rateLimits/read fails."""
+    from ai_quota_daemon.account_identity import directory_view
+
+    env, acc, old, member, calls, _spawns, _stats = _prepare_codex_step_env(
+        request, capsys, dual_org=True, retries=0, limits_updates={"rpc_error": rpc_error},
+    )
+    assert directory_view("codex", env["dir_b"]).ambiguous is True
+    assert (acc.status, acc.error_code, acc.identity_verified) == ("stale", expected_code, True)
+    assert acc.claim_digest == old.claim_digest and acc.gauges == old.gauges
+    assert member["state"] == "active" and member["identity_verified"] is True
+    assert calls == ["account/read", _LIMITS_READ, _LIMITS_READ, "account/read"]
+
+
+@pytest.mark.parametrize(
+    ("canary_err", "expected_code"),
+    [
+        (_STEP_TIMEOUT_RPC_ERROR, "timeout"),
+        (_STEP_NETWORK_RPC_ERROR, "network"),
+        ({"code": -32603, "message": "canary-broken"}, "source_unavailable"),
+    ],
+    ids=["timeout", "network", "unknown"],
+)
+def test_codex_canary_classifies_init_rpc_errors(codex_env, canary_err, expected_code):
+    codex_env["state"]["canary"] = {"init_rpc_error": canary_err}
+    codex_env["save_state"]()
+    assert CodexProvider.account_adapter.check_isolation_canary(15.0, home=codex_env["home"]) == (
+        False, expected_code,
+    )
+
+
+def test_codex_directory_view_marks_conflicting_identities_ambiguous(tmp_path):
+    from ai_quota_daemon.account_identity import directory_view
+
+    single = tmp_path / "single"
+    single.mkdir()
+    tok_single = _jwt({"https://api.openai.com/auth": {
+        "chatgpt_account_id": "acct-1",
+        "organizations": [{"id": "ws-only"}],
+    }})
+    (single / "auth.json").write_text(json.dumps({"tokens": {"id_token": tok_single}}), encoding="utf-8")
+    assert directory_view("codex", single).ambiguous is False
+
+    conflict = tmp_path / "conflict"
+    conflict.mkdir()
+    tok_a = _jwt({"email": "a" + "@example.test", "https://api.openai.com/auth": {"chatgpt_account_id": "acct-1"}})
+    tok_b = _jwt({"email": "b" + "@example.test", "https://api.openai.com/auth": {"chatgpt_account_id": "acct-2"}})
+    (conflict / "auth.json").write_text(
+        json.dumps({"tokens": {"id_token": tok_a, "access_token": tok_b}}), encoding="utf-8",
+    )
+    assert directory_view("codex", conflict).ambiguous is True
+
+
+@pytest.mark.parametrize(
+    ("rpc_error", "expected_status", "expected_code"),
+    [
+        ({"code": -32603, "message": "request failed: invalid_token"}, "auth_required", "auth_blocked"),
+        ({"code": -32603, "message": "request failed: refresh token has expired"}, "auth_required", "auth_blocked"),
+        ({"code": -32603, "message": "failed to resolve active workspace"}, "unknown", "source_unavailable"),
+        ({"code": -32603, "message": "deadline not configured"}, "unknown", "source_unavailable"),
+    ],
+    ids=["invalid_token", "refresh_token_expired", "resolve_workspace", "deadline_not_configured"],
+)
+def test_codex_pre_read_tightened_rpc_classification_clears_old(
+    request, capsys, rpc_error, expected_status, expected_code,
+):
+    """Explicit token errors and non-transport resolve/deadline messages must never keep stale quota."""
+    _env, acc, _old, member, calls, spawns, _stats = _prepare_codex_step_env(
+        request, capsys, retries=1, profile_updates={"pre_rpc_error": rpc_error},
+    )
+    assert (acc.status, acc.error_code, acc.identity_verified) == (expected_status, expected_code, False)
+    assert acc.gauges == [] and acc.updated_at is None and acc.claim_digest is None
+    assert member["identity_verified"] is False
+    assert spawns == 1
+    assert calls == ["account/read"]
+
+
+def test_codex_step_rpc_classifier_preserves_valid_transport_wording():
+    from ai_quota_daemon.providers.codex import _classify_step_rpc_error
+
+    assert _classify_step_rpc_error({"code": -32603, "message": "could not resolve host: chatgpt.com"}) == "network"
+    assert _classify_step_rpc_error({"code": -32603, "message": "context deadline exceeded"}) == "timeout"
+    assert _classify_step_rpc_error({"code": -32603, "message": "deadline not configured"}) == "source_unavailable"
+    assert _classify_step_rpc_error({"code": -32603, "message": "failed to resolve active workspace"}) == "source_unavailable"
+    assert _classify_step_rpc_error({"code": -32603, "message": "request failed: invalid_token"}) == "auth_blocked"
+    assert _classify_step_rpc_error({"code": -32603, "message": "request failed: refresh token has expired"}) == "auth_blocked"
+
+
+@pytest.mark.parametrize(
+    ("rpc_error", "retries", "expected_status", "expected_code", "expected_spawns"),
+    [
+        (_STEP_NETWORK_RPC_ERROR, 0, "unknown", "network", 1),
+        (_STEP_TIMEOUT_RPC_ERROR, 1, "timeout", "timeout", 2),
+    ],
+    ids=["network", "timeout"],
+)
+def test_codex_dual_org_without_org_id_evidence_fails_closed(
+    codex_env, capsys, rpc_error, retries, expected_status, expected_code, expected_spawns,
+):
+    """Dual-org directories must not emit live_identity_confirmed or keep stale when org_id is absent."""
+    from ai_quota_daemon.account_identity import directory_view
+
+    _seed_codex_auth_files(codex_env)
+    home = codex_env["home"]
+    plugin = CodexProvider()
+    target = str(codex_env["dir_b"].resolve())
+    profile = codex_env["state"]["profiles"][target]
+    profile["account"].pop("account_id", None)
+    profile["account"].pop("org_id", None)
+    profile["account"]["org_name"] = "Beta"
+    profile["account"]["organizations"] = [{"id": "ws-beta"}, {"id": "ws-gamma"}]
+    profile["rate_limits"].pop("account_id", None)
+    profile["rate_limits"].pop("org_id", None)
+    profile["rate_limits"]["rateLimits"]["secondary"]["usedPercent"] = 18
+    profile["rate_limits"]["rateLimits"]["primary"]["usedPercent"] = 40
+    auth = {"chatgpt_account_id": "acct-id-beta-22222222", "organizations": profile["account"]["organizations"]}
+    token = _jwt({"https://api.openai.com/auth": auth})
+    (codex_env["dir_b"] / "auth.json").write_text(json.dumps({"tokens": {"id_token": token}}), encoding="utf-8")
+    codex_env["save_state"]()
+
+    _key_a, key_b = _register_ab(codex_env, capsys)
+    seed_snap = run_refresh(home, plugins=[plugin], lock_checker=lambda: False)
+    old_b = next(a for c in seed_snap.channels if c.id == "codex" for a in c.accounts if a.account_key == key_b)
+    assert old_b.org_id is None and old_b.identity_verified is True
+    assert {g.period: g.remaining_pct for g in old_b.gauges} == {"5h": 60.0, "周": 82.0}
+    assert directory_view("codex", codex_env["dir_b"]).ambiguous is True
+
+    # Simulate switching workspace name without returning any org_id/accountId from app-server.
+    codex_env["env_log"].unlink(missing_ok=True)
+    rpc_log = home / "dual_no_org_rpc.log"
+    profile["rpc_log"] = str(rpc_log)
+    profile["account"]["org_name"] = "Gamma"
+    profile["rate_limits"]["rpc_error"] = rpc_error
+    codex_env["save_state"]()
+
+    adapter_res = plugin.account_adapter.fetch_account(
+        {"locator": {"kind": "codex_home", "path": target}, "claim_digest": old_b.claim_digest},
+        home,
+        5.0,
+    )
+    assert adapter_res.get("live_identity_confirmed") is not True
+    assert adapter_res == {"consistent_identity": False, "error_code": expected_code}
+
+    codex_env["env_log"].unlink(missing_ok=True)
+    rpc_log.unlink(missing_ok=True)
+    update_daemon_config(home, provider_timeouts={"codex": 5}, provider_retries={"codex": retries})
+    snap = run_refresh(
+        home, plugins=[plugin], lock_checker=lambda: False,
+        retry_delay_sec=0.0, sleep_fn=lambda _: None,
+    )
+    entries = [json.loads(line) for line in codex_env["env_log"].read_text(encoding="utf-8").splitlines()]
+    assert sum(e["codex_home"] == target for e in entries) == expected_spawns
+    assert rpc_log.read_text(encoding="utf-8").splitlines() == [
+        "account/read", _LIMITS_READ, _LIMITS_READ, "account/read",
+    ] * expected_spawns
+    acc_b = next(a for c in snap.channels if c.id == "codex" for a in c.accounts if a.account_key == key_b)
+    assert (acc_b.status, acc_b.error_code, acc_b.identity_verified) == (expected_status, expected_code, False)
+    assert acc_b.gauges == [] and acc_b.updated_at is None and acc_b.claim_digest is None
+    members, reg_err = read_local_members(home, "codex")
+    assert not reg_err
+    member_b = next(m for m in members if m["account_key"] == key_b)
+    assert member_b["state"] == "unknown" and member_b["identity_verified"] is False
+
+
+def test_codex_dual_org_limits_invalid_refresh_token_clears_without_confirm(request, capsys):
+    """Dual-org same-org rateLimits/read returning invalid refresh token must block auth without retry or confirm."""
+    from ai_quota_daemon.account_identity import directory_view
+
+    err = {"code": -32603, "message": "invalid refresh token"}
+    env, acc, old, member, calls, spawns, _stats = _prepare_codex_step_env(
+        request, capsys, dual_org=True, retries=0, limits_updates={"rpc_error": err},
+    )
+    assert directory_view("codex", env["dir_b"]).ambiguous is True
+    assert old.org_id == "ws-beta"
+    assert (acc.status, acc.error_code, acc.identity_verified) == ("auth_required", "auth_blocked", False)
+    assert acc.gauges == [] and acc.updated_at is None and acc.claim_digest is None
+    assert member["state"] == "auth_blocked" and member["identity_verified"] is False
+    assert spawns == 1
+    assert calls == ["account/read", _LIMITS_READ]
+
+    adapter_res = CodexProvider.account_adapter.fetch_account(
+        {"locator": {"kind": "codex_home", "path": str(env["dir_b"].resolve())}, "claim_digest": old.claim_digest},
+        env["home"],
+        5.0,
+    )
+    assert adapter_res.get("live_identity_confirmed") is not True
+    assert adapter_res == {"consistent_identity": False, "error_code": "auth_blocked"}
+    snap_raw = snapshot_path(env["home"]).read_text(encoding="utf-8")
+    assert "live_identity_confirmed" not in snap_raw
+
+
+@pytest.mark.parametrize(
+    ("message", "expected_status", "expected_code", "expected_verified", "expected_spawns", "expected_calls"),
+    [
+        ("invalid refresh token: network error", "auth_required", "auth_blocked", False, 1, ["account/read"]),
+        ("request failed: invalid refresh token", "auth_required", "auth_blocked", False, 1, ["account/read"]),
+        ("refresh token has expired: network timeout", "auth_required", "auth_blocked", False, 1, ["account/read"]),
+        ("refresh token request deadline expired", "stale", "timeout", True, 2, ["account/read"] * 4),
+        ("refresh token: TLS certificate expired", "stale", "network", True, 1, ["account/read"] * 2),
+    ],
+    ids=[
+        "invalid_refresh_token_network",
+        "request_failed_invalid_refresh_token",
+        "refresh_token_expired_network_timeout",
+        "refresh_token_request_deadline_expired",
+        "refresh_token_tls_certificate_expired",
+    ],
+)
+def test_codex_pre_read_auth_vs_transport_token_phrases(
+    request, capsys, message, expected_status, expected_code, expected_verified, expected_spawns, expected_calls,
+):
+    """Auth token modifiers must not bridge across unrelated deadline/TLS phrases."""
+    env, acc, old, member, calls, spawns, stats = _prepare_codex_step_env(
+        request,
+        capsys,
+        retries=1,
+        profile_updates={"pre_rpc_error": {"code": -32603, "message": message}},
+    )
+    disk = load_snapshot(env["home"])
+    saved = next(a for c in disk.channels if c.id == "codex" for a in c.accounts if a.account_key == old.account_key)
+    for row in (acc, saved):
+        assert (row.status, row.error_code, row.identity_verified) == (expected_status, expected_code, expected_verified)
+        if expected_verified:
+            assert row.claim_digest == old.claim_digest
+            assert {g.period: g.remaining_pct for g in row.gauges} == {"5h": 60.0, "周": 82.0}
+        else:
+            assert row.gauges == [] and row.updated_at is None and row.claim_digest is None
+    assert member["identity_verified"] is expected_verified
+    assert member["state"] == ("active" if expected_verified else "auth_blocked")
+    assert spawns == expected_spawns
+    assert calls == expected_calls
+    if expected_code == "timeout":
+        assert stats["codex"].startswith("codex=timeout(") and "retry=1" in stats["codex"]
+    else:
+        assert not stats["codex"].startswith("codex=timeout(")

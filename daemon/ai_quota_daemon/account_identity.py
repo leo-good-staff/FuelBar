@@ -96,6 +96,7 @@ class DirectoryView(NamedTuple):
     meta: dict[str, str | None]
     candidates: set[str]
     raw_values: tuple[str, ...]
+    ambiguous: bool = False
 
 
 def decode_jwt_payload(token: Any) -> dict[str, Any] | None:
@@ -288,8 +289,10 @@ def _codex_view(directory: Path, extra_org_ids: tuple[str, ...]) -> DirectoryVie
         {make_claim_digest("codex", aid, oid) for aid in candidate_ids for oid in org_ids}
         if candidate_ids else set()
     )
-    if len(declared_ids) > 1 or len(user_ids) > 1 or len(subjects) > 1 or len(emails) > 1:
-        return DirectoryView(meta, candidates, raw_values)
+    has_conflict = len(declared_ids) > 1 or len(user_ids) > 1 or len(subjects) > 1 or len(emails) > 1
+    ambiguous = len({o for o in org_ids if o is not None}) > 1 or has_conflict
+    if has_conflict:
+        return DirectoryView(meta, candidates, raw_values, ambiguous=True)
     for payload in payloads:
         if meta["email"] is None:
             profile = payload.get("https://api.openai.com/profile")
@@ -303,7 +306,7 @@ def _codex_view(directory: Path, extra_org_ids: tuple[str, ...]) -> DirectoryVie
             meta["org_name"] = _org_title(payload, raw_values)
         if all(meta.values()):
             break
-    return DirectoryView(meta, candidates, raw_values)
+    return DirectoryView(meta, candidates, raw_values, ambiguous=ambiguous)
 
 
 def _antigravity_token_files(directory: Path) -> list[Path]:

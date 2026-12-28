@@ -8,6 +8,7 @@ from dataclasses import dataclass
 import json
 from pathlib import Path
 import random
+import re
 import signal
 import sys
 import threading
@@ -41,6 +42,47 @@ from .store import (
 )
 
 DEFAULT_RETRY_DELAY_SEC = 3.0
+_LOG_ENUM_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
+_RESERVED_ACCOUNT_PREFIXES = ("acc_", "aoa_")
+
+
+def _safe_log_channel_id(value: object) -> str:
+    if not isinstance(value, str) or not _LOG_ENUM_RE.fullmatch(value):
+        return "unknown"
+    if value.casefold().startswith(_RESERVED_ACCOUNT_PREFIXES):
+        return "unknown"
+    return value
+
+
+def _safe_log_status(value: object) -> str:
+    if isinstance(value, str) and value in VALID_STATUSES and _LOG_ENUM_RE.fullmatch(value):
+        return value
+    return "unknown"
+
+
+def _safe_log_error(value: object) -> str:
+    if value is None:
+        return "none"
+    if isinstance(value, str) and value in VALID_ERROR_CODES and _LOG_ENUM_RE.fullmatch(value):
+        return value
+    return "unknown"
+
+
+def _degraded_summary(snap: SnapshotV2, due_plugins: Sequence[ProviderPlugin]) -> str:
+    due_cids = {cid for p in due_plugins for cid in p.channel_ids}
+    items: set[str] = set()
+    for ch in snap.channels:
+        if ch.id not in due_cids:
+            continue
+        cid = _safe_log_channel_id(ch.id)
+        if ch.status != "ok":
+            items.add(f"{cid}:{_safe_log_status(ch.status)}/{_safe_log_error(ch.error_code)}")
+        for acc in ch.accounts or ():
+            if acc.status != "ok":
+                items.add(f"{cid}:{_safe_log_status(acc.status)}/{_safe_log_error(acc.error_code)}")
+    if not items:
+        return ""
+    return " degraded=[" + ", ".join(sorted(items)) + "]"
 
 
 @dataclass(frozen=True)
@@ -528,9 +570,10 @@ def run_daemon(
                             state.schedule(after, rng)
                     ok_cnt = sum(1 for ch in snap.channels if ch.status == "ok")
                     timing = ", ".join(stats[key] for key in sorted(stats))
+                    degraded = _degraded_summary(snap, due_plugins)
                     append_daemon_log(
                         f"poll complete: providers={[p.provider_id for p in due_plugins]} "
-                        f"ok={ok_cnt} timing=[{timing}]", home,
+                        f"ok={ok_cnt} timing=[{timing}]{degraded}", home,
                     )
             if once:
                 break

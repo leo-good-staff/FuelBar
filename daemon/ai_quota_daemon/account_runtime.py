@@ -1134,7 +1134,13 @@ class AccountBatch:
         if iso_ok is True and not conflict_seen and transient:
             snapshot = load_snapshot(self.home)
             for key, err in transient.items():
-                stale = self._stale_accounts(plugin, member_by_key[key], snapshot, err)
+                stale = self._stale_accounts(
+                    plugin,
+                    member_by_key[key],
+                    snapshot,
+                    err,
+                    live_identity_confirmed=raw_outcomes[key].get("live_identity_confirmed") is True,
+                )
                 if stale:
                     final_readings[key] = {"stale_by_channel": stale}
                     del state_updates[key]
@@ -1163,6 +1169,7 @@ class AccountBatch:
 
     def _stale_accounts(
         self, plugin, member: dict[str, Any], snapshot: SnapshotV2 | None, error: str,
+        *, live_identity_confirmed: bool = False,
     ) -> dict[str, AccountQuota]:
         claim = member.get("claim_digest")
         if (member.get("state") != "active" or member.get("identity_verified") is not True
@@ -1171,7 +1178,10 @@ class AccountBatch:
         directory = resolve_locator_path(member["locator"], self.home)
         if directory is None or not directory.is_dir():
             return {}
-        if claim not in directory_view(plugin.provider_id, directory).candidates:
+        view = directory_view(plugin.provider_id, directory)
+        if claim not in view.candidates:
+            return {}
+        if view.ambiguous and not live_identity_confirmed:
             return {}
 
         current = public_member(member)

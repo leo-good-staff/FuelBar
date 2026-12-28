@@ -23,6 +23,7 @@ from typing import Any
 import urllib.error
 import urllib.request
 
+from ..account_identity import directory_view
 from ..account_registry import (
     fingerprint,
     is_forbidden_ao_path,
@@ -303,6 +304,10 @@ class _AppServerSession:
             {"clientInfo": {"name": "ai-quota-daemon", "version": "1.0.0"}},
         )
         if err:
+            if err == "source_unavailable" and self.last_rpc_error is not None:
+                return _classify_step_rpc_error(
+                    self.last_rpc_error, default_non_protocol="source_unavailable"
+                )
             return err
         if codex_home is not None and res is not None and "codexHome" in res:
             try:
@@ -503,19 +508,78 @@ def _parse_app_server_gauges(result: dict[str, Any]) -> list[GaugeWindow]:
     return sort_and_dedupe_gauges(list(chosen.values()), "codex")
 
 
-def _classify_rate_limits_rpc_error(rpc_error: dict[str, Any] | None) -> str:
+_RPC_PROTOCOL_ERROR_CODES = frozenset((-32700, -32600, -32601, -32602))
+_RPC_AUTH_ERROR_RE = re.compile(
+    r"\b(401|403)\b|unauthorized|unauthenticated|invalid_grant|"
+    r"(?:invalid|expired|revoked)[_ -]+(?:access[_ -]+|refresh[_ -]+|id[_ -]+)?token\b|"
+    r"\b(?:access[_ -]+|refresh[_ -]+|id[_ -]+)?token"
+    r"(?:[_ -]+(?:expired|revoked|invalid)|\s+(?:is\s+|has\s+|was\s+)?(?:expired|revoked|invalid))\b|"
+    r"auth[_ -]?required|sign[_ -]?in required|forbidden|re-?authenticate|login required|"
+    r"session[_ -]?expired"
+)
+_RPC_TIMEOUT_ERROR_RE = re.compile(
+    r"timed?\s*out|timeout|deadline\s+(?:exceeded|reached|expired)|\b(408|504)\b"
+)
+_RPC_NETWORK_ERROR_RE = re.compile(
+    r"network|connect|connection|dns|resolve\s+(?:host|hostname|address|domain|dns)|"
+    r"socket|tls|ssl|handshake|"
+    r"reset by peer|broken pipe|unexpected eof|eof while parsing|"
+    r"error sending request|transport|unreachable|"
+    r"temporarily unavailable|service unavailable|bad gateway|gateway|"
+    r"rate limit|too many requests|\b(429|500|502|503)\b"
+)
+
+
+def _classify_step_rpc_error(
+    rpc_error: dict[str, Any] | None,
+    *,
+    default_non_protocol: str = "source_unavailable",
+) -> str:
     if rpc_error is None:
         return "source_unavailable"
     code = rpc_error.get("code")
-    if not isinstance(code, bool) and code in (-32700, -32600, -32601, -32602):
+    if not isinstance(code, bool) and code in _RPC_PROTOCOL_ERROR_CODES:
         return "source_unavailable"
     msg = str(rpc_error.get("message") or "").lower()
-    if re.search(
-        r"\b(401|403)\b|unauthorized|unauthenticated|invalid_grant|token[_ -]?expired|"
-        r"auth[_ -]?required|sign[_ -]?in required|forbidden", msg,
-    ):
+    if _RPC_AUTH_ERROR_RE.search(msg):
         return "auth_blocked"
-    return "network"
+    if _RPC_TIMEOUT_ERROR_RE.search(msg):
+        return "timeout"
+    if _RPC_NETWORK_ERROR_RE.search(msg):
+        return "network"
+    return default_non_protocol
+
+
+def _classify_rate_limits_rpc_error(rpc_error: dict[str, Any] | None) -> str:
+    return _classify_step_rpc_error(rpc_error, default_non_protocol="network")
+
+
+def _call_with_retry(
+    session: _AppServerSession,
+    method: str,
+    params: dict[str, Any] | None = None,
+    *,
+    default_non_protocol: str = "source_unavailable",
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Call an app-server RPC method, retrying once in-session on transient RPC errors."""
+    for attempt in range(2):
+        res, err = session.call(method, params)
+        if err is None and res is not None:
+            return res, None
+        has_rpc_err = err == "source_unavailable" and session.last_rpc_error is not None
+        step_err = (
+            _classify_step_rpc_error(
+                session.last_rpc_error, default_non_protocol=default_non_protocol
+            )
+            if has_rpc_err
+            else (err or "source_unavailable")
+        )
+        if step_err not in ("network", "timeout") or not has_rpc_err:
+            return None, step_err
+        if attempt == 1 or session.deadline - time.monotonic() < 2.0:
+            return None, step_err
+        time.sleep(min(0.5, max(0.05, session.deadline - time.monotonic() - 1.5)))
+    return None, "source_unavailable"
 
 
 def _probe_codex_home(
@@ -532,7 +596,9 @@ def _probe_codex_home(
         if init_err:
             return {"consistent_identity": False, "error_code": init_err}
 
-        pre_res, err = session.call("account/read", {})
+        pre_res, err = _call_with_retry(
+            session, "account/read", {}, default_non_protocol="source_unavailable"
+        )
         if err or pre_res is None:
             return {"consistent_identity": False, "error_code": err or "source_unavailable"}
         signed_in, pre_id, id_err = _extract_account_read_identity(pre_res, codex_home)
@@ -542,22 +608,23 @@ def _probe_codex_home(
         claim_digest = make_claim_digest("codex", pre_id["account_id"], raw_org)
         claim_changed = expected_claim is not None and expected_claim != claim_digest
 
-        def failure(code: str) -> dict[str, Any]:
+        def failure(code: str, *, live_identity_confirmed: bool = False) -> dict[str, Any]:
             # A token can list both organizations. Never reuse the old one's quota after a switch.
             if claim_changed:
                 return {"consistent_identity": False, "error_code": "identity_unknown", "_cache_error": code}
-            return {"consistent_identity": False, "error_code": code}
+            out: dict[str, Any] = {"consistent_identity": False, "error_code": code}
+            if live_identity_confirmed:
+                out["live_identity_confirmed"] = True
+            return out
 
-        for attempt in range(2):
-            rl_res, err = session.call("account/rateLimits/read", {})
-            if err is None and rl_res is not None:
-                break
-            rl_err = err if err in ("timeout", "parse") else _classify_rate_limits_rpc_error(session.last_rpc_error)
-            if rl_err != "network":
-                return failure(rl_err)
-            if attempt == 1 or session.deadline - time.monotonic() < 2.0:
-                break
-            time.sleep(min(0.5, max(0.05, session.deadline - time.monotonic() - 1.5)))
+        rl_res, rl_err = _call_with_retry(
+            session, "account/rateLimits/read", {}, default_non_protocol="network"
+        )
+        if rl_res is None:
+            if rl_err not in ("network", "timeout"):
+                return failure(rl_err or "source_unavailable")
+            if rl_err == "timeout" and session.last_rpc_error is None:
+                return failure("timeout")
 
         if rl_res is not None:
             rl_account_id, rl_has_org, rl_org, rl_org_conflict = _extract_rate_limits_identity(rl_res)
@@ -566,8 +633,10 @@ def _probe_codex_home(
             if rl_has_org and rl_org != pre_id["org_id"]:
                 return {"consistent_identity": False, "error_code": "identity_unknown"}
 
-        # A network failure can reuse old gauges only after the same identity check.
-        post_res, err = session.call("account/read", {})
+        # A transient rateLimits/read RPC failure can reuse old gauges only after the same identity check.
+        post_res, err = _call_with_retry(
+            session, "account/read", {}, default_non_protocol="source_unavailable"
+        )
         if err or post_res is None:
             return failure(err or "source_unavailable")
         post_signed_in, post_id, post_err = _extract_account_read_identity(post_res, codex_home)
@@ -576,7 +645,14 @@ def _probe_codex_home(
         if post_id["account_id"] != pre_id["account_id"] or post_id["org_id"] != pre_id["org_id"]:
             return {"consistent_identity": False, "error_code": "identity_unknown"}
         if rl_res is None:
-            return failure("network")
+            # Emit live_identity_confirmed only for ambiguous directories where both pre and post
+            # explicitly confirmed the same non-empty org_id (preserving single-org return dicts).
+            is_ambiguous = directory_view("codex", codex_home).ambiguous
+            has_live_org = bool(pre_id["org_id"])
+            return failure(
+                rl_err or "network",
+                live_identity_confirmed=is_ambiguous and has_live_org,
+            )
 
     gauges = _parse_app_server_gauges(rl_res)
     if claim_changed and not gauges:
@@ -707,7 +783,12 @@ class CodexAccountAdapter:
                     else:
                         res, call_err = session.call("account/read", {})
                         if call_err or res is None:
-                            err_code = call_err or "source_unavailable"
+                            if call_err == "source_unavailable" and session.last_rpc_error is not None:
+                                err_code = _classify_step_rpc_error(
+                                    session.last_rpc_error, default_non_protocol="source_unavailable"
+                                )
+                            else:
+                                err_code = call_err or "source_unavailable"
             if err_code is not None:
                 if canary_sqlite is not None and err_code in ("timeout", "source_unavailable"):
                     with suppress(OSError):
