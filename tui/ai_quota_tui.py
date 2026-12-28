@@ -10,6 +10,7 @@ from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 import fcntl
 import hashlib
+from itertools import groupby
 import json
 import os
 import plistlib
@@ -1205,13 +1206,7 @@ def _display_credits(value: str) -> str:
 
 
 def _account_mode_label(channel: ChannelQuota) -> str:
-    if channel.account_mode == "anonymous_single":
-        return _t("当前单号（匿名/未证多号）")
-    if channel.account_mode == "verified_multi":
-        return _t("逐号已证")
-    if channel.account_mode == "unverified_multi":
-        return _t("未证多号")
-    return ""
+    return _t("账号待校验") if channel.account_mode == "unverified_multi" else ""
 
 
 def read_view(cid: str) -> str | None:
@@ -2170,6 +2165,7 @@ def _reset_rich_style(style: str) -> str:
 def build_header_panel(
     widget: WidgetSnapshot,
     ao: AOSnapshot,
+    term_width: int = 108,
 ) -> Panel:
     dot_color = watchdog_style(ao.watchdog_state, ao.online)
     ts = header_timestamp(widget.generated_at or ao.generated_at)
@@ -2190,29 +2186,32 @@ def build_header_panel(
     right = Text()
     if ao.online:
         wd_label = {
-            "healthy": _t("WD 正常"),
-            "degraded": _t("WD 降级"),
-            "warning": _t("WD 告警"),
-            "busy": _t("WD 忙碌"),
-        }.get(ao.watchdog_state or "", "WD " + (ao.watchdog_state or _t("未知")))
+            "healthy": _t("守护正常"),
+            "degraded": _t("守护降级"),
+            "warning": _t("守护告警"),
+            "busy": _t("守护忙碌"),
+        }.get(ao.watchdog_state or "", _tf("守护 {0}", ao.watchdog_state or _t("未知")))
         right.append(wd_label, style=watchdog_style(ao.watchdog_state, True))
         if ao.health and ao.health.total_units > 0:
             u_ok = ao.health.online_units
             u_tot = ao.health.total_units
             u_style = "#33CC73" if u_ok == u_tot else "#F2A626"
             right.append(" | ", style="grey50")
-            right.append(_tf("桥接 {0}/{1} 在线", u_ok, u_tot), style=u_style)
+            right.append(_tf("服务 {0}/{1} 在线", u_ok, u_tot), style=u_style)
         else:
             right.append(" | ", style="grey50")
-            right.append(_t("桥接在线"), style="#33CC73")
+            right.append(_t("服务在线"), style="#33CC73")
 
     if ao.alerts:
-        right.append(" | " + _tf("告警: {0}", " · ".join(_display_alert(a) for a in ao.alerts[:2])), style="#F2A626")
+        alert = _tf("告警: {0}", " · ".join(_display_alert(a) for a in ao.alerts[:2]))
+        # Reserve the panel edges and a space between each pair of columns.
+        inline = left.cell_len + mid.cell_len + right.cell_len + cell_len(" | " + alert) <= term_width - 6
+        right.append((" | " if inline else "\n") + alert, style="#F2A626")
 
     grid = Table.grid(expand=True)
     grid.add_column(justify="left", no_wrap=True)
     grid.add_column(justify="center", no_wrap=True)
-    grid.add_column(justify="right", no_wrap=True)
+    grid.add_column(justify="right", overflow="fold")
     grid.add_row(left, mid, right)
 
     return Panel(
@@ -2257,29 +2256,18 @@ def _render_provider_card(
         title_line.append(_t(" (陈旧)"), style="bright_black")
     lines.append(_pad_card_line(title_line, inner_width, soft_indent))
 
-    mode_label = _account_mode_label(channel)
+    mode_label = "" if channel.badge else _account_mode_label(channel)
     if channel.account_label:
         account = _display_account(channel.account_label) if channel.selected_key else _t(channel.account_label)
         label = Text(account, style="cyan" if channel.selected_key else "yellow")
-        show_inline_mode = bool(channel.selected_key and mode_label)
-        if show_inline_mode and cell_len(label.plain) + 3 + cell_len(mode_label) <= inner_width:
+        if channel.selected_key and mode_label and cell_len(account) + 3 + cell_len(mode_label) <= inner_width:
             label.append(" · ", style="grey50")
-            label.append(mode_label, style="#33CC73" if channel.account_mode == "verified_multi" else "yellow")
-            lines.append(_pad_card_line(label, inner_width, soft_indent))
-        else:
-            label.truncate(inner_width, overflow="ellipsis")
-            lines.append(_pad_card_line(label, inner_width, soft_indent))
-            if show_inline_mode:
-                m_line = Text(mode_label, style="#33CC73" if channel.account_mode == "verified_multi" else "yellow")
-                m_line.truncate(inner_width, overflow="ellipsis")
-                lines.append(_pad_card_line(m_line, inner_width, soft_indent))
-    elif mode_label:
-        m_style = (
-            "#33CC73"
-            if channel.account_mode == "verified_multi"
-            else ("yellow" if channel.account_mode == "unverified_multi" else "grey62")
-        )
-        m_line = Text(mode_label, style=m_style)
+            label.append(mode_label, style="yellow")
+            mode_label = ""
+        label.truncate(inner_width, overflow="ellipsis")
+        lines.append(_pad_card_line(label, inner_width, soft_indent))
+    if mode_label:
+        m_line = Text(mode_label, style="yellow")
         m_line.truncate(inner_width, overflow="ellipsis")
         lines.append(_pad_card_line(m_line, inner_width, soft_indent))
 
@@ -2351,12 +2339,11 @@ def _render_ao_card(ao: AOSnapshot, bar_width: int, cell_width: int) -> Panel:
         wd_ok = ao.watchdog_state == "healthy"
         aligned = ao.codex_alignment == "aligned"
         if wd_ok and aligned:
-            status_text = Text(_t("WD正常 · Codex对齐"), style="#33CC73")
+            status_text = Text(_t("运行正常"), style="#33CC73")
         elif wd_ok:
-            align_note = ao.codex_alignment or _t("未知")
-            status_text = Text(_tf("WD正常 · Codex {0}", align_note), style="#F2A626")
+            status_text = Text(_t("守护正常 · 账号未同步"), style="#F2A626")
         else:
-            status_text = Text(_tf("WD异常 ({0})", ao.watchdog_state or '--'), style="#F56157")
+            status_text = Text(_tf("守护异常 ({0})", ao.watchdog_state or "--"), style="#F56157")
 
     alert_line = Text(_display_alert(ao.alerts[0]), style="#F2A626") if ao.alerts else Text("")
 
@@ -2443,20 +2430,19 @@ def _translate_candidate_pacing(p: PacingInfo | None) -> tuple[str, str]:
     if p is None:
         return ("--", "bright_black")
     if p.rho is not None:
-        ratio = f"ρ={p.rho:.2f}"
         if p.deficit_guard_disabled and (
             p.rho < 1.0 or p.state in {"deficit", "deficit_severe"}
         ):
-            return (_tf("{0} 免保护", ratio), "bright_black")
+            return (_t("免保护"), "bright_black")
         if p.state in {"surplus_urgent", "surplus"}:
             if p.boost_preview:
                 style = "bold #2DD4BF" if p.state == "surplus_urgent" else "#2DD4BF"
-                return (f"{ratio} ↑{p.boost_preview}", style)
-            return (_tf("{0} 盈余", ratio), "bright_black")
+                return (f"↑{p.boost_preview}", style)
+            return (_t("盈余"), "bright_black")
         if p.state in {"deficit_severe", "deficit"}:
             style = "#F56157" if p.state == "deficit_severe" else "#F2A626"
-            return (_tf("{0} ↓保护", ratio), style)
-        return (_tf("{0} 均衡", ratio), "bright_black")
+            return (_t("保护中"), style)
+        return (_t("均衡"), "bright_black")
     pct_s = f"{int(round(p.surplus_pct)):+d}%" if p.surplus_pct is not None else ""
     if p.state in {"surplus_urgent", "surplus"}:
         if p.boost_preview:
@@ -2469,21 +2455,35 @@ def _translate_candidate_pacing(p: PacingInfo | None) -> tuple[str, str]:
         return (f"{pct_s} {tag}".strip(), style)
     if p.state in {"deficit_severe", "deficit"}:
         style = "#F56157" if p.state == "deficit_severe" else "#F2A626"
-        return (_tf("{0} ↓保护", pct_s).strip(), style)
+        return (f"{pct_s} {_t('保护中')}".strip(), style)
     if p.surplus_pct is not None:
         return (_t("均衡"), "bright_black")
     return ("--", "bright_black")
 
 
+_SKIP_REASON_LABELS = {
+    "exhausted": "已耗尽",
+    "low_quota": "低余量",
+    "cooldown": "冷却中",
+    "auth_blocked": "需重登",
+    "unpaired": "未配对",
+    "disabled": "已停用",
+    "rebind_required": "需重绑",
+    "account_rebind_required": "需重绑",
+}
+
+
 def _translate_candidate_status(c: CandidateEntry) -> tuple[str, str]:
     if not c.eligible:
-        reason = public_text(c.skip_reason) or _t("不可用")
-        return (_tf("跳过:{0}", reason), "#F56157")
+        reason = public_text(c.skip_reason)
+        if reason in _SKIP_REASON_LABELS:
+            return (_t(_SKIP_REASON_LABELS[reason]), "#F56157")
+        return (_tf("不可用({0})", reason) if reason else _t("不可用"), "#F56157")
     if c.routing_effect == "unknown" or c.quota_state == "unknown":
         return (_t("未知"), "bright_black")
     if c.quota_state == "stale":
-        return (_t("正常(陈旧)"), "#F2A626")
-    return (_t("正常(实测)"), "#33CC73")
+        return (_t("缓存"), "#F2A626")
+    return (_t("就绪"), "#33CC73")
 
 
 PRIMARY_ROLES = ("worker", "researcher", "planner", "reviewer")
@@ -2525,9 +2525,17 @@ def _format_candidate_thinking(c: CandidateEntry) -> str:
     return "·".join(parts) if parts else "—"
 
 
+def _preview_label(entry: PreviewEntry) -> tuple[str, str, str]:
+    name = short_model_name(entry.model) or entry.model
+    if entry.account:
+        name += f" · {_display_account(entry.account)}"
+    pct = f"{entry.quota_pct:.0f}%" if entry.quota_pct is not None else "--"
+    return name, pct, quota_color(entry.quota_pct)
+
+
 def _build_tab1_content(ao: AOSnapshot, selected_role: str = "worker") -> Group:
     if not ao.online:
-        return Group(Text(_t("AO 桥接离线 (http://127.0.0.1:17786 不可达)，仅显示 本地快照。"), style="#F2A626"))
+        return Group(Text(_t("AO 服务离线 (http://127.0.0.1:17786 不可达)，仅显示本地余量。"), style="#F2A626"))
 
     role_line = Text()
     role_line.append(_t("角色池: "), style="bold grey78")
@@ -2542,7 +2550,7 @@ def _build_tab1_content(ao: AOSnapshot, selected_role: str = "worker") -> Group:
         else:
             role_line.append(label, style="grey62")
     if selected_role != "worker":
-        role_line.append(_t("   顶档池：生效配速加减权，不触发额外升档"), style="grey70")
+        role_line.append(_t("   旗舰模型池"), style="grey70")
 
     active_pool = ao.rotation_roles.get(selected_role)
     if active_pool is None and selected_role == "worker":
@@ -2557,20 +2565,19 @@ def _build_tab1_content(ao: AOSnapshot, selected_role: str = "worker") -> Group:
     has_acct = any(c.account for c in cands)
     next_items = (active_pool.preview if active_pool else [])[:5]
     next_line = Text()
-    next_line.append("Next 5: ", style="bold grey78")
+    next_line.append(_t("顺序预览: "), style="bold grey78")
     if not next_items:
         next_line.append(_t("暂无候选预览"), style="bright_black")
     else:
-        for idx, p in enumerate(next_items):
+        for idx, (label, run) in enumerate(groupby(next_items, key=_preview_label)):
             if idx > 0:
                 next_line.append("  →  ", style="grey50")
-            name = short_model_name(p.model) or p.model
-            if p.account:
-                name += f" · {_display_account(p.account)}"
-            pct = f"{p.quota_pct:.0f}%" if p.quota_pct is not None else "--"
-            style = "bold cyan" if idx == 0 else "white"
-            next_line.append(f"{p.step}. {name} ", style=style)
-            next_line.append(f"({pct})", style=quota_color(p.quota_pct))
+            name, pct, color = label
+            count = len(list(run))
+            next_line.append(f"{name} ", style="bold cyan" if idx == 0 else "white")
+            next_line.append(f"({pct})", style=color)
+            if count > 1:
+                next_line.append(f" ×{count}", style="bold cyan" if idx == 0 else "grey70")
 
     table = Table(
         box=box.SIMPLE_HEAD,
@@ -2631,13 +2638,13 @@ def _translate_channel_status(ch: BridgeChannel) -> tuple[str, str]:
 
 def _build_tab2_content(ao: AOSnapshot) -> Group:
     if not ao.online:
-        return Group(Text(_t("AO 桥接离线，无法读取切号桥接与指纹状态。"), style="#F2A626"))
+        return Group(Text(_t("AO 服务离线，无法读取连接与身份状态。"), style="#F2A626"))
 
     summary = Text()
     align_ok = ao.codex_alignment == "aligned"
-    summary.append(_t("Codex 对齐: "), style="bold grey78")
+    summary.append(_t("账号同步: "), style="bold grey78")
     summary.append(
-        ao.codex_alignment or _t("未知"),
+        _t("已同步") if align_ok else ao.codex_alignment or _t("未知"),
         style="#33CC73" if align_ok else "#F2A626",
     )
     if ao.codex_active_fp8:
@@ -2698,11 +2705,11 @@ def build_details_panel(ao: AOSnapshot, active_tab: int, selected_role: str = "w
     tabs = Text()
     role_lbl = role_display_name(selected_role)
     if active_tab == 1:
-        tabs.append(_tf(" [1. AO 轮转队列 & 候选池 · {0}] ", role_lbl), style="bold black on cyan")
-        tabs.append(_t("   2. 切号桥接与指纹状态 "), style="grey62")
+        tabs.append(_tf(" [1. AO 模型轮转 · {0}] ", role_lbl), style="bold black on cyan")
+        tabs.append(_t("   2. 连接与身份状态 "), style="grey62")
     else:
-        tabs.append(_t(" 1. AO 轮转队列 & 候选池 "), style="grey62")
-        tabs.append(_t("   [2. 切号桥接与指纹状态] "), style="bold black on cyan")
+        tabs.append(_t(" 1. AO 模型轮转 "), style="grey62")
+        tabs.append(_t("   [2. 连接与身份状态] "), style="bold black on cyan")
 
     content = _build_tab1_content(ao, selected_role=selected_role) if active_tab == 1 else _build_tab2_content(ao)
     return Panel(
@@ -3332,7 +3339,7 @@ def build_renderable(
     editable: bool = False,
 ) -> Group:
     items: list[Any] = [
-        build_header_panel(widget, ao),
+        build_header_panel(widget, ao, term_width),
         build_cards_grid(widget, ao, term_width=term_width),
     ]
     if not compact and ao.online:
@@ -3748,7 +3755,7 @@ class AccountPanel:
             ]
             credits = _display_credits(row.credits) if row.credits and not row_blocked else None
             row_state = row.badge or (
-                "隔离未证" if row_iso_blocked else ("逐号已证" if row.identity_verified else "未证")
+                "隔离未证" if row_iso_blocked else ("已就绪" if row.identity_verified else "待校验")
             )
             info = [_t(row_state), _t("陈旧") if row.stale else "", *quota, credits]
             table.add_row(Text(prefix + _display_account(row.label)), Text(row.key), Text("  ".join(filter(None, info))),

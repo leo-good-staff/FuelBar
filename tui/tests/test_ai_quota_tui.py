@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from io import StringIO
 import json
@@ -267,7 +268,9 @@ def test_rich_rendering_full_compact_tab1_tab2():
     for expected in (
         "AI 余量",
         "自动刷新: 开启",
-        "桥接 7/7 在线",
+        "守护正常",
+        "服务 7/7 在线",
+        "运行正常",
         "Codex",
         "Gemini",
         "Claude",
@@ -279,7 +282,7 @@ def test_rich_rendering_full_compact_tab1_tab2():
         "余 1,050 / 52,100 积分",
         "AO 路由",
         "qwen4-max",
-        "Next 5:",
+        "顺序预览:",
         "bailian/qwen4-max",
         "[r] 刷新快照",
     ):
@@ -298,7 +301,7 @@ def test_rich_rendering_full_compact_tab1_tab2():
         tui.build_renderable(widget, ao, compact=True, active_tab=1, term_width=108),
         width=108,
     )
-    assert "Next 5:" not in compact_out
+    assert "顺序预览:" not in compact_out and "Next 5:" not in compact_out
     assert "bailian/qwen4-max" not in compact_out
     assert "余 74,786 / 171,235 积分" in compact_out
 
@@ -348,7 +351,7 @@ def test_cli_once_smoke(tmp_path: Path):
 
     res_compact = subprocess.run([*cmd, "--compact"], capture_output=True, text=True, env={"HOME": str(tmp_path), "PATH": "/usr/bin:/bin", "COLUMNS": "108"})
     assert res_compact.returncode == 0
-    assert "Next 5:" not in res_compact.stdout
+    assert "顺序预览:" not in res_compact.stdout and "Next 5:" not in res_compact.stdout
 
 
 def test_no_sensitive_strings_in_tui_repo_files():
@@ -744,7 +747,7 @@ def test_tab1_pacing_column_parsing_and_rendering():
 
     assert tui._translate_candidate_pacing(ao.candidates[0].pacing) == ("+14% ↑升档(astra)", "bold #2DD4BF")
     assert tui._translate_candidate_pacing(ao.candidates[1].pacing) == ("+15% ↑升档(xhigh)", "#2DD4BF")
-    assert tui._translate_candidate_pacing(ao.candidates[2].pacing) == ("-62% ↓保护", "#F56157")
+    assert tui._translate_candidate_pacing(ao.candidates[2].pacing) == ("-62% 保护中", "#F56157")
     assert tui._translate_candidate_pacing(ao.candidates[3].pacing) == ("均衡", "bright_black")
     assert tui._translate_candidate_pacing(ao.candidates[4].pacing) == ("--", "bright_black")
 
@@ -752,7 +755,7 @@ def test_tab1_pacing_column_parsing_and_rendering():
     rendered = render_to_str(tui.build_renderable(widget, ao, compact=False, active_tab=1, term_width=120), width=120)
     assert "配速" in rendered
     assert "+14% ↑升档(astra)" in rendered
-    assert "-62% ↓保护" in rendered
+    assert "-62% 保护中" in rendered
     assert "均衡" in rendered
 
 
@@ -846,14 +849,14 @@ def test_runway_ratio_pacing_badges():
     assert ao.candidates[7].pacing.rho is not None and ao.candidates[7].pacing.rho == 0.0
 
     expected = [
-        ("ρ=0.57 免保护", "bright_black"),
-        ("ρ=1.65 ↑astra", "bold #2DD4BF"),
-        ("ρ=1.33 盈余", "bright_black"),
-        ("ρ=1.33 ↑xhigh", "#2DD4BF"),
-        ("ρ=0.41 ↓保护", "#F56157"),
-        ("ρ=0.57 ↓保护", "#F2A626"),
-        ("ρ=1.01 均衡", "bright_black"),
-        ("ρ=0.00 ↓保护", "#F56157"),
+        ("免保护", "bright_black"),
+        ("↑astra", "bold #2DD4BF"),
+        ("盈余", "bright_black"),
+        ("↑xhigh", "#2DD4BF"),
+        ("保护中", "#F56157"),
+        ("保护中", "#F2A626"),
+        ("均衡", "bright_black"),
+        ("保护中", "#F56157"),
     ]
     for entry, pair in zip(ao.candidates, expected):
         assert tui._translate_candidate_pacing(entry.pacing) == pair
@@ -937,7 +940,7 @@ def test_role_pools_parsing_rendering_and_key_cycling(tmp_path: Path):
         width=120,
     )
     assert "Planner (2)" in out_planner
-    assert "顶档池：生效配速加减权，不触发额外升档" in out_planner
+    assert "旗舰模型池" in out_planner
     assert "gemini-4-neon-xhigh" in out_planner
     assert "ultra·fast" in out_planner
     assert "[/]" in out_planner
@@ -1472,7 +1475,7 @@ def test_agy_anonymous_dual_bucket_unshadowed_by_legacy_views(account_view, tmp_
 
     out = render_to_str(ctrl.snapshot_renderable(108), width=108)
     assert "81%" in out and "34%" in out
-    assert "当前单号（匿名/未证多号）" in out
+    assert "当前单号" not in out
     assert "选择文件损坏" not in out
     assert "隔离未证" not in out
     assert "5h" not in out
@@ -1639,20 +1642,20 @@ def test_provider_registry_claim_digest_modes_and_isolation_badge(account_view, 
     for key in ("a", "UP", "\r"):
         assert ctrl.handle_key(key)
 
-    # Long ambiguous label still renders 逐号已证 without truncating it away at width 108.
+    # The selected account and its position remain visible without a redundant mode label.
     out = render_to_str(ctrl.snapshot_renderable(108), width=108)
-    assert "逐号已证" in out
-    assert "当前单号（匿名/未证多号）" in out
+    assert "逐号已证" not in out and "当前单号" not in out
     assert "同名 (1/3)" in out
     assert "acc_0" not in out
 
-    # Single verified registered account also displays 逐号已证 (not anonymous_single).
+    # One registered account still uses verified_multi internally.
     single_verified = account_channel("codex", [64])
     single_verified["accounts"][0]["claim_digest"] = valid_digest
     c_single = create(single_verified)
     assert c_single.widget.channels[0].account_mode == "verified_multi"
     assert c_single.widget.channels[0].claim_digest == valid_digest
-    assert "逐号已证" in render_to_str(c_single.snapshot_renderable(108), width=108)
+    single_card = render_to_str(c_single.snapshot_renderable(108), width=108)
+    assert "64%" in single_card and "逐号已证" not in single_card
 
     # Channel-level accounts_error=isolation_unverified fails closed with badge.
     iso_ch = account_channel("codex", (75, 40))
@@ -1719,6 +1722,7 @@ def test_provider_registry_claim_digest_modes_and_isolation_badge(account_view, 
     c_reg_iso.handle_key("a")
     panel_out = render_to_str(c_reg_iso.snapshot_renderable(108), width=108)
     assert "隔离未证" in panel_out and "逐号已证" not in panel_out and "75%" not in panel_out
+    assert "已就绪" not in panel_out
 
 
 def test_isolation_failure_scope_row_vs_channel_and_provider(account_view, tmp_path):
@@ -1743,8 +1747,8 @@ def test_isolation_failure_scope_row_vs_channel_and_provider(account_view, tmp_p
     line_1 = next(ln for ln in lines_row if "acc_1" in ln)
     line_2 = next(ln for ln in lines_row if "acc_2" in ln)
     assert "隔离未证" in line_0 and "12%" not in line_0 and "100" not in line_0
-    assert "逐号已证" in line_1 and "36%" in line_1 and "452" in line_1
-    assert "逐号已证" in line_2 and "79%" in line_2
+    assert "已就绪" in line_1 and "36%" in line_1 and "452" in line_1
+    assert "已就绪" in line_2 and "79%" in line_2
     # Switching directly to healthy acc_1 restores its reading cleanly.
     for key in ("DOWN", "\r"):
         assert c_row.handle_key(key)
@@ -1753,7 +1757,7 @@ def test_isolation_failure_scope_row_vs_channel_and_provider(account_view, tmp_p
     assert [g.remaining for g in c_row.widget.channels[0].gauges] == [36]
 
     # Direction 2a: Provider-level isolation_verified=False with selected acc_0 auth_blocked
-    # must NOT let sibling acc_1/acc_2 display 逐号已证 or leak stale quota/credits.
+    # must NOT let siblings display 已就绪 or leak stale quota/credits.
     (local_views / "codex.json").unlink()
     prov_ch = account_channel("codex", (12, 36, 79))
     prov_ch["accounts"][0].update(status="error", error_code="auth_blocked", identity_verified=False, gauges=[])
@@ -1789,7 +1793,7 @@ def test_isolation_failure_scope_row_vs_channel_and_provider(account_view, tmp_p
     assert card_prov.account_mode == "unverified_multi" and card_prov.identity_verified is False
     c_prov.handle_key("a")
     panel_prov = render_to_str(c_prov.snapshot_renderable(108), width=108)
-    assert "逐号已证" not in panel_prov
+    assert "逐号已证" not in panel_prov and "已就绪" not in panel_prov
     assert "36%" not in panel_prov and "79%" not in panel_prov and "452" not in panel_prov
     p_lines = panel_prov.splitlines()
     assert "认证异常" in next(ln for ln in p_lines if "acc_0" in ln)
@@ -1797,7 +1801,7 @@ def test_isolation_failure_scope_row_vs_channel_and_provider(account_view, tmp_p
     assert "隔离未证" in next(ln for ln in p_lines if "acc_2" in ln)
 
     # Direction 2b: Channel accounts_error=isolation_unverified with selected acc_0 auth_blocked
-    # also blocks every row from showing 逐号已证 or stale quota/credits.
+    # also blocks every row from showing 已就绪 or stale quota/credits.
     ch_iso = account_channel("codex", (12, 36, 79))
     ch_iso["accounts_error"] = "isolation_unverified"
     ch_iso["accounts"][0].update(status="error", error_code="auth_blocked", identity_verified=False, gauges=[])
@@ -1808,7 +1812,7 @@ def test_isolation_failure_scope_row_vs_channel_and_provider(account_view, tmp_p
     assert card_ch_iso.gauges == [] and card_ch_iso.credits_text is None
     c_ch_iso.handle_key("a")
     panel_ch_iso = render_to_str(c_ch_iso.snapshot_renderable(108), width=108)
-    assert "逐号已证" not in panel_ch_iso
+    assert "逐号已证" not in panel_ch_iso and "已就绪" not in panel_ch_iso
     assert "36%" not in panel_ch_iso and "79%" not in panel_ch_iso and "452" not in panel_ch_iso
     c_lines = panel_ch_iso.splitlines()
     assert "认证异常" in next(ln for ln in c_lines if "acc_0" in ln)
@@ -2093,7 +2097,7 @@ def test_local_email_prefix_cards_and_guards(tmp_path: Path, monkeypatch: pytest
 
     out = render_to_str(ctrl.snapshot_renderable(120), width=120)
     assert "alpha.us... (1/2)" in out
-    assert "逐号已证" in out
+    assert "逐号已证" not in out
     assert "dev (1/5)" in out
     assert "@" not in out
     assert "example.com" not in out
@@ -2685,7 +2689,7 @@ def test_r1_p1_4_no_cross_row_pairing_borrow_and_strict_qkey(tmp_path: Path, mon
     assert ao.preview[0].account == "alpha.us..."
     assert ao.preview[1].account == "账号1"
     tab1 = render_to_str(tui.build_details_panel(ao, 1, "worker"), width=180)
-    assert "2. gemini-helium-xhigh · 账号1" in tab1
+    assert "gemini-helium-xhigh · alpha.us... (80%)  →  gemini-helium-xhigh · 账号1 (--)" in tab1
 
     # PoolPanel must check current model bucket paired state and reject explicit blank/padded row qkey.
     pool_data = {
@@ -3093,6 +3097,137 @@ def test_locale_security_and_limits(locale_fixtures, tmp_path, monkeypatch):
     assert not tui.LocaleCatalog(user, user).packs
 
 
+@pytest.fixture(params=["zh-Hans", "en"])
+def dashboard_en(request, tmp_path, monkeypatch):
+    monkeypatch.setenv("AI_QUOTA_LANG", request.param)
+    monkeypatch.setenv("AI_QUOTA_HOME", str(tmp_path))
+    monkeypatch.setattr(tui, "i18n", tui.LocaleCatalog())
+    return request.param == "en"
+
+
+def test_account_cards_and_panel_at_108_columns(dashboard_en):
+    gauge = tui.GaugeDatum("周", 63, "—", "muted")
+    ready = tui.AccountReading("one", "Team A", [gauge], None, None, False, True, identity_verified=True)
+    pending = replace(ready, key="two", label="Team B", gauges=[replace(gauge, remaining=17)],
+                      credits="456", default=False, identity_verified=False)
+    blocked = replace(pending, key="three", label="Team C", error_code="isolation_unverified",
+                      identity_verified=True, gauges=[replace(gauge, remaining=29)], credits="789")
+    single = tui.ChannelQuota("kimi", "Kimi", [replace(gauge, remaining=81)], account_mode="anonymous_single")
+    multi = tui.ChannelQuota("codex", "Codex", [gauge], accounts=(ready, pending, blocked),
+                             selected_key="one", account_label="Team A (1/3)", account_mode="verified_multi")
+    check = tui.ChannelQuota("test", "Test", [], account_mode="unverified_multi")
+    warning = replace(check, id="other", name="Other", badge="需重登", account_label="Team D", selected_key="four")
+    widget = tui.WidgetSnapshot(None, [single, multi, check, warning])
+    cards = render_to_str(tui.build_cards_grid(widget, tui.AOSnapshot(False), 108))
+    assert "81%" in cards and "Team A (1/3)" in cards and "63%" in cards
+    assert not any(label in cards for label in ("当前单号", "逐号已证", "未证多号", "Single (unverified)", "Verified", "Multi (unverified)"))
+    assert cards.count("Account check needed" if dashboard_en else "账号待校验") == 1
+    assert ("Relogin" if dashboard_en else "需重登") in cards
+    panel = render_to_str(tui.AccountPanel(multi).render(widget, None))
+    states = ("Ready", "Check needed", "Unverified") if dashboard_en else ("已就绪", "待校验", "隔离未证")
+    for row, state in zip(multi.accounts, states):
+        assert state in next(line for line in panel.splitlines() if row.label in line)
+    assert "63%" in panel and not any(value in panel for value in ("17%", "29%", "456", "789"))
+    assert "…" not in cards + panel
+
+
+def test_watchdog_and_service_labels_at_108_columns(dashboard_en):
+    widget = tui.parse_widget_snapshot(make_full_widget_payload(), now=FIXED_NOW)
+    for state, alignment, zh_header, en_header, zh_card, en_card in (
+        ("healthy", "aligned", "守护正常", "Watchdog OK", "运行正常", "Healthy"),
+        ("healthy", "mismatch", "守护正常", "Watchdog OK", "守护正常 · 账号未同步", "Watchdog OK · Unsynced"),
+        ("degraded", "aligned", "守护降级", "Watchdog degraded", "守护异常 (degraded)", "Watchdog: degraded"),
+        ("warning", "aligned", "守护告警", "Watchdog warning", "守护异常 (warning)", "Watchdog: warning"),
+        ("busy", "aligned", "守护忙碌", "Watchdog busy", "守护异常 (busy)", "Watchdog: busy"),
+        (None, None, "守护 未知", "Watchdog Unknown", "守护异常 (--)", "Watchdog: --"),
+    ):
+        payload = make_full_ao_payload()
+        payload["watchdog"]["state"] = state
+        payload["codex"]["alignment"] = alignment
+        ao = tui.parse_ao_snapshot(payload, make_health_payload())
+        header = render_to_str(tui.build_header_panel(widget, ao))
+        cards = render_to_str(tui.build_cards_grid(widget, ao, 108))
+        assert (en_header if dashboard_en else zh_header) in header
+        assert ("Services 7/7 online" if dashboard_en else "服务 7/7 在线") in header
+        assert (en_card if dashboard_en else zh_card) in cards
+        assert "…" not in header + cards and "WD" not in header + cards
+        if alignment == "mismatch":
+            assert ("Alerts: Codex mismatch" if dashboard_en else "告警: Codex mismatch") in header
+    header = render_to_str(tui.build_header_panel(widget, tui.AOSnapshot(True)))
+    assert ("Service online" if dashboard_en else "服务在线") in header
+
+
+def test_preview_groups_only_adjacent_matching_steps(dashboard_en):
+    first = tui.PreviewEntry(1, "demo/a", "demo", None, 80, "measured", account="A")
+    other = replace(first, account="B")
+    prefix = "Next up: " if dashboard_en else "顺序预览: "
+    for steps, expected in (
+        ([first, first, first, other, other, other], "a · A (80%) ×3  →  a · B (80%) ×2"),
+        ([first, replace(first, model="demo/b", quota_pct=None), first], "a · A (80%)  →  b · A (--)  →  a · A (80%)"),
+        ([replace(first, quota_pct=49.9), replace(first, quota_pct=50), first],
+         "a · A (50%)  →  a · A (50%)  →  a · A (80%)"),
+    ):
+        preview = [replace(item, step=i) for i, item in enumerate(steps, 1)]
+        out = render_to_str(tui.build_details_panel(tui.AOSnapshot(True, preview=preview), 1))
+        assert prefix + expected in out and "Next 5" not in out
+        assert out.count("→") == expected.count("→") and "…" not in out
+
+
+def test_details_tabs_sync_and_offline_copy(dashboard_en):
+    ao = tui.parse_ao_snapshot(make_full_ao_payload())
+    first = render_to_str(tui.build_details_panel(ao, 1))
+    second = render_to_str(tui.build_details_panel(ao, 2))
+    routing = "AO Routing" if dashboard_en else "AO 模型轮转"
+    identity = "Connections & Identity" if dashboard_en else "连接与身份状态"
+    assert f"[1. {routing} · Worker]" in first and f"2. {identity}" in first
+    assert f"1. {routing}" in second and f"[2. {identity}]" in second
+    assert ("Account sync: Synced" if dashboard_en else "账号同步: 已同步") in second
+    assert "active=da446d82  device=a1d6801f  plan=pro" in second
+    unsynced = render_to_str(tui.build_details_panel(replace(ao, codex_alignment="mismatch"), 2))
+    assert ("Account sync: mismatch" if dashboard_en else "账号同步: mismatch") in unsynced
+    offline = tui.AOSnapshot(False)
+    for tab, msg in enumerate((
+        "AO service offline (http://127.0.0.1:17786 unreachable). Showing local quotas." if dashboard_en
+        else "AO 服务离线 (http://127.0.0.1:17786 不可达)，仅显示本地余量。",
+        "AO service offline. Connection status unavailable." if dashboard_en else "AO 服务离线，无法读取连接与身份状态。",
+    ), 1):
+        assert msg in render_to_str(tui.build_details_panel(offline, tab))
+
+
+def test_candidate_pacing_and_status_at_108_columns(dashboard_en):
+    cases = [
+        ("exhausted", "已耗尽", "Exhausted", dict(state="deficit", rho=0.79), "保护中", "Protected"),
+        ("low_quota", "低余量", "Low Quota", dict(state="deficit_severe", rho=0), "保护中", "Protected"),
+        ("cooldown", "冷却中", "Cooldown", dict(state="neutral", rho=1), "均衡", "Balanced"),
+        ("auth_blocked", "需重登", "Relogin", dict(state="surplus", rho=1.1), "盈余", "Surplus"),
+        ("unpaired", "未配对", "Unpaired", dict(state="surplus", rho=1.2, boost_preview="high"), "↑high", "↑high"),
+        ("disabled", "已停用", "Disabled", dict(state="neutral", rho=0.7, deficit_guard_disabled=True), "免保护", "Exempt"),
+        ("rebind_required", "需重绑", "Rebind needed", dict(state="deficit", surplus_pct=-5), "-5% 保护中", "-5% Protected"),
+        ("account_rebind_required", "需重绑", "Rebind needed", None, "--", "--"),
+        ("paused", "不可用(paused)", "Unavailable (paused)", None, "--", "--"),
+        ("", "不可用", "Unavailable", None, "--", "--"),
+        ("external_ref", "不可用", "Unavailable", None, "--", "--"),
+    ]
+    rows = [dict(model=f"model-{i:02}", provider="demo", eligible=False, skip_reason=reason, pacing=pace)
+            for i, (reason, _, _, pace, _, _) in enumerate(cases)]
+    rows.extend(dict(model=state, provider="demo", eligible=True, quota_state=state)
+                for state in ("measured", "stale", "unknown"))
+    rows.append(dict(model="uncertain", provider="demo", eligible=True, quota_state="measured", routing_effect="unknown"))
+    ao = tui.parse_ao_snapshot({"rotation": {"candidates": rows}})
+    out = render_to_str(tui.build_details_panel(ao, 1))
+    assert not any(s in out for s in ("ρ=", "跳过:", "exhausted", "external_ref", "…"))
+    if dashboard_en:
+        assert not re.search("[一-龥]", out)
+    for i, (_, zh, en, _, zh_pace, en_pace) in enumerate(cases):
+        line = next(line for line in out.splitlines() if f"model-{i:02}" in line)
+        assert (en_pace if dashboard_en else zh_pace) in line
+        assert (en if dashboard_en else zh) in line
+    for model, zh, en in (("measured", "就绪", "Ready"), ("stale", "缓存", "Cached"),
+                          ("unknown", "未知", "Unknown"), ("uncertain", "未知", "Unknown")):
+        line = next(line for line in out.splitlines() if model in line)
+        assert (en if dashboard_en else zh) in line
+
+
 def test_locale_period_and_isolation(english):
     channel = account_channel("codex", (17, 43))
     for i, row in enumerate(channel["accounts"]):
@@ -3256,6 +3391,7 @@ def test_four_role_routing_at_108_columns(tmp_path, monkeypatch, language):
     out = render_to_str(ctrl.snapshot_renderable(108), width=108)
     line = next(line for line in out.splitlines() if "Worker (0)" in line)
     assert "Worker (0)  [Researcher (1)]  Planner (0)  Reviewer (0)" in line
+    assert ("Flagship pool" if language == "en" else "旗舰模型池") in line
     assert cell_len(line) <= 108 and "…" not in line
     assert "research-pro" in out
     for role in ("planner", "reviewer", "worker"):

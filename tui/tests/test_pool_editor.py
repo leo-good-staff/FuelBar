@@ -258,9 +258,9 @@ def test_runtime_preview_uses_candidate_identity(accounts_api):
         "candidates": [dict(a, eligible=False, skip_reason="exhausted"), b],
         "preview": [dict(b, account_alias=None), dict(a, account_alias=None)]}}
     out = screen(create())
-    line = next(line for line in out.splitlines() if "Next 5" in line)
+    line = next(line for line in out.splitlines() if "顺序预览:" in line)
     assert "设计" in line and "研发" in line and line.index("设计") < line.index("研发")
-    assert "研发" in next(line for line in out.splitlines() if "exhausted" in line)
+    assert "研发" in next(line for line in out.splitlines() if "已耗尽" in line)
 
 
 def test_refuse_fixed_channel_move_or_unverified_write(accounts_api):
