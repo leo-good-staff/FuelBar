@@ -14,14 +14,14 @@ APP_DIR="$BUILD_DIR/$APP_NAME.app"
 
 TOTP_SOURCES=(Sources/TOTP.swift Sources/QRImport.swift Sources/AccountStore.swift Sources/TOTPView.swift)
 TOOLBOX_SOURCES=(Sources/ToolboxStore.swift Sources/ToolboxView.swift Sources/WebRuntime.swift Sources/CommandToolView.swift)
-DAEMON_CONFIG_SOURCES=(Sources/PeriodColors.swift Sources/ChannelIcons.swift Sources/DaemonConfigStore.swift Sources/DaemonSettingsView.swift)
+DAEMON_CONFIG_SOURCES=(Sources/L10n.swift Sources/PeriodColors.swift Sources/ChannelIcons.swift Sources/DaemonConfigStore.swift Sources/DaemonSettingsView.swift)
 
 OVERVIEW_SOURCES=(
     Sources/OverviewLayout.swift Sources/OverviewDrag.swift Sources/OverviewStore.swift
     Sources/OverviewSession.swift Sources/OverviewCards.swift Sources/OverviewEditor.swift
     Sources/OverviewPanel.swift
 )
-HUD_SOURCES=(Sources/AccountManagerView.swift Sources/AccountViewStore.swift Sources/HUDPanel.swift "${OVERVIEW_SOURCES[@]}" Sources/AOPoolEditorView.swift Sources/WorkBuddyAuthView.swift Sources/HUDView.swift Sources/CapsuleRings.swift Sources/CapsuleHover.swift Sources/Models.swift Sources/WorkBuddySessionStore.swift Sources/DataLoader.swift Sources/ServiceRestart.swift "${TOTP_SOURCES[@]}" "${TOOLBOX_SOURCES[@]}" "${DAEMON_CONFIG_SOURCES[@]}")
+HUD_SOURCES=(Sources/UIPreferencesStore.swift Sources/AccountManagerView.swift Sources/AccountViewStore.swift Sources/HUDPanel.swift "${OVERVIEW_SOURCES[@]}" Sources/AOPoolEditorView.swift Sources/WorkBuddyAuthView.swift Sources/HUDView.swift Sources/CapsuleRings.swift Sources/CapsuleHover.swift Sources/Models.swift Sources/WorkBuddySessionStore.swift Sources/DataLoader.swift Sources/ServiceRestart.swift "${TOTP_SOURCES[@]}" "${TOOLBOX_SOURCES[@]}" "${DAEMON_CONFIG_SOURCES[@]}")
 
 export_registry() {
     local daemon="../ai-quota-daemon"
@@ -37,17 +37,18 @@ run_tests() (
     export HOME="$test_home" CFFIXED_USER_HOME="$test_home"
     export AI_QUOTA_HOME="$test_home/.config/ai-quota-hud" AI_QUOTA_CONFIG_DIR="$test_home/.config/ai-quota-hud"
 
+    export AI_QUOTA_LANG=zh-Hans AI_QUOTA_BUILTIN_LOCALES="$PWD/../locales"
     export_registry "$BUILD_DIR"
     echo "== building parser tests =="
     mkdir -p "$BUILD_DIR"
     swiftc -O -target "$TARGET_TRIPLE" \
         -o "$BUILD_DIR/ParserTests" \
-        Sources/Models.swift Sources/WorkBuddySessionStore.swift Sources/ServiceRestart.swift Tests/ParserTests.swift Tests/main.swift
+        Sources/L10n.swift Sources/Models.swift Sources/WorkBuddySessionStore.swift Sources/ServiceRestart.swift Tests/ParserTests.swift Tests/main.swift
     echo "== running parser tests =="
     "$BUILD_DIR/ParserTests"
     echo "== building and running TOTP tests =="
     swiftc -O -target "$TARGET_TRIPLE" \
-        -o "$BUILD_DIR/TOTPTests" "${TOTP_SOURCES[@]}" Tests/TOTPTests.swift
+        -o "$BUILD_DIR/TOTPTests" "${TOTP_SOURCES[@]}" Sources/L10n.swift Tests/TOTPTests.swift
     "$BUILD_DIR/TOTPTests"
     echo "== building and running Toolbox tests =="
     swiftc -O -target "$TARGET_TRIPLE" \
@@ -82,6 +83,10 @@ run_tests() (
     swiftc -target "$TARGET_TRIPLE" -framework WebKit \
         -o "$BUILD_DIR/AccountTests" "${HUD_SOURCES[@]}" Tests/AccountTests.swift
     "$BUILD_DIR/AccountTests"
+    echo "== building and running localization tests =="
+    swiftc -target "$TARGET_TRIPLE" \
+        -o "$BUILD_DIR/L10nTests" Sources/L10n.swift Sources/UIPreferencesStore.swift Tests/L10nTests.swift
+    "$BUILD_DIR/L10nTests"
 )
 
 resolve_sign_identity() {
@@ -227,6 +232,7 @@ build_app() {
     mkdir -p "$APP_DIR/Contents/MacOS"
     cp "$BUILD_DIR/$APP_NAME" "$APP_DIR/Contents/MacOS/$APP_NAME"
     export_registry "$APP_DIR/Contents/Resources"
+    cp -R ../locales "$APP_DIR/Contents/Resources/locales"
     cp Info.plist "$APP_DIR/Contents/Info.plist"
 
     local sign_id

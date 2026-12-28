@@ -424,3 +424,165 @@ def test_custom_settings_stale_merge_and_reset(hud_home, tmp_path):
     assert [r["id"] for r in saved["polling_lanes"]] == ["fast", "slow"]
     assert saved["provider_lanes"]["offline"] == "fast" and saved["provider_lanes"]["gone"] == "slow"
     assert saved["provider_timeouts"]["offline"] == 44
+
+
+def test_locale_preferences(hud_home, monkeypatch):
+    monkeypatch.delenv("AI_QUOTA_LANG")
+    catalog = tui.LocaleCatalog()
+    prefs = hud_home / "ui-preferences.json"
+    assert not prefs.exists()
+    catalog.select("en")
+    assert catalog.selection == catalog.code == "en"
+    assert stat.S_IMODE(hud_home.stat().st_mode) == 0o700
+    assert stat.S_IMODE(prefs.stat().st_mode) == 0o600
+    prefs.write_text(json.dumps(dict(version=1, language="en", extra={"key": 2})))
+    old = prefs.stat().st_ino
+    catalog.select("system")
+    doc = json.loads(prefs.read_bytes())
+    assert doc["language"] == "system" and doc["extra"] == {"key": 2}
+    assert doc["updated_at"].endswith("Z") and old != prefs.stat().st_ino
+    catalog.select("zh-Hans")
+    for raw in (b"{}", b"{", b"[]", b'{"version":true,"language":"en"}',
+                b'{"version":1.0,"language":"en"}', b'{"version":1,"language":"??"}',
+                b'{"version":1,"language":"system"}'.ljust(65537)):
+        prefs.write_bytes(raw)
+        with pytest.raises(ValueError, match="ui-preferences.json 无法解析，请修复或删除后重试"):
+            catalog.select("en")
+        assert prefs.read_bytes() == raw and catalog.selection == "zh-Hans"
+    prefix = b'{"version":1,"language":"zh-Hans","extra":"'
+    raw = prefix.ljust(65534, b"x") + b'"}'
+    prefs.write_bytes(raw)
+    with pytest.raises(ValueError, match="64 KiB"):
+        catalog.select("en")
+    assert prefs.read_bytes() == raw and catalog.selection == "zh-Hans"
+    prefs.unlink()
+    prefs.symlink_to(hud_home / "missing")
+    with pytest.raises(ValueError):
+        catalog.select("system")
+    assert prefs.is_symlink() and not prefs.exists()
+
+
+def test_locale_system_precedence(hud_home, tmp_path, monkeypatch):
+    import plistlib
+
+    monkeypatch.delenv("AI_QUOTA_LANG")
+    for key in ("LC_ALL", "LC_MESSAGES", "LANG"):
+        monkeypatch.delenv(key, raising=False)
+    catalog = tui.LocaleCatalog()
+    assert catalog.code is None
+    monkeypatch.setenv("LC_ALL", "zh_CN.UTF-8")
+    monkeypatch.setenv("LANG", "en_US")
+    catalog.rescan()
+    assert catalog.code == "zh-Hans"
+    path = tmp_path / "Library/Preferences/.GlobalPreferences.plist"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(plistlib.dumps({"AppleLanguages": ["en-GB"]}))
+    catalog.rescan()
+    assert catalog.code == "en"
+
+
+def test_locale_hotplug_in_account_panel(hud_home, tmp_path, locale_fixtures, monkeypatch):
+    monkeypatch.delenv("AI_QUOTA_LANG")
+    monkeypatch.setenv("LC_ALL", "en_US.UTF-8")
+    hud_home.mkdir()
+    daemon = tui.daemon_config_path()
+    daemon.write_bytes(b"{bad")
+    catalog = tui.LocaleCatalog()
+    monkeypatch.setattr(tui, "i18n", catalog)
+    controller = tui.TUIController(tmp_path / "stub", "http://127.0.0.1:1", 30, False)
+    channel = tui.ChannelQuota("codex", "Codex", [], account_label="Ada", selected_key="acct")
+    controller.widget = tui.WidgetSnapshot(None, [channel], False)
+    controller.handle_key("g")
+    prefs = hud_home / "ui-preferences.json"
+    assert not prefs.exists() and "ja" not in catalog.packs
+    ja = hud_home / "locales/ja.json"
+    ja.parent.mkdir()
+    sample = (locale_fixtures / "user/ja.json").read_bytes()
+    ja.write_bytes(sample)
+    catalog.check_for_changes()
+    assert ("ja", "日本語") in catalog.available_languages
+    controller.handle_key("s")
+    controller.handle_key("j")
+    for language in ("en", "ja"):
+        controller.handle_key("g")
+        assert json.loads(prefs.read_bytes())["language"] == language
+    assert controller.settings_row == 1 and daemon.read_bytes() == b"{bad"
+    assert "[g] Language: 日本語" in render_to_str(controller.snapshot_renderable(108))
+    controller.handle_key("s")
+    controller.handle_key("a")
+    panel = lambda: render_to_str(controller.snapshot_renderable(108))
+    assert "表示中  Ada" in panel() and "Enter show" in panel()
+    assert tui._t("设为显示") == "Show in HUD" and tui._t("未覆盖") == "未覆盖"
+    saved = prefs.read_bytes()
+    ja.unlink()
+    catalog.check_for_changes()
+    assert "Showing  Ada" in panel() and "ja" not in catalog.packs
+    ja.write_bytes(sample)
+    catalog.check_for_changes()
+    assert "表示中  Ada" in panel() and prefs.read_bytes() == saved
+    controller.handle_key("ESC")
+    controller.handle_key("s")
+    controller.handle_key("g")
+    assert catalog.selection == "zh-Hans"
+    prefs.write_bytes(b"broken")
+    controller.handle_key("g")
+    assert "ui-preferences.json 无法解析，请修复或删除后重试" in render_to_str(controller.snapshot_renderable(108))
+    assert prefs.read_bytes() == b"broken" and daemon.read_bytes() == b"{bad"
+
+
+def test_locale_paused_terminal_refresh(hud_home, tmp_path, monkeypatch):
+    import pty
+    import select
+    import subprocess
+    import time
+
+    monkeypatch.delenv("AI_QUOTA_LANG")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("COLUMNS", "108")
+    monkeypatch.setenv("TERM", "xterm")
+    hud_home.mkdir()
+    prefs = hud_home / "ui-preferences.json"
+    prefs.write_text('{"version":1,"language":"zh-Hans"}')
+    snap = tmp_path / "snap.json"
+    snap.write_text('{"schema_version":2,"channels":[],"auto_refresh":{"enabled":false}}')
+    master, slave = pty.openpty()
+
+    def wait_for(label, timeout):
+        deadline = time.monotonic() + timeout
+        output = b""
+        while label.encode() not in output:
+            assert select.select([master], [], [], max(0, deadline - time.monotonic()))[0], label
+            output += os.read(master, 16384)
+
+    try:
+        with subprocess.Popen([sys.executable, str(TUI_DIR / "ai_quota_tui.py"), "--interval", "30",
+                               "--ao-url", "http://127.0.0.1:1", "--snapshot", str(snap)],
+                              stdin=slave, stdout=slave) as child:
+            try:
+                wait_for("已暂停", 5)
+                prefs.write_text('{"version":1,"language":"en"}')
+                wait_for("Paused", 1.5)
+                os.write(master, b"q")
+                # Live flushes its final frame before restoring the terminal.
+                deadline = time.monotonic() + 3
+                while child.poll() is None and time.monotonic() < deadline:
+                    if select.select([master], [], [], 0.05)[0]:
+                        os.read(master, 16384)
+                assert child.wait(timeout=3) == 0
+            finally:
+                if child.poll() is None:
+                    child.terminate()
+    finally:
+        os.close(master)
+        os.close(slave)
+
+
+def test_locale_english_persists_original_lane_names(english, tmp_path):
+    controller = tui.TUIController(tmp_path / "stub", "http://127.0.0.1:1", 30, True)
+    controller.handle_key("s")
+    controller.handle_key("+")
+    output = render_to_str(controller.snapshot_renderable(108))
+    assert "Fast interval" in output and "Slow interval" in output
+    lanes = json.loads(tui.daemon_config_path().read_bytes())["polling_lanes"]
+    assert [(lane["id"], lane["name"]) for lane in lanes] == [("fast", "快通道"), ("slow", "慢通道")]
+    assert not (tmp_path / "ui-preferences.json").exists()

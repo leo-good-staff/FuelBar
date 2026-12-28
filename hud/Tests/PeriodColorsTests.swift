@@ -259,6 +259,43 @@ struct PeriodColorsTests {
             return nodes.compactMap { $0.accessibilityLabel?() }
                 + nodes.filter { $0.accessibilityRole?() == .staticText }.compactMap { $0.accessibilityValue?() as String? }
         }
+        do {
+            let catalog = LocaleCatalog()
+            defer { L10n.install(catalog.snapshot(for: "zh-Hans")) }
+            let url = dir.appendingPathComponent("ui.json")
+            let original = try Data(contentsOf: url)
+            let builtIn = colors.color(channelID: nil, periodID: nil, label: "5h")
+            precondition(visibleLabels().contains("采集设置"))
+            for language in ["zh-Hans", "en"] {
+                L10n.install(catalog.snapshot(for: language))
+                let saved = Store(fileURL: url)
+                for (label, key) in [("月", "month"), ("周", "week"), ("日", "day"), ("5h", "5h"), ("季", "季")] {
+                    precondition(Store.periodKey(periodID: nil, label: label) == key)
+                    precondition(Store.periodKey(periodID: "custom", label: label) == "custom")
+                }
+                precondition(saved.color(channelID: nil, periodID: nil, label: "5h") == builtIn)
+                precondition(saved.color(channelID: nil, periodID: nil, label: "周") == jade.color)
+                precondition(saved.color(channelID: "codex", periodID: "week", label: "周") == plum.color)
+            }
+            host.rootView = DaemonSettingsView(model: model, icons: icons, periodColors: colors,
+                                               onBack: {}, onLayoutChange: {}, localeRevision: 1)
+                .padding(.horizontal, 12).padding(.vertical, 10).frame(width: 356)
+                .background(Color(nsColor: .windowBackgroundColor))
+                .environment(\.accessibilityEnabled, true)
+            try await Task.sleep(for: .milliseconds(120))
+            host.layoutSubtreeIfNeeded()
+            let english = visibleLabels()
+            precondition(english.contains("Polling Settings") && english.contains("Period Colors"))
+            precondition(english.contains("Weekly") && english.contains("Fast"))
+            precondition(wells(host).contains { $0.accessibilityLabel() == "codex week" })
+            let afterSwitch = try Data(contentsOf: url)
+            precondition(afterSwitch == original)
+            L10n.install(catalog.snapshot(for: "zh-Hans"))
+            host.rootView = view
+            try await Task.sleep(for: .milliseconds(120))
+            host.layoutSubtreeIfNeeded()
+            precondition(visibleLabels().contains("周期配色"))
+        }
         func subset(_ count: Int) -> Meta {
             Meta(id: "fixture", displayName: "样例", channelIDs: channels.prefix(count).map(\.id),
                  defaultLane: "fast", defaultTimeout: 10, defaultRetries: 0, detected: true,

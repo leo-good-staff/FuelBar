@@ -8,9 +8,9 @@ enum WebToolSize: String, Codable, CaseIterable, Equatable {
 
     var label: String {
         switch self {
-        case .compact: return "紧凑"
-        case .standard: return "标准"
-        case .wide: return "宽屏"
+        case .compact: return L10n.tr("紧凑")
+        case .standard: return L10n.tr("标准")
+        case .wide: return L10n.tr("宽屏")
         }
     }
 
@@ -52,9 +52,9 @@ enum ToolRuntimeKind: String, Codable, CaseIterable, Equatable {
 
     var label: String {
         switch self {
-        case .webURL: return "网页"
-        case .webBundle: return "本地 HTML"
-        case .command: return "脚本卡片"
+        case .webURL: return L10n.tr("网页")
+        case .webBundle: return L10n.tr("本地 HTML")
+        case .command: return L10n.tr("脚本卡片")
         }
     }
 }
@@ -64,12 +64,14 @@ enum ResolvedToolIcon: Equatable {
 }
 
 enum ToolIconResolver {
-    static let presets: [(symbol: String, title: String)] = [
-        ("iphone", "手机"), ("cpu", "处理器"), ("terminal", "终端"), ("printer", "打印机"),
-        ("globe", "网页"), ("folder", "文件夹"), ("key.fill", "钥匙"), ("bolt.fill", "闪电"),
-        ("wrench.and.screwdriver", "工具"), ("server.rack", "服务器"), ("doc.text", "文档"),
-        ("clock", "时钟"), ("sparkles", "星光"), ("antenna.radiowaves.left.and.right", "无线信号")
-    ]
+    static var presets: [(symbol: String, title: String)] {
+        [
+            ("iphone", L10n.tr("手机")), ("cpu", L10n.tr("处理器")), ("terminal", L10n.tr("终端")), ("printer", L10n.tr("打印机")),
+            ("globe", L10n.tr("网页")), ("folder", L10n.tr("文件夹")), ("key.fill", L10n.tr("钥匙")), ("bolt.fill", L10n.tr("闪电")),
+            ("wrench.and.screwdriver", L10n.tr("工具")), ("server.rack", L10n.tr("服务器")), ("doc.text", L10n.tr("文档")),
+            ("clock", L10n.tr("时钟")), ("sparkles", L10n.tr("星光")), ("antenna.radiowaves.left.and.right", L10n.tr("无线信号"))
+        ]
+    }
     static let imageExtensions = ["png", "jpg", "jpeg", "webp", "icns", "tiff", "gif", "heic"]
 
     static func defaultSymbol(for runtime: ToolRuntimeKind) -> String {
@@ -112,9 +114,9 @@ enum ToolIconResolver {
         do {
             let icon = try parse(value, homeDirectory: homeDirectory, fileExists: fileExists, symbolExists: symbolExists)
             switch icon {
-            case .emoji where value.count > 2: return "Emoji 图标最多可输入 2 个字符。"
+            case .emoji where value.count > 2: return L10n.tr("Emoji 图标最多可输入 2 个字符。")
             case .imageFile(let url) where !imageExtensions.contains(url.pathExtension.lowercased()):
-                return "仅支持常见图片格式（\(imageExtensions.joined(separator: "、"))）。"
+                return L10n.fmt("仅支持常见图片格式（{0}）。", imageExtensions.joined(separator: L10n.tr("、")))
             default: return nil
             }
         } catch { return error.localizedDescription }
@@ -130,24 +132,24 @@ enum ToolIconResolver {
             if isFileURL {
                 guard let file = URL(string: value), file.isFileURL,
                       ["", "localhost"].contains(file.host?.lowercased() ?? ""), file.path.hasPrefix("/") else {
-                    throw ToolboxValidationError.invalid("请选择本机的图片文件。")
+                    throw ToolboxValidationError.invalid(L10n.tr("请选择本机的图片文件。"))
                 }
                 url = file
             } else if value.hasPrefix("~/") {
                 url = homeDirectory.appendingPathComponent(String(value.dropFirst(2)), isDirectory: false)
             } else {
-                guard !value.contains("://") else { throw ToolboxValidationError.invalid("请选择本机的图片文件。") }
+                guard !value.contains("://") else { throw ToolboxValidationError.invalid(L10n.tr("请选择本机的图片文件。")) }
                 url = URL(fileURLWithPath: value, isDirectory: false)
             }
             let file = url.standardizedFileURL
             guard !file.path.contains("\0"), fileExists(file.path) else {
-                throw ToolboxValidationError.invalid("图标图片文件不存在。")
+                throw ToolboxValidationError.invalid(L10n.tr("图标图片文件不存在。"))
             }
             return .imageFile(file)
         }
         if value.utf8.allSatisfy({ $0 < 128 }) {
             guard value.allSatisfy({ $0.isLetter || $0.isNumber || "._-".contains($0) }), symbolExists(value) else {
-                throw ToolboxValidationError.invalid("未找到该 SF Symbol 图标，请检查名称或改用 Emoji / 本地图片。")
+                throw ToolboxValidationError.invalid(L10n.tr("未找到该 SF Symbol 图标，请检查名称或改用 Emoji / 本地图片。"))
             }
             return .symbol(value)
         }
@@ -269,17 +271,17 @@ extension CustomToolItem {
                   !entry.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   !entry.hasPrefix("/"), !entry.contains("\\"), !entry.contains("\0"),
                   !entry.split(separator: "/").contains("..") else {
-                throw ToolboxValidationError.invalid("请选择本地 HTML 文件或目录，入口文件须为目录内的相对路径。")
+                throw ToolboxValidationError.invalid(L10n.tr("请选择本地 HTML 文件或目录，入口文件须为目录内的相对路径。"))
             }
         case .command:
             try ToolArguments.validate(cmd ?? [])
             if let timeoutSec {
                 guard timeoutSec.isFinite && timeoutSec > 0 else {
-                    throw ToolboxValidationError.invalid("超时须为正数。")
+                    throw ToolboxValidationError.invalid(L10n.tr("超时须为正数。"))
                 }
                 result.timeoutSec = min(60, max(1, timeoutSec))
             }
-            if cwd?.contains("\0") == true { throw ToolboxValidationError.invalid("工作目录无效。") }
+            if cwd?.contains("\0") == true { throw ToolboxValidationError.invalid(L10n.tr("工作目录无效。")) }
         }
         return result
     }
@@ -289,7 +291,7 @@ enum ToolArguments {
     static func validate(_ argv: [String]) throws {
         guard let first = argv.first, !first.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
               !argv.contains(where: { $0.contains("\0") }) else {
-            throw ToolboxValidationError.invalid("请填写有效的可执行程序和参数。")
+            throw ToolboxValidationError.invalid(L10n.tr("请填写有效的可执行程序和参数。"))
         }
     }
 
@@ -319,7 +321,7 @@ enum ToolArguments {
             if word == nil { word = "" }
             word?.append(char)
         }
-        guard quote == nil, !escaped else { throw ToolboxValidationError.invalid("请补全引号或转义字符。") }
+        guard quote == nil, !escaped else { throw ToolboxValidationError.invalid(L10n.tr("请补全引号或转义字符。")) }
         if let word { result.append(word) }
         try validate(result)
         return result
@@ -372,21 +374,21 @@ enum ToolboxValidationError: LocalizedError, Equatable {
         switch self {
         case .invalid(let reason): return reason
         case .emptyName:
-            return "请输入工具名称。"
+            return L10n.tr("请输入工具名称。")
         case .nameTooLong(let maxLength):
-            return "工具名称不能超过 \(maxLength) 个字符。"
+            return L10n.fmt("工具名称不能超过 {0} 个字符。", String(maxLength))
         case .emptyURL:
-            return "请输入工具链接。"
+            return L10n.tr("请输入工具链接。")
         case .missingScheme:
-            return "链接须以 https:// 或 http:// 开头。"
+            return L10n.tr("链接须以 https:// 或 http:// 开头。")
         case .unsupportedScheme:
-            return "仅支持 https:// 或 http:// 链接。"
+            return L10n.tr("仅支持 https:// 或 http:// 链接。")
         case .missingHost:
-            return "链接缺少有效的主机地址。"
+            return L10n.tr("链接缺少有效的主机地址。")
         case .insecureRemoteHTTP:
-            return "请使用 HTTPS，或确认信任该地址后勾选允许明文 HTTP。"
+            return L10n.tr("请使用 HTTPS，或确认信任该地址后勾选允许明文 HTTP。")
         case .malformedURL:
-            return "链接格式无效，请检查后重试。"
+            return L10n.tr("链接格式无效，请检查后重试。")
         }
     }
 }
@@ -523,9 +525,9 @@ enum ToolboxStoreError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .corruptConfig(let path):
-            return "工具箱配置格式损坏，已保留原文件（\(path)），请修复后重试。"
+            return L10n.fmt("工具箱配置格式损坏，已保留原文件（{0}），请修复后重试。", path)
         case .itemNotFound:
-            return "未找到要修改的工具条目。"
+            return L10n.tr("未找到要修改的工具条目。")
         }
     }
 }

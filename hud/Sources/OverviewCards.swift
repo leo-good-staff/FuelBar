@@ -26,7 +26,7 @@ struct OverviewAccount {
     }
 
     var menuLabel: String {
-        alias ?? email ?? organization ?? "账号\((index ?? 0) + 1)"
+        alias ?? email ?? organization ?? L10n.fmt("账号{0}", String((index ?? 0) + 1))
     }
 
     func compactAccountLabel(maxPrefix: Int) -> String? {
@@ -35,7 +35,7 @@ struct OverviewAccount {
             return label
         }
         guard count > 1, let index else { return nil }
-        return "账号\(index + 1)"
+        return L10n.fmt("账号{0}", String(index + 1))
     }
 }
 
@@ -65,7 +65,7 @@ struct OverviewCards {
         }
         let key = channel.id
         let alert = aoOnline ? ao?.channelAlerts[key] : nil
-        if key == "workbuddy", let login = channel.alert ?? alert, login.badge == "需重登" {
+        if key == "workbuddy", let login = channel.alert ?? alert, login.code == "relogin" {
             return Reading(channel: channel, alert: login)
         }
         if widget?.autoRefreshEnabled != nil {
@@ -115,13 +115,13 @@ struct OverviewCard: View {
                                        pairedAccount: paired.map { loader.overviewAccount(for: $0.channel) },
                                        onCycle: editing ? nil : { step in
                                            if canNavigate { loader.cycleAccount(channels: members.map(\.id), step: step) }
-                                       })
+                                       }, localeRevision: loader.localeRevision)
             Group {
-                if channel.id == "workbuddy" && reading.alert?.badge == "需重登" {
+                if channel.id == "workbuddy" && reading.alert?.code == "relogin" {
                     if editing { content.allowsHitTesting(false) }
                     else {
                         content.overlay {
-                            OverviewButton(label: "WorkBuddy 需重登", help: reading.alert?.detail) {
+                            OverviewButton(label: L10n.tr("WorkBuddy 需重登"), help: reading.alert?.displayDetail) {
                                 if canNavigate { state.onConnectWorkBuddy() }
                             }
                             .padding(.top, channel.accounts.count > 1 ? 22 : 0)
@@ -136,13 +136,13 @@ struct OverviewCard: View {
                 AOCard(loader: loader, showsDisclosure: false)
             } else {
                 AOCard(loader: loader).overlay {
-                    OverviewButton(label: "AO 路由 · 升降档") {
+                    OverviewButton(label: L10n.tr("AO 路由 · 升降档")) {
                         if canNavigate && loader.aoAvailable { state.activePage = .aoPacing }
                     }
                 }
             }
         } else {
-            Text("暂不可用").font(.caption).foregroundStyle(.secondary)
+            Text(L10n.tr("暂不可用")).font(.caption).foregroundStyle(.secondary)
         }
     }
 }

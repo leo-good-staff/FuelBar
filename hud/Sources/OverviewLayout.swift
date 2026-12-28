@@ -69,7 +69,7 @@ struct OverviewLayout: Codable, Equatable {
         }
         let rest = cards.filter { membership[$0] == nil }
         if !rest.isEmpty || (editing && !groups.isEmpty) {
-            sections.append(Section(group: nil, title: sections.isEmpty ? nil : "未分组", cards: rest))
+            sections.append(Section(group: nil, title: sections.isEmpty ? nil : L10n.tr("未分组"), cards: rest))
         }
         return sections
     }

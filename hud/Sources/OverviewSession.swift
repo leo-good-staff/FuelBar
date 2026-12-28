@@ -160,7 +160,7 @@ final class OverviewSession: ObservableObject {
     private(set) var naming: NameDraft?
     private(set) var confirmation: Confirmation?
     var onEndPress: () -> Void = {}
-    var notice: String? { naming?.error ?? warning }
+    var notice: String? { (naming?.error ?? warning).map(L10n.tr) }
     var pressed: Bool { pressState != nil }
     var dragging: Bool { pressState?.moved == true && pressState?.invalid == false }
     var preview: CGRect? { pressState?.line }
@@ -205,7 +205,8 @@ final class OverviewSession: ObservableObject {
     func submitName(_ token: UUID) {
         guard let name = naming, token == name.id else { return }
         objectWillChange.send()
-        if let problem = layout.nameError(name.text, except: name.group) {
+        let reserved = name.text.trimmingCharacters(in: .whitespacesAndNewlines) == L10n.tr("未分组")
+        if let problem = reserved ? "「未分组」是保留名称" : layout.nameError(name.text, except: name.group) {
             naming?.error = problem
             onLayout()
             return

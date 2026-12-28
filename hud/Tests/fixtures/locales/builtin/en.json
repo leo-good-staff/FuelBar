@@ -1,0 +1,27 @@
+{
+  "version": 1,
+  "code": "en",
+  "display_name": "English",
+  "match_prefixes": [
+    "en"
+  ],
+  "fallback": null,
+  "periods_compact": {
+    "month": "M",
+    "week": "W",
+    "day": "D",
+    "5h": "5h"
+  },
+  "periods_full": {
+    "month": "Monthly",
+    "week": "Weekly",
+    "day": "Daily",
+    "5h": "5h",
+    "left": "Left"
+  },
+  "messages": {
+    "当前显示": "Showing",
+    "覆盖": "Main",
+    "回退": "Fallback"
+  }
+}

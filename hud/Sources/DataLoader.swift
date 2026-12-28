@@ -1,10 +1,11 @@
 import Foundation
+import Combine
 
 enum AccountOperationError: LocalizedError, Equatable {
     case message(code: String?, text: String)
 
     var errorDescription: String? {
-        if case let .message(_, text) = self { return text }
+        if case let .message(_, text) = self { return L10n.tr(text) }
         return nil
     }
 
@@ -142,7 +143,7 @@ final class DataLoader: ObservableObject {
     private var routingPrewarmAttempted: Set<String> = []
     @Published private var accountErrors: [String: [String: String]] = [:]
     func accountError(channel: String, key: String) -> String? {
-        accountErrors[channel]?[key]
+        accountErrors[channel]?[key].map(L10n.tr)
     }
     private let accountTool: String
     private let activeLoginLock = NSLock()
@@ -154,6 +155,20 @@ final class DataLoader: ObservableObject {
     private let aoURL: URL
     private let session: URLSession
     private var timer: Timer?
+    private var languageChanges: AnyCancellable?
+    private(set) weak var prefs: UIPreferencesStore?
+    @Published private(set) var localeRevision: UInt64 = 0
+
+    @MainActor func observePreferences(_ prefs: UIPreferencesStore) {
+        self.prefs = prefs
+        languageChanges = prefs.$revision.dropFirst().sink { [weak self] revision in
+            guard let self else { return }
+            self.localeRevision = revision
+            self.reprojectRouting()
+            self.loadWidgetSnapshot()
+        }
+    }
+
     private var fileSource: DispatchSourceFileSystemObject?
     private var manualFileSource: DispatchSourceFileSystemObject?
     private var refreshing = false
@@ -210,6 +225,7 @@ final class DataLoader: ObservableObject {
     private func startPollingTimer() {
         guard timer == nil else { return }
         timer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.prefs?.checkForChanges() }
             self?.refresh()
         }
     }
@@ -1055,8 +1071,8 @@ final class DataLoader: ObservableObject {
     }
 
     @MainActor func updatePoolEntry(_ change: AOPoolChange) async -> String? {
-        guard let pools, change.revision == pools.revision else { return "模型池已更改，请刷新后重试" }
-        let mismatch = "模型池与路由预览的配置来源不一致，未保存"
+        guard let pools, change.revision == pools.revision else { return L10n.tr("模型池已更改，请刷新后重试") }
+        let mismatch = L10n.tr("模型池与路由预览的配置来源不一致，未保存")
         guard pools.poolsPath == change.pools_path else { return mismatch }
         if let reason = pools.pinError(channel: change.channel ?? "", account: change.account) { return reason }
         if change.action == "update", change.account == nil,
@@ -1076,14 +1092,14 @@ final class DataLoader: ObservableObject {
                 guard let path = pools.poolsPath, !path.isEmpty, path == root["pools_path"] as? String,
                       let revision = pools.revision, !revision.isEmpty else { return mismatch }
                 for field in ["pools_revision", "revision"] where root[field] != nil {
-                    guard root[field] as? String == revision else { return "模型池已更改，请刷新后重试" }
+                    guard root[field] as? String == revision else { return L10n.tr("模型池已更改，请刷新后重试") }
                 }
             }
             guard let current = self.pools, current.revision == change.revision,
-                  current.poolsPath == change.pools_path else { return "模型池已更改，请刷新后重试" }
+                  current.poolsPath == change.pools_path else { return L10n.tr("模型池已更改，请刷新后重试") }
             if let reason = current.pinError(channel: change.channel ?? "", account: change.account) { return reason }
         } catch {
-            return "无法核对模型池来源，未保存"
+            return L10n.tr("无法核对模型池来源，未保存")
         }
         do {
             var request = URLRequest(url: poolsURL.appendingPathComponent("update"))
@@ -1092,14 +1108,14 @@ final class DataLoader: ObservableObject {
             request.httpBody = try JSONEncoder().encode(change)
             let (data, response) = try await poolSession.data(for: request)
             let status = (response as? HTTPURLResponse)?.statusCode
-            if status == 404 { self.pools = nil; return "当前桥接不支持编辑，未保存" }
+            if status == 404 { self.pools = nil; return L10n.tr("当前桥接不支持编辑，未保存") }
             let result = try JSONDecoder().decode(PoolResponse.self, from: data)
             guard status == 200, result.ok, let updated = result.pools else {
-                return result.error ?? "模型池更新失败"
+                return result.error ?? L10n.tr("模型池更新失败")
             }
             guard updated.ok, updated.poolsPath == change.pools_path,
                   !pools.requiresSource || updated.revision?.isEmpty == false else {
-                return "未确认保存结果，请刷新后检查"
+                return L10n.tr("未确认保存结果，请刷新后检查")
             }
             poolGeneration += 1
             let projected = updated.applyingAccountDirectories(cachedAccountDirectories)
@@ -1108,7 +1124,7 @@ final class DataLoader: ObservableObject {
             loadAOSnapshot()
             return nil
         } catch {
-            return "未确认保存结果，请刷新后检查"
+            return L10n.tr("未确认保存结果，请刷新后检查")
         }
     }
 

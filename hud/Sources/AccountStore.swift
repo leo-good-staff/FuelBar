@@ -65,17 +65,17 @@ public enum AccountStoreError: Error, Equatable, LocalizedError, Sendable {
     public var errorDescription: String? {
         switch self {
         case .invalidLabel:
-            return "账户名称不能为空。"
+            return L10n.tr("账户名称不能为空。")
         case .invalidSecret:
-            return "账户密钥不能为空。"
+            return L10n.tr("账户密钥不能为空。")
         case .invalidConfiguration:
-            return "账户的 TOTP 参数无效。"
+            return L10n.tr("账户的 TOTP 参数无效。")
         case .corruptItem(let account):
-            return "账户 \(account) 的钥匙串数据无法读取。"
+            return L10n.fmt("账户 {0} 的钥匙串数据无法读取。", account)
         case .keychain(_, errSecAuthFailed), .keychain(_, errSecUserCanceled), .keychain(_, errSecInteractionNotAllowed):
-            return "钥匙串未授权或已取消。请解锁钥匙串并允许 AIQuotaHUD 访问。"
+            return L10n.tr("钥匙串未授权或已取消。请解锁钥匙串并允许 AIQuotaHUD 访问。")
         case .keychain(let operation, let status):
-            return "\(operation)失败，钥匙串返回错误 \(status)。"
+            return L10n.fmt("{0}失败，钥匙串返回错误 {1}。", operation, String(status))
         }
     }
 }
@@ -157,10 +157,10 @@ public actor AccountStore: TOTPAccountStoring {
             return []
         }
         guard status == errSecSuccess else {
-            throw AccountStoreError.keychain(operation: "读取账户", status: status)
+            throw AccountStoreError.keychain(operation: L10n.tr("读取账户"), status: status)
         }
         guard let rawItems = result as? [Any] else {
-            throw AccountStoreError.corruptItem(account: "未知")
+            throw AccountStoreError.corruptItem(account: L10n.tr("未知"))
         }
 
         let summaries = try rawItems.map(decodeSummary)
@@ -185,7 +185,7 @@ public actor AccountStore: TOTPAccountStoring {
             return nil
         }
         guard status == errSecSuccess else {
-            throw AccountStoreError.keychain(operation: "读取账户", status: status)
+            throw AccountStoreError.keychain(operation: L10n.tr("读取账户"), status: status)
         }
         guard let item = result as? [String: Any] else {
             throw AccountStoreError.corruptItem(account: accountKey(for: id))
@@ -214,7 +214,7 @@ public actor AccountStore: TOTPAccountStoring {
 
         let status = SecItemAdd(attributes as CFDictionary, nil)
         guard status == errSecSuccess else {
-            throw AccountStoreError.keychain(operation: "保存账户", status: status)
+            throw AccountStoreError.keychain(operation: L10n.tr("保存账户"), status: status)
         }
     }
 
@@ -223,7 +223,7 @@ public actor AccountStore: TOTPAccountStoring {
         query[kSecAttrAccount as String] = accountKey(for: id)
         let status = SecItemDelete(query as CFDictionary)
         guard status == errSecSuccess else {
-            throw AccountStoreError.keychain(operation: "删除账户", status: status)
+            throw AccountStoreError.keychain(operation: L10n.tr("删除账户"), status: status)
         }
     }
 
@@ -244,7 +244,7 @@ public actor AccountStore: TOTPAccountStoring {
             let accountKey = item[kSecAttrAccount as String] as? String,
             let id = UUID(uuidString: accountKey)
         else {
-            throw AccountStoreError.corruptItem(account: "未知")
+            throw AccountStoreError.corruptItem(account: L10n.tr("未知"))
         }
         guard
             let label = item[kSecAttrLabel as String] as? String,

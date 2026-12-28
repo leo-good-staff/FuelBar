@@ -45,9 +45,9 @@ final class TOTPModel: ObservableObject {
         do {
             try await action()
         } catch is TOTPError {
-            message = "请输入有效的 Base32 密钥或 otpauth:// 链接。"
+            message = L10n.tr("请输入有效的 Base32 密钥或 otpauth:// 链接。")
         } catch {
-            message = (error as? LocalizedError)?.errorDescription ?? "操作失败，请重试。"
+            message = (error as? LocalizedError)?.errorDescription ?? L10n.tr("操作失败，请重试。")
         }
     }
 
@@ -79,7 +79,7 @@ final class TOTPModel: ObservableObject {
         selected = nil
         copied = false
         selected = try await store.load(id: id)
-        if selected == nil { message = "账户已被移除，请重新读取钥匙串。" }
+        if selected == nil { message = L10n.tr("账户已被移除，请重新读取钥匙串。") }
     }
 
     func delete(_ id: UUID) async {
@@ -150,7 +150,7 @@ final class TOTPModel: ObservableObject {
         let pasteboard = NSPasteboard.general
         pasteboard.clearContents()
         guard pasteboard.writeObjects([Self.clipboardItem(code)]) else {
-            message = "复制失败，请重试。"
+            message = L10n.tr("复制失败，请重试。")
             return
         }
         copied = true
@@ -166,9 +166,11 @@ struct TOTPView: View {
     @ObservedObject var model: TOTPModel
     let onBack: () -> Void
     let onLayoutChange: () -> Void
+    var localeRevision: UInt64 = 0
     @State private var pendingDeletion: SavedTOTPAccountSummary?
 
     var body: some View {
+        let _ = localeRevision
         VStack(alignment: .leading, spacing: 9) {
             header
             if model.adding {
@@ -177,9 +179,9 @@ struct TOTPView: View {
                 if let selected = model.selected {
                     codeCard(selected)
                 } else if model.busy {
-                    Text("正在读取钥匙串…").foregroundStyle(.secondary)
+                    Text(L10n.tr("正在读取钥匙串…")).foregroundStyle(.secondary)
                 } else if model.accounts.isEmpty && model.message == nil {
-                    Text("尚未保存 2FA 账户，点击右上角 + 添加或导入二维码")
+                    Text(L10n.tr("尚未保存 2FA 账户，点击右上角 + 添加或导入二维码"))
                         .foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                         .padding(.vertical, 14)
@@ -192,7 +194,7 @@ struct TOTPView: View {
                         .foregroundStyle(.orange)
                         .fixedSize(horizontal: false, vertical: true)
                     if !model.adding {
-                        Button("重试读取") { Task { await model.reload(clearingCache: true) } }
+                        Button(L10n.tr("重试读取")) { Task { await model.reload(clearingCache: true) } }
                             .fixedSize()
                     }
                 }
@@ -207,25 +209,25 @@ struct TOTPView: View {
             }
         }
         .task { await model.reload() }
-        .alert("删除共享账户？", isPresented: Binding(
+        .alert(L10n.tr("删除共享账户？"), isPresented: Binding(
             get: { pendingDeletion != nil },
             set: { if !$0 { pendingDeletion = nil } }
         ), presenting: pendingDeletion) { account in
-            Button("取消", role: .cancel) {}
-            Button("删除", role: .destructive) { Task { await model.delete(account.id) } }
+            Button(L10n.tr("取消"), role: .cancel) {}
+            Button(L10n.tr("删除"), role: .destructive) { Task { await model.delete(account.id) } }
         } message: { account in
-            Text("“\(account.label)”也会从 LocalTOTP 中删除。请确保已备份密钥，此操作无法撤销。")
+            Text(L10n.fmt("“{0}”也会从 LocalTOTP 中删除。请确保已备份密钥，此操作无法撤销。", account.label))
         }
     }
 
     private var header: some View {
         HStack(spacing: 10) {
             Button(action: onBack) {
-                Label("返回", systemImage: "chevron.left")
+                Label(L10n.tr("返回"), systemImage: "chevron.left")
                     .foregroundStyle(.secondary)
                     .font(.system(size: 11))
             }
-            Text("2FA 验证码").font(.system(size: 13, weight: .semibold))
+            Text(L10n.tr("2FA 验证码")).font(.system(size: 13, weight: .semibold))
             Spacer()
             Button {
                 if model.adding {
@@ -237,13 +239,13 @@ struct TOTPView: View {
             } label: {
                 Image(systemName: model.adding ? "xmark" : "plus").frame(width: 20, height: 20)
             }
-            .help(model.adding ? "取消添加" : "添加账户")
+            .help(model.adding ? L10n.tr("取消添加") : L10n.tr("添加账户"))
             Button {
                 Task { await model.reload(clearingCache: true) }
             } label: {
                 Image(systemName: "arrow.clockwise").frame(width: 20, height: 20)
             }
-            .help("重新读取钥匙串")
+            .help(L10n.tr("重新读取钥匙串"))
         }
         .buttonStyle(.plain)
     }
@@ -260,15 +262,15 @@ struct TOTPView: View {
                             .privacySensitive()
                     }
                     .buttonStyle(.plain)
-                    .help("复制验证码")
+                    .help(L10n.tr("复制验证码"))
                     Spacer()
-                    Button(model.copied ? "已复制 ✓" : "复制", action: model.copy)
+                    Button(model.copied ? L10n.tr("已复制 ✓") : L10n.tr("复制"), action: model.copy)
                         .buttonStyle(.borderedProminent)
                 }
                 HStack(spacing: 10) {
                     ProgressView(value: Double(remaining), total: Double(account.configuration.period))
                         .tint(remaining <= 5 ? .orange : .accentColor)
-                    Text("剩余 \(remaining)s")
+                    Text(L10n.fmt("剩余 {0}s", String(remaining)))
                         .monospacedDigit().foregroundStyle(.secondary)
                 }
             }
@@ -298,7 +300,7 @@ struct TOTPView: View {
                             Image(systemName: "trash").foregroundStyle(.secondary)
                                 .frame(width: 22, height: 22)
                         }
-                        .help("删除账户")
+                        .help(L10n.tr("删除账户"))
                     }
                     .padding(.horizontal, 6)
                     .frame(height: 30)
@@ -314,37 +316,37 @@ struct TOTPView: View {
     private var form: some View {
         VStack(alignment: .leading, spacing: 9) {
             Button(action: chooseImage) {
-                Label("导入二维码图片…", systemImage: "qrcode.viewfinder")
+                Label(L10n.tr("导入二维码图片…"), systemImage: "qrcode.viewfinder")
             }
-            TextField("账户名称（如 GitHub / OpenAI）", text: $model.form.label)
-            SecureField("Base32 密钥 或 otpauth:// 链接", text: Binding(
+            TextField(L10n.tr("账户名称（如 GitHub / OpenAI）"), text: $model.form.label)
+            SecureField(L10n.tr("Base32 密钥 或 otpauth:// 链接"), text: Binding(
                 get: { model.form.input }, set: model.setInput
             ))
-            DisclosureGroup("高级参数", isExpanded: $model.advanced) {
+            DisclosureGroup(L10n.tr("高级参数"), isExpanded: $model.advanced) {
                 VStack(spacing: 6) {
-                    Picker("算法", selection: $model.form.algorithm) {
+                    Picker(L10n.tr("算法"), selection: $model.form.algorithm) {
                         ForEach(TOTPAlgorithm.allCases, id: \.self) { algorithm in
                             Text(algorithm.rawValue.replacingOccurrences(of: "SHA", with: "SHA-")).tag(algorithm)
                         }
                     }
                     HStack {
-                        Picker("位数", selection: $model.form.digits) {
+                        Picker(L10n.tr("位数"), selection: $model.form.digits) {
                             Text("6").tag(6)
                             Text("8").tag(8)
                         }
-                        Text("周期")
+                        Text(L10n.tr("周期"))
                         TextField("30", text: $model.form.period).frame(width: 54)
-                        Text("秒")
+                        Text(L10n.tr("秒"))
                     }
                 }
                 .pickerStyle(.segmented)
                 .padding(.top, 5)
             }
             HStack {
-                Text("与 LocalTOTP 共用钥匙串").font(.caption).foregroundStyle(.secondary)
+                Text(L10n.tr("与 LocalTOTP 共用钥匙串")).font(.caption).foregroundStyle(.secondary)
                 Spacer()
-                Button("取消", action: model.cancelForm)
-                Button("保存账户") { Task { await model.save() } }
+                Button(L10n.tr("取消"), action: model.cancelForm)
+                Button(L10n.tr("保存账户")) { Task { await model.save() } }
                     .buttonStyle(.borderedProminent)
             }
         }
@@ -356,7 +358,7 @@ struct TOTPView: View {
         panel.allowedContentTypes = [.image]
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
-        panel.prompt = "导入"
+        panel.prompt = L10n.tr("导入")
         panel.level = .modalPanel
         let previous = NSWorkspace.shared.frontmostApplication
         NSApp.activate(ignoringOtherApps: true)

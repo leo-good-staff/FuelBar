@@ -45,35 +45,35 @@ public enum QRImportError: Error, Equatable, LocalizedError, Sendable {
     public var errorDescription: String? {
         switch self {
         case .malformedURI:
-            return "二维码内容不是有效的认证链接。"
+            return L10n.tr("二维码内容不是有效的认证链接。")
         case .unsupportedScheme:
-            return "只支持 otpauth:// 认证链接。"
+            return L10n.tr("只支持 otpauth:// 认证链接。")
         case .unsupportedType:
-            return "只支持基于时间的 totp 认证链接。"
+            return L10n.tr("只支持基于时间的 totp 认证链接。")
         case .invalidLabel:
-            return "认证链接缺少有效的账户标签。"
+            return L10n.tr("认证链接缺少有效的账户标签。")
         case .invalidSecret:
-            return "认证链接中的 Base32 密钥无效。"
+            return L10n.tr("认证链接中的 Base32 密钥无效。")
         case .missingSecret:
-            return "认证链接缺少 secret 密钥。"
+            return L10n.tr("认证链接缺少 secret 密钥。")
         case .duplicateField(let field):
-            return "认证链接包含重复字段：\(field)。"
+            return L10n.fmt("认证链接包含重复字段：{0}。", field)
         case .invalidAlgorithm:
-            return "算法必须是 SHA1、SHA256 或 SHA512。"
+            return L10n.tr("算法必须是 SHA1、SHA256 或 SHA512。")
         case .invalidDigits:
-            return "验证码位数必须是 6 或 8。"
+            return L10n.tr("验证码位数必须是 6 或 8。")
         case .invalidPeriod:
-            return "验证码周期必须是正整数。"
+            return L10n.tr("验证码周期必须是正整数。")
         case .invalidQRCodeImage:
-            return "无法读取二维码图片。"
+            return L10n.tr("无法读取二维码图片。")
         case .noQRCodeFound:
-            return "图片中未找到二维码。"
+            return L10n.tr("图片中未找到二维码。")
         case .multipleQRCodes:
-            return "图片中包含多个二维码，请只保留一个。"
+            return L10n.tr("图片中包含多个二维码，请只保留一个。")
         case .qrCodeWithoutText:
-            return "二维码不包含可读取的文本。"
+            return L10n.tr("二维码不包含可读取的文本。")
         case .visionFailure:
-            return "二维码识别失败，请换用清晰的图片。"
+            return L10n.tr("二维码识别失败，请换用清晰的图片。")
         }
     }
 }

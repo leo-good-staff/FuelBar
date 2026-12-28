@@ -20,6 +20,7 @@ if [[ -f "$daemon/export_registry.py" ]]; then
     "${PYTHON_BIN:-python3}" -B "$daemon/export_registry.py" > "$SHARE_DIR/provider-registry.json"
 fi
 cp "$SRC" "$DEST"
+rsync -a --delete "$SCRIPT_DIR/../locales/" "$SHARE_DIR/locales/"
 chmod 0755 "$DEST"
 ln -sf "$DEST" "$LINK"
 

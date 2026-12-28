@@ -1,0 +1,13 @@
+{
+  "version": 1,
+  "code": "ja",
+  "display_name": "日本語",
+  "match_prefixes": [
+    "ja"
+  ],
+  "fallback": "en",
+  "messages": {
+    "当前显示": "表示中",
+    "当前显示  {0}": "表示中  {0}"
+  }
+}

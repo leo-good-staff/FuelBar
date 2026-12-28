@@ -34,52 +34,52 @@ struct OverviewToolbar: View {
         let compact = session.plan.columns == 2
         HStack(spacing: compact ? 4 : 7) {
             if let name = session.naming {
-                TextField("组名（1–20 字）", text: Binding(
+                TextField(L10n.tr("组名（1–20 字）"), text: Binding(
                     get: { session.naming?.id == name.id ? session.naming?.text ?? "" : "" },
                     set: { session.updateName($0, token: name.id) }
                 ))
                 .focused($focused)
                 .onAppear { focused = true }
                 .onSubmit { session.submitName(name.id) }
-                Button("取消命名") { if name.id == session.naming?.id { session.escape() } }
-                Button("确认名称") { session.submitName(name.id) }.buttonStyle(.borderedProminent)
+                Button(L10n.tr("取消命名")) { if name.id == session.naming?.id { session.escape() } }
+                Button(L10n.tr("确认名称")) { session.submitName(name.id) }.buttonStyle(.borderedProminent)
             } else if let prompt = session.confirmation {
-                Text(prompt == .reset ? "恢复默认布局？" : "卡片将回到未分组")
+                Text(prompt == .reset ? L10n.tr("恢复默认布局？") : L10n.tr("卡片将回到未分组"))
                 Spacer(minLength: 0)
-                Button("取消") { session.perform(token) { session.escape() } }
-                Button(prompt == .reset ? "确认恢复" : "删除组", role: .destructive) {
+                Button(L10n.tr("取消")) { session.perform(token) { session.escape() } }
+                Button(prompt == .reset ? L10n.tr("确认恢复") : L10n.tr("删除组"), role: .destructive) {
                     session.perform(token) { session.confirm(prompt) }
                 }
             } else {
-                Picker("列数", selection: Binding(
+                Picker(L10n.tr("列数"), selection: Binding(
                     get: { session.layout.preferredColumns },
                     set: { count in session.perform(token) { session.change(.columns(count)) } }
                 )) {
-                    Text("二列").tag(2)
-                    Text("三列").tag(3)
+                    Text(L10n.tr("二列")).tag(2)
+                    Text(L10n.tr("三列")).tag(3)
                 }
                 .labelsHidden()
                 .pickerStyle(.segmented)
                 .frame(width: compact ? 72 : 92)
                 .help(session.plan.columns != session.layout.preferredColumns
-                      ? "当前屏幕宽度不足，暂用二列，宽屏恢复三列" : "选择首页列数")
-                Picker("同源卡片", selection: Binding(
+                      ? L10n.tr("当前屏幕宽度不足，暂用二列，宽屏恢复三列") : L10n.tr("选择首页列数"))
+                Picker(L10n.tr("同源卡片"), selection: Binding(
                     get: { session.layout.mergeProviderCards },
                     set: { merge in session.perform(token) { session.change(.mergeProviderCards(merge)) } }
                 )) {
-                    Text("合卡").tag(true)
-                    Text("单卡").tag(false)
+                    Text(L10n.tr("合卡")).tag(true)
+                    Text(L10n.tr("单卡")).tag(false)
                 }
                 .labelsHidden()
                 .pickerStyle(.segmented)
                 .frame(width: compact ? 72 : 92)
-                .help("合并或拆分同组的 Antigravity 卡片")
-                Button("新建组") { session.perform(token) { session.startNaming(nil) } }
-                Button("撤销") { session.perform(token) { session.undo() } }
+                .help(L10n.tr("合并或拆分同组的 Antigravity 卡片"))
+                Button(L10n.tr("新建组")) { session.perform(token) { session.startNaming(nil) } }
+                Button(L10n.tr("撤销")) { session.perform(token) { session.undo() } }
                     .disabled(!session.canUndo)
                 Spacer(minLength: 0)
-                Button("取消") { session.perform(token) { session.cancel() } }
-                Button("完成") { session.perform(token) { session.finish() } }
+                Button(L10n.tr("取消")) { session.perform(token) { session.cancel() } }
+                Button(L10n.tr("完成")) { session.perform(token) { session.finish() } }
                     .buttonStyle(.borderedProminent)
             }
         }
@@ -99,8 +99,8 @@ struct OverviewHeading: View {
             Spacer(minLength: 0)
             if let id = heading.id, let token = session.editID {
                 Menu {
-                    Button("改名") { session.perform(token) { session.startNaming(id) } }
-                    Button("删除组…", role: .destructive) { session.perform(token) { session.ask(.delete(id)) } }
+                    Button(L10n.tr("改名")) { session.perform(token) { session.startNaming(id) } }
+                    Button(L10n.tr("删除组…"), role: .destructive) { session.perform(token) { session.ask(.delete(id)) } }
                 } label: {
                     Image(systemName: "ellipsis.circle").frame(width: 28, height: 20)
                 }
@@ -108,7 +108,7 @@ struct OverviewHeading: View {
                 .menuIndicator(.hidden)
                 .fixedSize()
                 .disabled(!session.canDrag)
-                .accessibilityLabel("组操作")
+                .accessibilityLabel(L10n.tr("组操作"))
             }
         }
         .foregroundStyle(.secondary)
@@ -119,11 +119,11 @@ struct OverviewContextMenu: View {
     @ObservedObject var session: OverviewSession
     var body: some View {
         if let token = session.editID {
-            Button("恢复默认布局…") { session.perform(token) { session.ask(.reset) } }
+            Button(L10n.tr("恢复默认布局…")) { session.perform(token) { session.ask(.reset) } }
                 .disabled(!session.canDrag)
         } else {
-            Button("编辑布局") { session.begin() }
-            Button(session.layout.mergeProviderCards ? "拆分为独立单卡" : "合并 Antigravity 双卡") {
+            Button(L10n.tr("编辑布局")) { session.begin() }
+            Button(session.layout.mergeProviderCards ? L10n.tr("拆分为独立单卡") : L10n.tr("合并 Antigravity 双卡")) {
                 session.toggleMergeProviderCards()
             }
         }
@@ -158,6 +158,7 @@ struct OverviewButton: NSViewRepresentable {
     func makeNSView(context: Context) -> Button {
         let button = Button()
         button.isBordered = false
+        button.cell?.usesSingleLineMode = true
         button.contentTintColor = .controlAccentColor
         button.target = button
         button.action = #selector(Button.invoke)
@@ -183,11 +184,11 @@ struct AccountSwitcher: View {
 
     var body: some View {
         HStack(spacing: 0) {
-            OverviewButton(label: "上一个账号", title: "‹", help: "上一个账号", fontSize: 15) { cycle(-1) }
+            OverviewButton(label: L10n.tr("上一个账号"), title: "‹", help: L10n.tr("上一个账号"), fontSize: 15) { cycle(-1) }
                 .frame(width: 14, height: 16)
             Text("\((account.index ?? 0) + 1)/\(account.count)")
                 .font(.system(size: 8.5).monospacedDigit()).foregroundStyle(.secondary)
-            OverviewButton(label: "下一个账号", title: "›", help: "下一个账号", fontSize: 15) { cycle(1) }
+            OverviewButton(label: L10n.tr("下一个账号"), title: "›", help: L10n.tr("下一个账号"), fontSize: 15) { cycle(1) }
                 .frame(width: 14, height: 16)
         }
         .fixedSize()

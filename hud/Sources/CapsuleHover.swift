@@ -249,7 +249,7 @@ struct CapsuleCard: View {
             let interactive = ring.overflow == 0 && (ring.channels.first?.accountCount ?? 0) > 1 && onCycleAccount != nil
             VStack(alignment: .leading, spacing: 6) {
                 if ring.overflow > 0 {
-                    Text("其他渠道 · \(ring.overflow)").font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
+                    Text(L10n.fmt("其他渠道 · {0}", String(ring.overflow))).font(.system(size: 11, weight: .medium)).foregroundStyle(.secondary)
                     Divider()
                 }
                 ForEach(ring.channels) { item in
@@ -265,18 +265,18 @@ struct CapsuleCard: View {
                                 Button { onCycleAccount(item.id, -1) } label: {
                                     Image(systemName: "chevron.left").frame(width: 17, height: 18).contentShape(Rectangle())
                                 }
-                                .accessibilityLabel("上一个账号")
+                                .accessibilityLabel(L10n.tr("上一个账号"))
                                 Text("\((item.accountIndex ?? 0) + 1)/\(item.accountCount)").foregroundStyle(.secondary)
                                 Button { onCycleAccount(item.id, 1) } label: {
                                     Image(systemName: "chevron.right").frame(width: 17, height: 18).contentShape(Rectangle())
                                 }
-                                .accessibilityLabel("下一个账号")
+                                .accessibilityLabel(L10n.tr("下一个账号"))
                             }
                             .font(.system(size: 10, weight: .medium).monospacedDigit()).buttonStyle(.plain).fixedSize()
                         }
-                        if item.isStale { badge("数据已过期", .secondary) }
+                        if item.isStale { badge(L10n.tr("数据已过期"), .secondary) }
                         if ring.overflow > 0, let alert = item.alert {
-                            badge(alert.badge, alert.isError ? HUDPalette.pacingProtection : HUDPalette.credits)
+                            badge(alert.displayBadge, alert.isError ? HUDPalette.pacingProtection : HUDPalette.credits)
                         }
                         VStack(alignment: .trailing, spacing: 1) {
                             Text(item.value).font(.system(size: ring.overflow > 0 ? 12 : 15, weight: .semibold,
@@ -320,7 +320,7 @@ struct CapsuleCard: View {
         ForEach(item.periods.indices, id: \.self) { index in
             let period = item.periods[index]
             HStack(spacing: 6) {
-                Text(verbatim: period.title)
+                Text(verbatim: period.displayTitle)
                     .foregroundStyle(period.customColor.map { AnyShapeStyle($0.color) } ?? AnyShapeStyle(.secondary))
                     .frame(minWidth: 20, alignment: .leading)
                 marker(period.remaining)
@@ -334,7 +334,7 @@ struct CapsuleCard: View {
         }
         if let credits = item.credits {
             HStack {
-                Text("积分").foregroundStyle(.secondary)
+                Text(L10n.tr("积分")).foregroundStyle(.secondary)
                 Spacer(minLength: 2)
                 Text(verbatim: credits).fontWeight(.medium).foregroundStyle(HUDPalette.credits)
             }
@@ -342,8 +342,8 @@ struct CapsuleCard: View {
         }
         if let alert = item.alert {
             HStack(alignment: .firstTextBaseline, spacing: 5) {
-                badge(alert.badge, alert.isError ? HUDPalette.pacingProtection : HUDPalette.credits)
-                Text(verbatim: alert.detail).font(.system(size: 11)).fixedSize(horizontal: false, vertical: true)
+                badge(alert.displayBadge, alert.isError ? HUDPalette.pacingProtection : HUDPalette.credits)
+                Text(verbatim: alert.displayDetail).font(.system(size: 11)).fixedSize(horizontal: false, vertical: true)
             }
         }
     }

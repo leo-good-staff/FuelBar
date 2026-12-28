@@ -27,7 +27,7 @@ enum DaemonConfigError: LocalizedError, Equatable {
     var errorDescription: String? {
         switch self {
         case .corrupt(let path):
-            return "采集配置文件格式损坏，已保留原文件（\(path)），请修复后重试。"
+            return L10n.fmt("采集配置文件格式损坏，已保留原文件（{0}），请修复后重试。", path)
         case .invalid(let reason):
             return reason
         }
@@ -109,7 +109,7 @@ struct DaemonSettings: Equatable {
         guard !ids.isEmpty, ids.count == pollingLanes.count, pollingLanes.allSatisfy({
             DaemonProvider.isValidID($0.id) && PollingLane.validName($0.name)
                 && Self.intervalRange.contains($0.intervalSec)
-        }) else { throw DaemonConfigError.invalid("请检查通道名称和间隔（1–120 分钟）。") }
+        }) else { throw DaemonConfigError.invalid(L10n.tr("请检查通道名称和间隔（1–120 分钟）。")) }
 
         let active = registry.isEmpty ? DaemonProviderMeta.builtInDefaults : registry
         let names = Dictionary(uniqueKeysWithValues: active.map { ($0.id, $0.displayName) })
@@ -117,11 +117,11 @@ struct DaemonSettings: Equatable {
         var normalizedTimeouts: [String: Double] = [:]
         for (rawKey, timeout) in result.timeouts {
             guard let key = DaemonProvider.canonical(rawKey, registry: active) else {
-                throw DaemonConfigError.invalid("无效的渠道 ID：\(rawKey)")
+                throw DaemonConfigError.invalid(L10n.fmt("无效的渠道 ID：{0}", rawKey))
             }
             let label = names[key] ?? key.capitalized
             guard timeout.isFinite, DaemonSettings.timeoutRange.contains(timeout) else {
-                throw DaemonConfigError.invalid("\(label) 超时须在 5 到 180 秒之间。")
+                throw DaemonConfigError.invalid(L10n.fmt("{0} 超时须在 5 到 180 秒之间。", label))
             }
             normalizedTimeouts[key] = timeout
         }
@@ -129,11 +129,11 @@ struct DaemonSettings: Equatable {
         var normalizedRetries: [String: Int] = [:]
         for (rawKey, retry) in result.retries {
             guard let key = DaemonProvider.canonical(rawKey, registry: active) else {
-                throw DaemonConfigError.invalid("无效的渠道 ID：\(rawKey)")
+                throw DaemonConfigError.invalid(L10n.fmt("无效的渠道 ID：{0}", rawKey))
             }
             let label = names[key] ?? key.capitalized
             guard DaemonSettings.retryRange.contains(retry) else {
-                throw DaemonConfigError.invalid("\(label) 重试次数须在 0 到 3 次之间。")
+                throw DaemonConfigError.invalid(L10n.fmt("{0} 重试次数须在 0 到 3 次之间。", label))
             }
             normalizedRetries[key] = retry
         }
@@ -141,12 +141,12 @@ struct DaemonSettings: Equatable {
         var normalizedLanes: [String: String] = [:]
         for (rawKey, rawLane) in result.providerLanes {
             guard let key = DaemonProvider.canonical(rawKey, registry: active) else {
-                throw DaemonConfigError.invalid("无效的渠道 ID：\(rawKey)")
+                throw DaemonConfigError.invalid(L10n.fmt("无效的渠道 ID：{0}", rawKey))
             }
             let lane = PollingLane.normalized(rawLane)
             let label = names[key] ?? key.capitalized
             guard ids.contains(lane) else {
-                throw DaemonConfigError.invalid("\(label) 目标通道已不存在，请重新打开设置。")
+                throw DaemonConfigError.invalid(L10n.fmt("{0} 目标通道已不存在，请重新打开设置。", label))
             }
             normalizedLanes[key] = lane
         }
@@ -233,7 +233,7 @@ final class DaemonConfigStore {
             var document = try readDocument()
             let latest = Self.settings(from: document, registry: registry)
             let base = baseline ?? .defaults(for: registry)
-            let conflict = DaemonConfigError.invalid("采集通道已变化，请重新打开设置后确认。")
+            let conflict = DaemonConfigError.invalid(L10n.tr("采集通道已变化，请重新打开设置后确认。"))
             var result = reset ? settings : latest
             if !reset {
                 if settings.pollingLanes != base.pollingLanes {

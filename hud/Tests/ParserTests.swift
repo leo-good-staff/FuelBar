@@ -1185,6 +1185,11 @@ private func testRolePools() {
             {"model": "gemini-4-hydrogen-high", "quota_pct": 95.0}
           ]
         },
+        "researcher": {
+          "role": "researcher", "state": "ok",
+          "candidates": [{"model": "research-pro", "provider": "codex", "effort": "high", "weight": 2, "eligible": true}],
+          "preview": [{"model": "research-pro"}]
+        },
         "planner": {
           "role": "planner",
           "state": "ok",
@@ -1209,8 +1214,10 @@ private func testRolePools() {
     }
     """))
 
-    check(RolePoolFormatter.orderedRoleKeys(in: multiRoleAO.rotationRoles) == ["worker", "planner", "reviewer"],
-          "role keys keep Worker, Planner, Reviewer order")
+    check(RolePoolFormatter.orderedRoleKeys(in: multiRoleAO.rotationRoles) == ["worker", "researcher", "planner", "reviewer"],
+          "role keys keep Worker, Researcher, Planner, Reviewer order")
+    check(multiRoleAO.pool(for: "researcher")?.candidates.first?.model == "research-pro" &&
+          multiRoleAO.pool(for: "researcher")?.previewModels == ["research-pro"], "researcher pool parses independently")
     check(multiRoleAO.pool(for: "worker")?.candidates.count == 2, "worker pool parses 2 candidates")
     check(multiRoleAO.pool(for: "planner")?.candidates.count == 2, "planner pool parses 2 candidates")
     check(multiRoleAO.pool(for: "reviewer")?.candidates.count == 2, "reviewer pool parses 2 candidates")
@@ -1263,15 +1270,16 @@ private func testRolePools() {
               "legacy candidate defaults effort/channel/fast cleanly")
     }
 
-    // Extra custom role is appended after primary 3 roles in sorted order
+    // Extra custom role is appended after primary 4 roles in sorted order
     let extraRoles = [
         "worker": RoleRotationPool(role: "worker", state: "ok", candidates: [], previewModels: [], omittedCount: 0),
         "zeta": RoleRotationPool(role: "zeta", state: "ok", candidates: [], previewModels: [], omittedCount: 0),
         "alpha": RoleRotationPool(role: "alpha", state: "ok", candidates: [], previewModels: [], omittedCount: 0),
     ]
-    check(RolePoolFormatter.orderedRoleKeys(in: extraRoles) == ["worker", "planner", "reviewer", "alpha", "zeta"],
-          "extra roles sort alphabetically after primary 3 roles")
+    check(RolePoolFormatter.orderedRoleKeys(in: extraRoles) == ["worker", "researcher", "planner", "reviewer", "alpha", "zeta"],
+          "extra roles sort alphabetically after primary 4 roles")
     check(RolePoolFormatter.displayName(for: "worker") == "Worker"
+          && RolePoolFormatter.displayName(for: "researcher") == "Researcher"
           && RolePoolFormatter.displayName(for: "planner") == "Planner"
           && RolePoolFormatter.displayName(for: "reviewer") == "Reviewer",
           "role display names map cleanly")

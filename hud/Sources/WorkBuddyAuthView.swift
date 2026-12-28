@@ -3,8 +3,9 @@ import WebKit
 
 @MainActor
 final class WorkBuddyLogin: NSObject, ObservableObject, WKNavigationDelegate, WKUIDelegate {
-    static let prompt = "请先在下方网页登录 WorkBuddy 账号，登录后点击右上角同步"
-    @Published var message = prompt
+    static var prompt: String { L10n.tr("请先在下方网页登录 WorkBuddy 账号，登录后点击右上角同步") }
+    @Published private var feedback: String?
+    var message: String { feedback ?? Self.prompt }
     @Published var connected = false
     @Published var syncing = false
     weak var web: WKWebView?
@@ -45,7 +46,7 @@ final class WorkBuddyLogin: NSObject, ObservableObject, WKNavigationDelegate, WK
         guard !syncing else { pending = true; return }
         syncing = true
         connected = false
-        message = "正在同步登录态…"
+        feedback = L10n.tr("正在同步登录态…")
         Task {
             defer {
                 syncing = false
@@ -53,11 +54,11 @@ final class WorkBuddyLogin: NSObject, ObservableObject, WKNavigationDelegate, WK
             }
             let cookies = await web.configuration.websiteDataStore.httpCookieStore.allCookies()
             let header = WorkBuddySessionStore.header(cookies)
-            guard !header.isEmpty else { message = Self.prompt; return }
+            guard !header.isEmpty else { feedback = nil; return }
             let previous = try? store.read()
             do {
                 guard let agent = try await Self.userAgent(web) else {
-                    message = "无法读取浏览器信息，请刷新网页"
+                    feedback = L10n.tr("无法读取浏览器信息，请刷新网页")
                     return
                 }
                 try store.save(cookie: header, userAgent: agent)
@@ -70,11 +71,11 @@ final class WorkBuddyLogin: NSObject, ObservableObject, WKNavigationDelegate, WK
                 let gauges = result?["gauges"] as? [[String: Any]]
                 connected = status == "ok" && gauges?.contains { $0["period"] as? String == "月"
                     && ParserUtil.num($0["remaining_pct"]) != nil } == true
-                message = connected ? "已连接并同步额度 ✓" :
-                    (status == "auth_required" ? Self.prompt : "额度同步异常，请稍后重试")
+                feedback = connected ? L10n.tr("已连接并同步额度 ✓") :
+                    (status == "auth_required" ? nil : L10n.tr("额度同步异常，请稍后重试"))
                 onRefresh()
             } catch {
-                message = "同步失败，请检查余量守护进程后重试"
+                feedback = L10n.tr("同步失败，请检查余量守护进程后重试")
             }
             // An anonymous landing page must not replace a previously saved login.
             if !connected, let previous, let old = previous["cookie"], let agent = previous["user_agent"],
@@ -115,12 +116,12 @@ struct WorkBuddyAuthView: View {
     var body: some View {
         VStack(spacing: 8) {
             HStack {
-                Button(action: onBack) { Label("返回", systemImage: "chevron.left") }
-                Text("连接 WorkBuddy").font(.headline)
+                Button(action: onBack) { Label(L10n.tr("返回"), systemImage: "chevron.left") }
+                Text(L10n.tr("连接 WorkBuddy")).font(.headline)
                 Spacer()
-                Button("同步登录态") { login.sync() }.disabled(login.syncing)
+                Button(L10n.tr("同步登录态")) { login.sync() }.disabled(login.syncing)
                 Button(action: { login.web?.reload() }) { Image(systemName: "arrow.clockwise") }
-                    .help("刷新网页")
+                    .help(L10n.tr("刷新网页"))
             }
             Text(login.message).font(.caption)
                 .foregroundStyle(login.connected ? Color.green : Color.secondary)

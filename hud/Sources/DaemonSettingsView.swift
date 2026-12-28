@@ -3,7 +3,7 @@ import AppKit
 import UniformTypeIdentifiers
 
 final class DaemonSettingsModel: ObservableObject {
-    static let savedHint = "已保存 · 守护进程自动热生效（无需重启）"
+    static var savedHint: String { L10n.tr("已保存 · 守护进程自动热生效（无需重启）") }
 
     @Published var providers: [DaemonProviderMeta] = DaemonProviderMeta.builtInDefaults
     @Published var pollingLanes = DaemonSettings.initialLanes
@@ -52,7 +52,7 @@ final class DaemonSettingsModel: ObservableObject {
             loadError = nil
         } catch {
             providers = baseRegistry
-            loadError = (error as? LocalizedError)?.errorDescription ?? "无法读取采集配置文件。"
+            loadError = (error as? LocalizedError)?.errorDescription ?? L10n.tr("无法读取采集配置文件。")
         }
     }
 
@@ -82,7 +82,7 @@ final class DaemonSettingsModel: ObservableObject {
         let duplicate = pollingLanes.contains {
             $0.id != lane.id && $0.name == lane.name && $0.minutes == lane.minutes
         }
-        return "\(lane.name) · \(lane.minutes)分钟" + (duplicate ? " · \(lane.id)" : "")
+        return L10n.fmt("{0} · {1}分钟", lane.displayName, String(lane.minutes)) + (duplicate ? " · \(lane.id)" : "")
     }
 
     func setMinutes(_ id: String, _ minutes: Int) {
@@ -113,7 +113,7 @@ final class DaemonSettingsModel: ObservableObject {
         guard let id = renaming, let index = pollingLanes.firstIndex(where: { $0.id == id }) else { return true }
         let name = renameText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard PollingLane.validName(name) else {
-            message = "通道名须为 1–24 个可打印字符。"
+            message = L10n.tr("通道名须为 1–24 个可打印字符。")
             return false
         }
         pollingLanes[index].name = name
@@ -178,7 +178,7 @@ final class DaemonSettingsModel: ObservableObject {
     @discardableResult
     func save() -> Bool {
         if loadError != nil {
-            message = "配置文件格式损坏，请先修复后再保存。"
+            message = L10n.tr("配置文件格式损坏，请先修复后再保存。")
             return false
         }
         do {
@@ -191,14 +191,14 @@ final class DaemonSettingsModel: ObservableObject {
             message = Self.savedHint
             return true
         } catch {
-            message = (error as? LocalizedError)?.errorDescription ?? "保存失败。"
+            message = (error as? LocalizedError)?.errorDescription ?? L10n.tr("保存失败。")
             return false
         }
     }
 
     func restoreDefaults() {
         apply(DaemonSettings.defaults(for: providers), reset: true)
-        message = "已恢复默认值，点击「保存采集设置」生效"
+        message = L10n.tr("已恢复默认值，点击「保存采集设置」生效")
     }
 
     func openConfigFile() {
@@ -210,7 +210,7 @@ final class DaemonSettingsModel: ObservableObject {
                 throw CocoaError(.fileReadUnknown, userInfo: [NSURLErrorKey: store.fileURL])
             }
         } catch {
-            message = (error as? LocalizedError)?.errorDescription ?? "无法打开配置文件。"
+            message = (error as? LocalizedError)?.errorDescription ?? L10n.tr("无法打开配置文件。")
         }
     }
 }
@@ -220,7 +220,26 @@ private enum SettingsLaneColors {
     static let slowText = PeriodColorStore.adaptive(light: 0xB45309, dark: 0xFBBF24)
 }
 
+private extension PollingLane {
+    var displayName: String {
+        switch (id, name) {
+        case ("fast", "快通道"): return L10n.tr("快通道")
+        case ("slow", "慢通道"): return L10n.tr("慢通道")
+        default:
+            if id.hasPrefix("lane-"), name.hasPrefix("通道 "), let number = Int(name.dropFirst(3)),
+               name == "通道 \(number)" {
+                return L10n.fmt("通道 {0}", String(number))
+            }
+            return name
+        }
+    }
+}
+
 extension DaemonProviderMeta {
+    fileprivate func settingsName(_ name: String) -> String {
+        id == "alibabatokenplan" && name == "百炼" ? L10n.tr("百炼") : name
+    }
+
     var iconChannels: [String] {
         var seen = Set<String>()
         return channelIDs.filter { !$0.isEmpty && seen.insert($0).inserted }
@@ -249,6 +268,7 @@ struct DaemonSettingsView: View {
     @State private var iconError: String?
     let onBack: () -> Void
     let onLayoutChange: () -> Void
+    var localeRevision: UInt64 = 0
 
     private var providerHeight: CGFloat {
         if showPeriodChannels { return 86 }
@@ -260,6 +280,7 @@ struct DaemonSettingsView: View {
     }
 
     var body: some View {
+        let _ = localeRevision
         VStack(alignment: .leading, spacing: 6) {
             header
             capsuleSize
@@ -270,7 +291,7 @@ struct DaemonSettingsView: View {
             }
             .frame(maxHeight: providerHeight)
             PeriodColorSettings(providers: model.providers, icons: icons, colors: periodColors,
-                                expanded: $showPeriodChannels)
+                                expanded: $showPeriodChannels, localeRevision: localeRevision)
             footer
         }
         .font(.system(size: 12))
@@ -286,11 +307,11 @@ struct DaemonSettingsView: View {
     private var header: some View {
         HStack(spacing: 10) {
             Button(action: onBack) {
-                Label("返回", systemImage: "chevron.left")
+                Label(L10n.tr("返回"), systemImage: "chevron.left")
                     .foregroundStyle(.secondary)
                     .font(.system(size: 11))
             }
-            Text("采集设置").font(.system(size: 13, weight: .semibold))
+            Text(L10n.tr("采集设置")).font(.system(size: 13, weight: .semibold))
             Spacer()
             Button {
                 model.openConfigFile()
@@ -299,7 +320,7 @@ struct DaemonSettingsView: View {
                     .frame(width: 20, height: 20)
                     .contentShape(Rectangle())
             }
-            .help("打开 daemon-config.json")
+            .help(L10n.tr("打开 daemon-config.json"))
         }
         .buttonStyle(.plain)
     }
@@ -312,21 +333,21 @@ struct DaemonSettingsView: View {
             set: { capsuleScalePct.wrappedValue = Int($0.rounded()) }
         )
         return HStack(spacing: 6) {
-            sectionTitle("外部胶囊尺寸")
-            Button("缩小外部胶囊", systemImage: "minus") {
+            sectionTitle(L10n.tr("外部胶囊尺寸"))
+            Button(L10n.tr("缩小外部胶囊"), systemImage: "minus") {
                 capsuleScalePct.wrappedValue = max(CapsuleScale.minimum, pct - step)
             }
             .disabled(pct <= CapsuleScale.minimum)
             Slider(value: slider, in: Double(CapsuleScale.minimum)...Double(maxScalePct), step: Double(step))
-                .accessibilityLabel("外部胶囊尺寸")
+                .accessibilityLabel(L10n.tr("外部胶囊尺寸"))
                 .accessibilityValue("\(pct)%")
-            Button("放大外部胶囊", systemImage: "plus") {
+            Button(L10n.tr("放大外部胶囊"), systemImage: "plus") {
                 capsuleScalePct.wrappedValue = min(maxScalePct, pct + step)
             }
             .disabled(pct >= maxScalePct)
             Text(verbatim: "\(pct)%").monospacedDigit().frame(width: 38, alignment: .trailing)
-            Button("重置") { capsuleScalePct.wrappedValue = CapsuleScale.defaultPct }
-                .accessibilityLabel("重置外部胶囊尺寸")
+            Button(L10n.tr("重置")) { capsuleScalePct.wrappedValue = CapsuleScale.defaultPct }
+                .accessibilityLabel(L10n.tr("重置外部胶囊尺寸"))
                 .foregroundStyle(Color.accentColor)
         }
         .labelStyle(.iconOnly)
@@ -337,9 +358,9 @@ struct DaemonSettingsView: View {
     private var intervalSection: some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack {
-                sectionTitle("采集通道")
+                sectionTitle(L10n.tr("采集通道"))
                 Spacer()
-                Button(action: model.addLane) { Label("新增通道", systemImage: "plus") }
+                Button(action: model.addLane) { Label(L10n.tr("新增通道"), systemImage: "plus") }
                     .buttonStyle(.plain).foregroundStyle(Color.accentColor)
             }
             Group {
@@ -364,14 +385,17 @@ struct DaemonSettingsView: View {
                 VStack(spacing: 0) {
                     HStack(spacing: 6) {
                         if model.renaming == row.id {
-                            TextField("通道名", text: $model.renameText)
+                            TextField(L10n.tr("通道名"), text: Binding(
+                                get: { model.renameText == row.name ? row.displayName : model.renameText },
+                                set: { model.renameText = $0 }
+                            ))
                                 .onSubmit { model.commitRename() }
                         } else {
-                            Text(row.name).fontWeight(.medium).lineLimit(1).help(row.name)
-                            Text("\(model.count(row.id)) 个").font(.caption).foregroundStyle(.secondary)
+                            Text(row.displayName).fontWeight(.medium).lineLimit(1).help(row.displayName)
+                            Text(L10n.fmt("{0} 个", String(model.count(row.id)))).font(.caption).foregroundStyle(.secondary)
                             Spacer(minLength: 0)
                         }
-                        stepper("\(row.minutes) 分钟",
+                        stepper(L10n.fmt("{0} 分钟", String(row.minutes)),
                                 minus: { model.setMinutes(row.id, row.minutes - 1) },
                                 plus: { model.setMinutes(row.id, row.minutes + 1) })
                         Button {
@@ -380,10 +404,10 @@ struct DaemonSettingsView: View {
                         } label: {
                             Image(systemName: model.renaming == row.id ? "checkmark" : "pencil")
                                 .frame(width: 20, height: 22).contentShape(Rectangle())
-                        }.help(model.renaming == row.id ? "完成改名" : "改名与预设")
+                        }.help(model.renaming == row.id ? L10n.tr("完成改名") : L10n.tr("改名与预设"))
                         Button { model.requestDeletion(row.id) } label: {
                             Image(systemName: "trash").frame(width: 20, height: 22).contentShape(Rectangle())
-                        }.disabled(model.pollingLanes.count == 1).help("删除 \(row.name)")
+                        }.disabled(model.pollingLanes.count == 1).help(L10n.fmt("删除 {0}", row.displayName))
                     }.buttonStyle(.plain).frame(height: 28)
                     if model.renaming == row.id {
                         HStack(spacing: 4) {
@@ -398,15 +422,15 @@ struct DaemonSettingsView: View {
                         }.buttonStyle(.plain).padding(.vertical, 3)
                     } else if model.deleting == row.id {
                         HStack(spacing: 5) {
-                            Text("改派至")
+                            Text(L10n.tr("改派至"))
                             Menu {
                                 forEachLane(excluding: row.id) { model.destination = $0 }
                             } label: {
-                                Text(model.pollingLanes.first { $0.id == model.destination }?.name ?? "选择通道")
+                                Text(model.pollingLanes.first { $0.id == model.destination }?.displayName ?? L10n.tr("选择通道"))
                                     .lineLimit(1)
                             }
-                            Button("取消") { model.deleting = nil }
-                            Button("确认删除", role: .destructive) {
+                            Button(L10n.tr("取消")) { model.deleting = nil }
+                            Button(L10n.tr("确认删除"), role: .destructive) {
                                 model.deleteLane(row.id, reassignTo: model.destination)
                             }.disabled(model.destination == nil)
                         }.frame(height: 28)
@@ -425,9 +449,9 @@ struct DaemonSettingsView: View {
     private var providerSection: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                sectionTitle("渠道设置")
+                sectionTitle(L10n.tr("渠道设置"))
                 Spacer()
-                Text("点图标更换 · 仅本机即时生效")
+                Text(L10n.tr("点图标更换 · 仅本机即时生效"))
                     .font(.system(size: 10)).foregroundStyle(.secondary)
             }
             if let iconError {
@@ -436,19 +460,19 @@ struct DaemonSettingsView: View {
             }
             VStack(spacing: 6) {
                 HStack(spacing: 4) {
-                    Text("渠道")
+                    Text(L10n.tr("渠道"))
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
                         .frame(width: 94, alignment: .leading)
-                    Text("超时")
+                    Text(L10n.tr("超时"))
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
                         .frame(width: 68)
-                    Text("重试")
+                    Text(L10n.tr("重试"))
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
                         .frame(width: 62)
-                    Text("通道")
+                    Text(L10n.tr("通道"))
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
                         .frame(width: 76)
@@ -471,11 +495,11 @@ struct DaemonSettingsView: View {
         return HStack(spacing: 4) {
             VStack(alignment: .leading, spacing: 2) {
                 if channels.count != 1 {
-                    Text(provider.displayName).font(.system(size: 11, weight: .medium)).lineLimit(1)
+                    Text(provider.settingsName(provider.displayName)).font(.system(size: 11, weight: .medium)).lineLimit(1)
                 }
                 ForEach(channels, id: \.self) { id in
                     let info = provider.channels.first { $0.id == id }
-                    iconControl(id, title: info?.name ?? (channels.count == 1 ? provider.displayName : id),
+                    iconControl(id, title: provider.settingsName(info?.name ?? (channels.count == 1 ? provider.displayName : id)),
                                 icon: info?.icon)
                 }
             }
@@ -484,7 +508,7 @@ struct DaemonSettingsView: View {
                     minus: { model.stepTimeout(provider.id, by: -5) },
                     plus: { model.stepTimeout(provider.id, by: 5) })
                 .frame(width: 68)
-            stepper("\(retry) 次",
+            stepper(L10n.fmt("{0} 次", String(retry)),
                     minus: { model.stepRetries(provider.id, by: -1) },
                     plus: { model.stepRetries(provider.id, by: 1) })
                 .frame(width: 62)
@@ -495,7 +519,7 @@ struct DaemonSettingsView: View {
 
     private func iconControl(_ id: String, title: String, icon: String?) -> some View {
         let customized = icons.image(for: id) != nil || icons.isDamaged(id)
-        let action = customized ? "替换" : "选择"
+        let action = customized ? L10n.tr("替换") : L10n.tr("选择")
         return HStack(spacing: 2) {
             Button {
                 chooseIcon(id)
@@ -509,20 +533,20 @@ struct DaemonSettingsView: View {
                 }
                 .contentShape(Rectangle())
             }
-            .accessibilityLabel("\(action) \(id) 图标")
-            .help("\(action) \(id) 图标…（PNG 或 JPEG）")
+            .accessibilityLabel(L10n.fmt("{0} {1} 图标", action, id))
+            .help(L10n.fmt("{0} {1} 图标…（PNG 或 JPEG）", action, id))
             if customized {
                 Button {
                     do {
                         try icons.reset(id)
                         iconError = nil
-                    } catch { iconError = "无法恢复默认图标，原图标已保留。" }
+                    } catch { iconError = L10n.tr("无法恢复默认图标，原图标已保留。") }
                 } label: {
                     Image(systemName: "arrow.uturn.backward.circle")
                         .frame(width: 18, height: 22).contentShape(Rectangle())
                 }
-                .accessibilityLabel("恢复 \(id) 默认图标")
-                .help("恢复 \(id) 默认图标")
+                .accessibilityLabel(L10n.fmt("恢复 {0} 默认图标", id))
+                .help(L10n.fmt("恢复 {0} 默认图标", id))
             }
         }
         .buttonStyle(.plain)
@@ -533,8 +557,8 @@ struct DaemonSettingsView: View {
         panel.allowedContentTypes = [.png, .jpeg]
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
-        panel.message = "更换 \(id) 图标 · 仅本机即时生效"
-        panel.prompt = "使用图标"
+        panel.message = L10n.fmt("更换 {0} 图标 · 仅本机即时生效", id)
+        panel.prompt = L10n.tr("使用图标")
         panel.level = .modalPanel
         let previous = NSWorkspace.shared.frontmostApplication
         NSApp.activate(ignoringOtherApps: true)
@@ -548,7 +572,7 @@ struct DaemonSettingsView: View {
             try icons.replace(id, with: selection)
             iconError = nil
         } catch {
-            iconError = "原图标已保留。请检查写入权限，选择本机 PNG 或 JPEG（≤5 MiB，长边 ≤4096 像素）。"
+            iconError = L10n.tr("原图标已保留。请检查写入权限，选择本机 PNG 或 JPEG（≤5 MiB，长边 ≤4096 像素）。")
         }
     }
 
@@ -557,7 +581,7 @@ struct DaemonSettingsView: View {
         return Menu {
             forEachLane { model.setLane(provider.id, to: $0) }
         } label: {
-            Text(current?.name ?? "").lineLimit(1)
+            Text(current?.displayName ?? "").lineLimit(1)
         }
         .menuStyle(.borderlessButton)
         .font(.system(size: 10.5, weight: .semibold))
@@ -583,9 +607,9 @@ struct DaemonSettingsView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
             HStack {
-                Button("恢复采集默认值") { model.restoreDefaults() }
+                Button(L10n.tr("恢复采集默认值")) { model.restoreDefaults() }
                 Spacer()
-                Button("保存采集设置") { _ = model.save() }
+                Button(L10n.tr("保存采集设置")) { _ = model.save() }
                     .buttonStyle(.borderedProminent)
             }
         }
@@ -637,7 +661,7 @@ struct PeriodColorSettings: View {
                 }
             }
         }
-        return "已改 \(changed.count)/\(declared.count)"
+        return L10n.fmt("已改 {0}/{1}", String(changed.count), String(declared.count))
     }
 
     typealias Meta = DaemonProviderMeta
@@ -645,22 +669,23 @@ struct PeriodColorSettings: View {
     let icons: ChannelIconStore
     @ObservedObject var colors: PeriodColorStore
     @Binding var expanded: Bool
+    var localeRevision: UInt64 = 0
     @State private var error: String?
 
     var body: some View {
         let periods = PeriodColorStore.declaredPeriods(in: providers)
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 6) {
-                Text("周期配色").fontWeight(.semibold)
+                Text(L10n.tr("周期配色")).fontWeight(.semibold)
                 preview(periods)
-                Text("仅本机即时生效").font(.system(size: 10)).foregroundStyle(.secondary)
+                Text(L10n.tr("仅本机即时生效")).font(.system(size: 10)).foregroundStyle(.secondary)
                 Spacer()
                 if colors.hasAnyCustomization || colors.isDamaged {
-                    Button("全部还原") { save { try colors.resetAll() } }
+                    Button(L10n.tr("全部还原")) { save { try colors.resetAll() } }
                 }
             }
             if colors.isDamaged {
-                Text("配色文件损坏，全部还原后可重新设置。").foregroundStyle(.orange)
+                Text(L10n.tr("配色文件损坏，全部还原后可重新设置。")).foregroundStyle(.orange)
             }
             if let error { Text(error).foregroundStyle(.orange) }
             if periods.count > 4 {
@@ -672,12 +697,12 @@ struct PeriodColorSettings: View {
                 Button { expanded.toggle() } label: {
                     HStack(spacing: 5) {
                         Image(systemName: expanded ? "chevron.down" : "chevron.right").frame(width: 10)
-                        Text("按渠道单独覆盖")
+                        Text(L10n.tr("按渠道单独覆盖"))
                         Text("· " + Self.summary(providers, colors)).foregroundStyle(.secondary)
                         Spacer()
                     }.contentShape(Rectangle())
-                }.buttonStyle(.plain).accessibilityLabel("按渠道单独覆盖")
-                if expanded && overflows { Text("可滚动").foregroundStyle(.secondary) }
+                }.buttonStyle(.plain).accessibilityLabel(L10n.tr("按渠道单独覆盖"))
+                if expanded && overflows { Text(L10n.tr("可滚动")).foregroundStyle(.secondary) }
             }
             if expanded {
                 ScrollView {
@@ -708,14 +733,14 @@ struct PeriodColorSettings: View {
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 5) {
                     ChannelIcon(channelID: id, icons: icons, defaultIcon: info?.icon, size: 14)
-                    Text(verbatim: info?.name ?? id).fontWeight(.medium).lineLimit(1)
+                    Text(verbatim: provider.settingsName(info?.name ?? id)).fontWeight(.medium).lineLimit(1)
                     if info?.name != id {
                         Text(verbatim: id).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
                     }
                     preview(periods, channel: id)
                     Spacer()
                     if !colors.overrides(id).isEmpty {
-                        Button("还原渠道") { save { try colors.resetChannel(id) } }
+                        Button(L10n.tr("还原渠道")) { save { try colors.resetChannel(id) } }
                     }
                 }
                 grid(periods, channel: id)
@@ -750,7 +775,7 @@ struct PeriodColorSettings: View {
 
     private func cell(_ period: Meta.Period, channel: String?) -> some View {
         let key = period.id
-        let title = "\(channel ?? "全局") \(key)"
+        let title = channel.map { "\($0) \(key)" } ?? L10n.fmt("全局 {0}", key)
         let tint = colors.color(channelID: channel, periodID: key, label: period.label)
         let hasOverride = channel.map { colors.overrides($0)[key] != nil }
             ?? (colors.customColor(channelID: nil, key: key) != nil)
@@ -761,7 +786,8 @@ struct PeriodColorSettings: View {
                     else { try colors.setGlobalColor(rgb, periodID: key) }
                 }
             }.frame(width: 21, height: 21)
-            Text(verbatim: period.label).lineLimit(1).minimumScaleFactor(0.7).foregroundStyle(tint)
+            Text(verbatim: L10n.period(key: key, label: period.label, compact: false))
+                .lineLimit(1).minimumScaleFactor(0.7).foregroundStyle(tint)
             if hasOverride {
                 Spacer(minLength: 0)
                 Button {
@@ -771,7 +797,7 @@ struct PeriodColorSettings: View {
                     }
                 } label: {
                     Image(systemName: "arrow.uturn.backward.circle").frame(width: 15, height: 18)
-                }.buttonStyle(.plain).accessibilityLabel("还原 \(title)")
+                }.buttonStyle(.plain).accessibilityLabel(L10n.fmt("还原 {0}", title))
             }
         }
         .frame(width: 70, height: 24, alignment: .leading)
@@ -780,7 +806,7 @@ struct PeriodColorSettings: View {
 
     private func save(_ update: () throws -> Void) {
         do { try update(); error = nil }
-        catch { self.error = "无法保存配色，请检查本机文件权限。" }
+        catch { self.error = L10n.tr("无法保存配色，请检查本机文件权限。") }
     }
 }
 

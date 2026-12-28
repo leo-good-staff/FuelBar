@@ -1,0 +1,23 @@
+{
+  "schema_version": 2,
+  "channels": [
+    {"id":"codex","detected":true,"account_key":"acc_demo1","accounts":[
+      {"account_key":"acc_demo1","is_default":true,"identity_verified":true,"gauges":[
+        {"period":"月","remaining_pct":76},{"period":"周","remaining_pct":38},{"period":"5h","remaining_pct":92}]},
+      {"account_key":"acc_demo2","identity_verified":true,"gauges":[
+        {"period":"月","remaining_pct":84},{"period":"周","remaining_pct":71},{"period":"5h","remaining_pct":65}]}
+    ]},
+    {"id":"agy-gemini","detected":true,"account_key":"acc_demo3","accounts":[
+      {"account_key":"acc_demo3","is_default":true,"identity_verified":true,"gauges":[{"period":"周","remaining_pct":68},{"period":"5h","remaining_pct":87}]},
+      {"account_key":"acc_demo4","identity_verified":true,"gauges":[{"period":"周","remaining_pct":62},{"period":"5h","remaining_pct":94}]}
+    ]},
+    {"id":"agy-claude","detected":true,"account_key":"acc_demo3","accounts":[
+      {"account_key":"acc_demo3","is_default":true,"identity_verified":true,"gauges":[{"period":"周","remaining_pct":42},{"period":"5h","remaining_pct":18}]},
+      {"account_key":"acc_demo4","identity_verified":true,"gauges":[{"period":"周","remaining_pct":53},{"period":"5h","remaining_pct":72}]}
+    ]},
+    {"id":"kimi","detected":true,"gauges":[{"period":"月","remaining_pct":59},{"period":"周","remaining_pct":44},{"period":"5h","remaining_pct":83}]},
+    {"id":"alibabatokenplan","detected":true,"gauges":[{"period":"月","remaining_pct":90},{"period":"周","remaining_pct":78},{"period":"5h","remaining_pct":64}]},
+    {"id":"minimax","detected":true,"gauges":[{"period":"周","remaining_pct":56},{"period":"5h","remaining_pct":93}]},
+    {"id":"workbuddy","detected":true,"gauges":[{"period":"月","remaining_pct":67}]}
+  ]
+}

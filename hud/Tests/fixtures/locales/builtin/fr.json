@@ -1,0 +1,12 @@
+{
+  "version": 1,
+  "code": "fr",
+  "display_name": "Français",
+  "match_prefixes": [
+    "zz",
+    "xy-AU"
+  ],
+  "messages": {
+    "覆盖": "French"
+  }
+}

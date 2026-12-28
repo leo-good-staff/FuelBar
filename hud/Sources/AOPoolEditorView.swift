@@ -27,16 +27,18 @@ struct AOPoolEditorView: View {
 
     var body: some View {
         VStack(spacing: 7) {
-            Picker("角色", selection: $role) {
-                ForEach(["worker", "planner", "reviewer"], id: \.self) { key in
-                    Text(key.capitalized).tag(key)
+            let present = RolePoolFormatter.primaryRoles.filter { pools.roles[$0] != nil }
+            let roleKeys = present.isEmpty ? RolePoolFormatter.primaryRoles : present
+            Picker(L10n.tr("角色"), selection: $role) {
+                ForEach(roleKeys, id: \.self) { key in
+                    Text(RolePoolFormatter.displayName(for: key)).tag(key)
                 }
             }
             .labelsHidden().pickerStyle(.segmented)
             HStack {
-                Toggle("显示已禁用", isOn: $showDisabled).toggleStyle(.checkbox)
+                Toggle(L10n.tr("显示已禁用"), isOn: $showDisabled).toggleStyle(.checkbox)
                 Spacer()
-                Button { edit(nil) } label: { Label("新增", systemImage: "plus") }
+                Button { edit(nil) } label: { Label(L10n.tr("新增"), systemImage: "plus") }
             }
             ScrollViewReader { proxy in
                 ScrollView {
@@ -50,7 +52,7 @@ struct AOPoolEditorView: View {
                             }
                         }
                         if rows.isEmpty && draft == nil {
-                            Text("暂无候选").foregroundStyle(.secondary).padding()
+                            Text(L10n.tr("暂无候选")).foregroundStyle(.secondary).padding()
                         }
                     }
                     .padding(.trailing, 4)
@@ -119,7 +121,7 @@ struct AOPoolEditorView: View {
     private func submit(_ current: AOPoolEditSession, delete: Bool) {
         guard session === current, !current.saving else { return }
         guard current.role == role, current.draft.revision == pools.revision else {
-            current.error = "模型池已更改，请取消并重新编辑"
+            current.error = L10n.tr("模型池已更改，请取消并重新编辑")
             return
         }
         if !delete, let reason = current.draft.pinError(in: pools) { current.error = reason; return }
@@ -163,17 +165,17 @@ struct AOPoolEntryForm: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {
             HStack(spacing: 6) {
-                Text("来源").fixedSize()
-                Picker("来源", selection: Binding(get: { draft.channel }, set: { draft.selectChannel($0, in: pools) })) {
+                Text(L10n.tr("来源")).fixedSize()
+                Picker(L10n.tr("来源"), selection: Binding(get: { draft.channel }, set: { draft.selectChannel($0, in: pools) })) {
                     ForEach(pools.channels, id: \.channel) { Text($0.channel).tag($0.channel) }
                 }
                 .labelsHidden().pickerStyle(.menu)
             }
             HStack(spacing: 6) {
-                Text("模型").fixedSize()
+                Text(L10n.tr("模型")).fixedSize()
                 if draft.isCustomModel {
-                    TextField("输入模型名", text: modelSelection)
-                    Button("返回列表") { draft.setCustomModel(false, in: pools) }
+                    TextField(L10n.tr("输入模型名"), text: modelSelection)
+                    Button(L10n.tr("返回列表")) { draft.setCustomModel(false, in: pools) }
                         .fixedSize()
                 } else {
                     Menu {
@@ -184,9 +186,9 @@ struct AOPoolEntryForm: View {
                             }
                         }
                         Divider()
-                        Button("自定义模型…") { draft.setCustomModel(true, in: pools) }
+                        Button(L10n.tr("自定义模型…")) { draft.setCustomModel(true, in: pools) }
                     } label: {
-                        Text(draft.model.isEmpty ? "选择模型" : draft.model)
+                        Text(draft.model.isEmpty ? L10n.tr("选择模型") : draft.model)
                             .lineLimit(1).truncationMode(.middle)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
@@ -197,11 +199,11 @@ struct AOPoolEntryForm: View {
             if let cap = capability {
                 effortControls(cap)
             } else {
-                Text(querying ? "正在查询思考选项…" : "请选择模型或输入有效的自定义模型名")
+                Text(querying ? L10n.tr("正在查询思考选项…") : L10n.tr("请选择模型或输入有效的自定义模型名"))
                     .foregroundStyle(.secondary)
             }
             HStack(spacing: 6) {
-                Text("权重")
+                Text(L10n.tr("权重"))
                 Button("−") { draft.weight = max(0.5, draft.weight - 0.5) }.disabled(draft.weight <= 0.5)
                 Text(draft.weight.formatted()).monospacedDigit().frame(minWidth: 26)
                 Button("+") { draft.weight = min(10, draft.weight + 0.5) }.disabled(draft.weight >= 10)
@@ -214,15 +216,15 @@ struct AOPoolEntryForm: View {
                 Text(error).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
             }
             HStack {
-                Toggle("启用", isOn: $draft.enabled).toggleStyle(.switch).fixedSize()
+                Toggle(L10n.tr("启用"), isOn: $draft.enabled).toggleStyle(.switch).fixedSize()
                 if draft.index != nil {
-                    Button(confirming ? "确认删除" : "删除", role: .destructive) {
+                    Button(confirming ? L10n.tr("确认删除") : L10n.tr("删除"), role: .destructive) {
                         if confirming { save(true) } else { confirming = true }
                     }
                 }
                 Spacer()
-                Button("取消", action: cancel)
-                Button("保存") { save(false) }
+                Button(L10n.tr("取消"), action: cancel)
+                Button(L10n.tr("保存")) { save(false) }
                     .buttonStyle(.borderedProminent)
                     .disabled(capability == nil || querying || draft.pinError(in: pools) != nil)
             }
@@ -252,18 +254,18 @@ struct AOPoolEntryForm: View {
         let reason = draft.pinError(in: pools)
         if rows.count > 1 || key != "default" {
             HStack(spacing: 6) {
-                Text("账号").fixedSize()
+                Text(L10n.tr("账号")).fixedSize()
                 Menu {
-                    Button("自动") { draft.selectAccount("default") }
+                    Button(L10n.tr("自动")) { draft.selectAccount("default") }
                     Divider()
                     ForEach(rows) { row in
                         let label = row.title(provider: provider, among: rows) + (row.blockedReason.map { " · " + $0 } ?? "")
                         Button(label) { draft.selectAccount(row.id) }.disabled(row.blockedReason != nil)
                     }
                 } label: {
-                    let prefix = key == "default" ? "自动" : "固定"
+                    let prefix = key == "default" ? L10n.tr("自动") : L10n.tr("固定")
                     let title = selected.map { prefix + " · " + $0.title(provider: provider, among: rows) }
-                    Text(title ?? (key == "default" ? "自动" : "固定 · 不可用"))
+                    Text(title ?? (key == "default" ? L10n.tr("自动") : L10n.tr("固定 · 不可用")))
                         .lineLimit(1).truncationMode(.middle)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
@@ -278,7 +280,7 @@ struct AOPoolEntryForm: View {
         if cap.effortMode == "none" {
             Text(cap.effortHint).foregroundStyle(.secondary)
         } else {
-            Text("思考强度").foregroundStyle(.secondary)
+            Text(L10n.tr("思考强度")).foregroundStyle(.secondary)
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 3) {
                     ForEach(cap.allowedEfforts, id: \.self) { level in

@@ -158,9 +158,10 @@ struct AccountName: Equatable {
     }
 
     func label(among peers: [AccountName]) -> String {
-        let name = title
-        if peers.contains(where: { $0.key != key && $0.title == name }) {
-            return "\(name) · \(key)"
+        let displayKey = key == "无效账号" ? L10n.tr("无效账号") : key
+        let name = [alias ?? displayKey, organization].compactMap { $0 }.joined(separator: " · ")
+        if peers.contains(where: { $0.key != key && $0.title == title }) {
+            return "\(name) · \(displayKey)"
         }
         return name
     }
@@ -184,8 +185,8 @@ struct QuotaAccount: Equatable, Identifiable {
     let updatedAt: Date?
     let round: Int?
     var summary: String {
-        if let alert = reading.alert { return alert.badge }
-        return reading.minRemaining.map { String(format: "%.0f%%", $0) } ?? reading.subText ?? "未知"
+        if let alert = reading.alert { return alert.displayBadge }
+        return reading.minRemaining.map { String(format: "%.0f%%", $0) } ?? reading.subText ?? L10n.tr("未知")
     }
 }
 
@@ -204,28 +205,20 @@ struct ChannelQuota: Equatable {
     var accounts: [QuotaAccount] = []
     var selectedKey: String?
     var accountIssue: String?
+    var localizedName: String { name == "百炼" ? L10n.tr("百炼") : name }
     var accountModeLabel: String {
-        if let accountIssue { return accountIssue }
-        if let alert, alert.isError { return alert.badge }
-        guard !accounts.isEmpty else { return "本机默认单号" }
+        if let accountIssue { return L10n.tr(accountIssue) }
+        if let alert, alert.isError { return alert.displayBadge }
+        guard !accounts.isEmpty else { return L10n.tr("本机默认单号") }
         let selected = accounts.first { $0.id == selectedKey }
-        return selected?.identityVerified == true ? "逐号已证" : "逐号查看"
+        return selected?.identityVerified == true ? L10n.tr("逐号已证") : L10n.tr("逐号查看")
     }
     var hasAccountMenu: Bool { accounts.count > 1 || accountIssue != nil }
     var displayName: String {
-        guard hasAccountMenu, let item = accounts.first(where: { $0.id == selectedKey }) else { return name }
-        return "\(name) · \(item.name.label(among: accounts.map(\.name)))"
+        guard hasAccountMenu, let item = accounts.first(where: { $0.id == selectedKey }) else { return localizedName }
+        return "\(localizedName) · \(item.name.label(among: accounts.map(\.name)))"
     }
     var minRemaining: Double? { gauges.compactMap(\.remaining).min() }
-    /// Compact per-period read-out, e.g. "周 83% · 5h 33%"; falls back to subText when no gauge is measured.
-    var periodSummary: String {
-        let parts = gauges.compactMap { gauge -> String? in
-            guard let remaining = gauge.remaining else { return nil }
-            return gauge.period + " " + String(format: "%.0f%%", remaining)
-        }
-        if !parts.isEmpty { return parts.joined(separator: " · ") }
-        return subText ?? "未知"
-    }
     /// True when the machine's own default account has no member row yet and the channel reading applies.
     func showsLiveFallback(for memberID: String, removed: Bool) -> Bool {
         !removed && accounts.isEmpty && memberID == "default"
@@ -270,6 +263,7 @@ struct ChannelQuota: Equatable {
 struct DaemonProviderMeta: Equatable, Identifiable {
     let id: String
     let displayName: String
+    var localizedName: String { displayName == "百炼" ? L10n.tr("百炼") : displayName }
     let channelIDs: [String]
     let defaultLane: String
     let defaultTimeout: Double
@@ -418,6 +412,16 @@ struct ChannelAlert: Equatable {
     let detail: String   // 完整中文说明，用于悬停 tooltip
     let isError: Bool    // true = 红色（需人工处理），false = 琥珀橙（自动恢复）
 
+    var code: String? = nil
+
+    // Visual equality is independent of the action attached to the alert.
+    static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.badge == rhs.badge && lhs.detail == rhs.detail && lhs.isError == rhs.isError
+    }
+
+    var displayBadge: String { L10n.tr(badge) }
+    var displayDetail: String { L10n.tr(detail) }
+
     /// 合并卡片原有积分/重置 tooltip 与异常说明：换行拼接，两者皆无时返回 nil。
     static func mergedTooltip(base: String?, detail: String?) -> String? {
         let parts = [base, detail].compactMap { $0 }.filter { !$0.isEmpty }
@@ -524,9 +528,9 @@ struct AOPacingSettings: Equatable {
 
     var guardSummary: String {
         let exempt = deficitGuardDisabledProviders.compactMap(PacingProvider.init(rawValue:))
-        if exempt.isEmpty { return "全部开启" }
-        if exempt.count == 1 { return "已豁免 \(exempt[0].title)" }
-        return "已豁免 \(exempt.count) 项"
+        if exempt.isEmpty { return L10n.tr("全部开启") }
+        if exempt.count == 1 { return L10n.fmt("已豁免 {0}", exempt[0].title) }
+        return L10n.fmt("已豁免 {0} 项", String(exempt.count))
     }
 }
 
@@ -540,7 +544,7 @@ enum PacingProvider: String, CaseIterable {
         case .gemini: "Gemini"
         case .claude: "Claude"
         case .kimi: "Kimi"
-        case .bailian: "百炼"
+        case .bailian: L10n.tr("百炼")
         case .minimax: "MiniMax"
         case .codebuddy: "WorkBuddy"
         }
@@ -604,11 +608,12 @@ struct AOSnapshot: Equatable {
 }
 
 enum RolePoolFormatter {
-    static let primaryRoles = ["worker", "planner", "reviewer"]
+    static let primaryRoles = ["worker", "researcher", "planner", "reviewer"]
 
     static func displayName(for role: String) -> String {
         switch role {
         case "worker": return "Worker"
+        case "researcher": return "Researcher"
         case "planner": return "Planner"
         case "reviewer": return "Reviewer"
         default: return role.capitalized
@@ -621,17 +626,17 @@ enum RolePoolFormatter {
     }
 
     static func watchdogLabels(snapshot: AOSnapshot?) -> (card: String?, detail: String) {
-        guard let snapshot else { return ("离线", "Watchdog 未知") }
+        guard let snapshot else { return (L10n.tr("离线"), L10n.tr("Watchdog 未知")) }
         let state = snapshot.watchdogState
-        let status = state.map { $0 == "healthy" ? "正常" : "异常" } ?? "未知"
+        let status = state.map { $0 == "healthy" ? L10n.tr("正常") : L10n.tr("异常") } ?? L10n.tr("未知")
         let drift = snapshot.codexAlignment == "drift"
         let card: String?
         if state == "healthy" {
-            card = drift ? "未对齐" : nil
+            card = drift ? L10n.tr("未对齐") : nil
         } else {
-            card = drift ? "守护异常 · 未对齐" : "守护异常"
+            card = drift ? L10n.tr("守护异常 · 未对齐") : L10n.tr("守护异常")
         }
-        return (card, "Watchdog \(status)" + (drift ? " · Codex 未对齐" : ""))
+        return (card, drift ? L10n.fmt("Watchdog {0} · Codex 未对齐", status) : "Watchdog \(status)")
     }
 
     static func weightText(_ weight: Double) -> String {
@@ -654,7 +659,7 @@ enum RolePoolFormatter {
             }
             return "\(provider) · \(channel)"
         }
-        return provider.isEmpty ? "未知渠道" : provider
+        return provider.isEmpty ? L10n.tr("未知渠道") : provider
     }
 }
 
@@ -666,45 +671,45 @@ enum PacingBadgeFormatter {
     static func badge(for candidate: AOCandidate) -> (label: String, category: Category) {
         if let reason = candidate.skipReason {
             switch reason {
-            case "exhausted": return ("已耗尽", .skip)
-            case "account_missing": return ("已移除", .skip)
-            case "low_quota": return ("低余量", .skip)
-            case "cooldown": return ("冷却中", .skip)
-            case "auth_blocked": return ("鉴权拦截", .skip)
-            default: return ("跳过", .skip)
+            case "exhausted": return (L10n.tr("已耗尽"), .skip)
+            case "account_missing": return (L10n.tr("已移除"), .skip)
+            case "low_quota": return (L10n.tr("低余量"), .skip)
+            case "cooldown": return (L10n.tr("冷却中"), .skip)
+            case "auth_blocked": return (L10n.tr("鉴权拦截"), .skip)
+            default: return (L10n.tr("跳过"), .skip)
             }
         }
-        guard let pacing = candidate.pacing else { return ("均衡", .neutral) }
+        guard let pacing = candidate.pacing else { return (L10n.tr("均衡"), .neutral) }
         if let rho = pacing.rho {
             let ratio = String(format: "ρ=%.2f", rho)
             if pacing.deficitGuardDisabled
                 && (rho < 1.0 || pacing.state.hasPrefix("deficit")
                     || pacing.label?.contains("免保护") == true) {
-                return ("\(ratio) 免保护", .neutral)
+                return (L10n.fmt("{0} 免保护", ratio), .neutral)
             }
             switch pacing.state {
             case "surplus_urgent", "surplus":
                 if let preview = pacing.boostPreview, !preview.isEmpty {
                     return ("\(ratio) ↑\(preview)", .boost)
                 }
-                return ("\(ratio) 盈余", .neutral)
+                return (L10n.fmt("{0} 盈余", ratio), .neutral)
             case "deficit_severe", "deficit":
-                return ("\(ratio) ↓保护", .protect)
+                return (L10n.fmt("{0} ↓保护", ratio), .protect)
             default:
-                return ("\(ratio) 均衡", .neutral)
+                return (L10n.fmt("{0} 均衡", ratio), .neutral)
             }
         }
         let percent = pacing.surplusPct.map { String(format: "%+.0f%% ", $0) } ?? ""
         if pacing.deficitGuardDisabled, (pacing.surplusPct ?? 0) < 0 || pacing.label?.contains("免保护") == true {
-            return ("\(percent)免保护", .neutral)
+            return (L10n.fmt("{0}免保护", percent), .neutral)
         }
         switch pacing.state {
         case "surplus_urgent", "surplus":
-            return ("\(percent)↑\(pacing.boostPreview ?? "升档")", .boost)
+            return (percent + "↑" + (pacing.boostPreview ?? L10n.tr("升档")), .boost)
         case "deficit_severe", "deficit":
-            return ("\(percent)↓保护", .protect)
+            return (L10n.fmt("{0}↓保护", percent), .protect)
         default:
-            return ("均衡", .neutral)
+            return (L10n.tr("均衡"), .neutral)
         }
     }
 }
@@ -814,14 +819,15 @@ struct ProviderCredits: Equatable {
 
     /// "74,786/171.2k分"
     var compactText: String {
-        "\(WidgetSnapshotParser.groupedDigits(String(Int(remaining.rounded()))))/\(WidgetSnapshotParser.abbreviatedCredits(total))分"
+        L10n.fmt("{0}/{1}分", WidgetSnapshotParser.groupedDigits(String(Int(remaining.rounded()))),
+                 WidgetSnapshotParser.abbreviatedCredits(total))
     }
 
     /// "剩余 74,786 / 171,235 积分"
     var tooltipText: String {
         let left = WidgetSnapshotParser.groupedDigits(String(Int(remaining.rounded())))
         let all = WidgetSnapshotParser.groupedDigits(String(Int(total.rounded())))
-        return "剩余 \(left) / \(all) 积分"
+        return L10n.fmt("剩余 {0} / {1} 积分", left, all)
     }
 }
 
@@ -837,7 +843,7 @@ struct StatusIconChoice: Equatable {
         let lowQuota = minRemaining.map { $0 < 10 } ?? false
         refreshTitle = manualRefreshing
             ? Self.refreshingTitle(done: refreshDone, total: refreshTotal)
-            : "立即真实刷新"
+            : L10n.tr("立即真实刷新")
 
         let detail: String
         if manualRefreshing {
@@ -845,22 +851,22 @@ struct StatusIconChoice: Equatable {
             detail = refreshTitle
         } else if !autoRefreshEnabled {
             symbolNames = ["pause.circle"]
-            detail = "自动刷新已暂停"
+            detail = L10n.tr("自动刷新已暂停")
         } else {
             symbolNames = lowQuota
                 ? ["gauge.with.dots.needle.0percent", "gauge.low", "gauge"]
                 : ["gauge.with.dots.needle.67percent", "gauge.medium", "gauge"]
             if !aoOnline {
-                detail = "AO 桥离线"
+                detail = L10n.tr("AO 桥离线")
             } else {
-                detail = lowQuota ? "余量不足 10%" : "正常"
+                detail = lowQuota ? L10n.tr("余量不足 10%") : L10n.tr("正常")
             }
         }
-        summary = "AI 余量 · \(detail)"
+        summary = L10n.fmt("AI 余量 · {0}", detail)
     }
 
     private static func refreshingTitle(done: Int, total: Int) -> String {
-        total > 0 ? "刷新中 \(done)/\(total)…" : "刷新中…"
+        total > 0 ? L10n.fmt("刷新中 {0}/{1}…", String(done), String(total)) : L10n.tr("刷新中…")
     }
 }
 
@@ -952,7 +958,7 @@ enum ParserUtil {
                            periodID: String? = nil) -> (text: String, style: ResetStyle) {
         let hourly = periodID.map { $0 == "5h" } ?? period.hasSuffix("h")
         guard let date = validResetDate(date) else {
-            if hourly, let remaining, remaining >= 99.95 { return ("满额", .muted) }
+            if hourly, let remaining, remaining >= 99.95 { return (L10n.tr("满额"), .muted) }
             return ("—", .muted)
         }
         if hourly, date.timeIntervalSince(now) < 24 * 3600 {
@@ -975,10 +981,10 @@ enum ParserUtil {
     static func relativeAge(from date: Date?, now: Date = Date()) -> String {
         guard let date else { return "" }
         let s = now.timeIntervalSince(date)
-        if s < 45 { return "刚刚" }
-        if s < 3600 { return "\(Int(s / 60))m前" }
-        if s < 86400 { return "\(Int(s / 3600))h前" }
-        return "\(Int(s / 86400))d前"
+        if s < 45 { return L10n.tr("刚刚") }
+        if s < 3600 { return L10n.fmt("{0}m前", String(Int(s / 60))) }
+        if s < 86400 { return L10n.fmt("{0}h前", String(Int(s / 3600))) }
+        return L10n.fmt("{0}d前", String(Int(s / 86400)))
     }
 }
 
@@ -1112,8 +1118,8 @@ enum WidgetSnapshotParser {
         channels.append(ChannelQuota(
             id: "workbuddy", name: "WorkBuddy",
             gauges: [gauge(wbResetsAt != nil ? "月" : "余", row: row(wb, "primary"), fallbackWin: wbWin)],
-            subText: credits.map { "\($0.left)/\($0.totalShort)分" },
-            detailTooltip: credits.map { "剩余 \($0.left) / \($0.total) 积分" },
+            subText: credits.map { L10n.fmt("{0}/{1}分", $0.left, $0.totalShort) },
+            detailTooltip: credits.map { L10n.fmt("剩余 {0} / {1} 积分", $0.left, $0.total) },
             isStale: stale(wb)))
 
         return WidgetSnapshot(generatedAt: generatedAt, channels: channels)
@@ -1247,7 +1253,7 @@ enum RefreshStreamParser {
 
     /// 顶栏进度文字：「刷新 3/6…」；total 未知时「刷新中…」。
     static func progressText(done: Int, total: Int) -> String {
-        total > 0 ? "刷新 \(done)/\(total)…" : "刷新中…"
+        total > 0 ? L10n.fmt("刷新 {0}/{1}…", String(done), String(total)) : L10n.tr("刷新中…")
     }
 }
 
@@ -1326,7 +1332,7 @@ enum AOSnapshotParser {
                 if ch["needs_app_refresh"] as? Bool == true {
                     // monitor channels flap with app/browser reachability; not actionable
                     if ch["kind"] as? String == "monitor" { continue }
-                    alerts.append("\(id) 待刷新")
+                    alerts.append(L10n.fmt("{0} 待刷新", id))
                 }
             }
         }
@@ -1404,7 +1410,7 @@ enum AOSnapshotParser {
                 } else if let errorClass, authErrorKeywords.contains(where: { errorClass.contains($0) }) {
                     candidate = (ChannelAlert(badge: "需重登",
                                                detail: "账号登录态异常，请重新登录",
-                                               isError: true), 0)
+                                               isError: true, code: "relogin"), 0)
                 } else {
                     candidate = (ChannelAlert(badge: "同步异常",
                                                detail: "上次同步失败，稍后自动重试",
@@ -1514,7 +1520,7 @@ enum AOSnapshotParser {
             return matches == 1 ? value : nil
         }
         return items.map { item in
-            let fallback = "账号\(item.slot)"
+            let fallback = L10n.fmt("账号{0}", String(item.slot))
             guard let base = item.base else { return fallback }
             guard (keysByBase[base]?.count ?? 0) > 1 else {
                 return AccountText.isInternalKey(base) ? fallback : base
@@ -1707,9 +1713,9 @@ enum AOSnapshotParser {
 
     private static func translate(_ raw: String) -> String {
         switch raw {
-        case "app_unobserved": return "待确认"
-        case "missing": return "指纹缺失"
-        case "unreachable": return "不可达"
+        case "app_unobserved": return L10n.tr("待确认")
+        case "missing": return L10n.tr("指纹缺失")
+        case "unreachable": return L10n.tr("不可达")
         default: return raw
         }
     }
@@ -1854,7 +1860,7 @@ enum QuotaSnapshotV2Parser {
                                 isStale: status == "stale")
         card.defaultIcon = spec?.icon
         if status == "auth_blocked" || error == "auth_blocked" || status == "auth_required" || error == "auth_required" {
-            card.alert = ChannelAlert(badge: "需重登", detail: "登录已失效，请重新连接账号", isError: true)
+            card.alert = ChannelAlert(badge: "需重登", detail: "登录已失效，请重新连接账号", isError: true, code: "relogin")
         } else if error == "account_missing" || status == "account_missing" {
             card.alert = ChannelAlert(badge: "已移除", detail: "所选账号已移除", isError: true)
         } else if error == "limits_missing" || error == "unsupported" {
@@ -1882,8 +1888,8 @@ struct ExecutionCapability: Decodable, Equatable {
     }
 
     var label: String {
-        if canPin { return "已实证全程锁定可执行" }
-        return runtime_lock_basis == "observable_only" ? "仅启动可观测" : "仅查看／目标"
+        if canPin { return L10n.tr("已实证全程锁定可执行") }
+        return runtime_lock_basis == "observable_only" ? L10n.tr("仅启动可观测") : L10n.tr("仅查看／目标")
     }
 }
 
@@ -1894,9 +1900,9 @@ struct PoolAccount: Decodable, Identifiable, Equatable {
         let error_code: String?
 
         var label: String {
-            if status == "auth_blocked" || error_code == "auth_blocked" { return "需重登" }
-            if status == "account_missing" || error_code == "account_missing" { return "已移除" }
-            guard let pct = remaining_pct, (0...100).contains(pct) else { return "未知" }
+            if status == "auth_blocked" || error_code == "auth_blocked" { return L10n.tr("需重登") }
+            if status == "account_missing" || error_code == "account_missing" { return L10n.tr("已移除") }
+            guard let pct = remaining_pct, (0...100).contains(pct) else { return L10n.tr("未知") }
             return String(format: "%.0f%%", pct)
         }
     }
@@ -1926,11 +1932,11 @@ struct PoolAccount: Decodable, Identifiable, Equatable {
     }
 
     var blockedReason: String? {
-        if AccountText.key(id) == nil { return "账号标识无效" }
+        if AccountText.key(id) == nil { return L10n.tr("账号标识无效") }
         if let state = authState, ["auth_blocked","broken","signed_out","unauthorized","account_missing"].contains(state) {
-            return "账号不可用，请检查登录状态"
+            return L10n.tr("账号不可用，请检查登录状态")
         }
-        return capability.canPin ? nil : "\(capability.label)，未验证全程锁定与执行，不能固定账号"
+        return capability.canPin ? nil : L10n.fmt("{0}，未验证全程锁定与执行，不能固定账号", capability.label)
     }
 
     fileprivate var readableAlias: String? {
@@ -1981,8 +1987,8 @@ struct PoolAccount: Decodable, Identifiable, Equatable {
         }
         let labels = Self.displayLabels(for: list)
         let idx = list.firstIndex { $0.id == id } ?? 0
-        let display = idx < labels.count ? labels[idx] : "账号1"
-        let quota = provider.flatMap { buckets[$0]?.label } ?? "未知"
+        let display = idx < labels.count ? labels[idx] : L10n.fmt("账号{0}", "1")
+        let quota = provider.flatMap { buckets[$0]?.label } ?? L10n.tr("未知")
         return "\(display) · \(quota)"
     }
 }
@@ -2138,30 +2144,31 @@ struct AOPoolsPayload: Decodable, Equatable {
 
     func bindingLabel(_ row: AOPoolRoleEntry) -> String? {
         let options = channelAccounts?[row.channel] ?? []
-        guard let key = row.account, key != "default" else { return options.count > 1 ? "自动" : nil }
+        guard let key = row.account, key != "default" else { return options.count > 1 ? L10n.tr("自动") : nil }
         let labels = PoolAccount.displayLabels(for: options)
         if let index = options.firstIndex(where: { $0.id == key }), index < labels.count {
-            return "固定 " + labels[index]
+            return L10n.fmt("固定 {0}", labels[index])
         }
-        guard AccountText.key(key) != nil else { return "固定 无效账号" }
+        guard AccountText.key(key) != nil else { return L10n.tr("固定 无效账号") }
         let orphanKeys = orderedOrphanKeys(for: row.channel, excluding: Set(options.map(\.id)))
         let slot = (orphanKeys.firstIndex(of: key).map { options.count + $0 + 1 }) ?? (options.count + 1)
+        let fallback = L10n.fmt("账号{0}", String(slot))
         if let base = row.compactBaseLabel {
             let collidesWithOption = options.contains { $0.compactBaseLabel == base }
             let collidesWithOrphan = roles.values.joined().contains { other in
                 other.channel == row.channel && other.account != "default" && other.account != key &&
                 !options.contains(where: { $0.id == other.account }) && other.compactBaseLabel == base
             }
-            let display = (collidesWithOption || collidesWithOrphan) ? "\(base) · 账号\(slot)" : base
-            return "固定 " + (AccountText.isInternalKey(display) ? "账号\(slot)" : display)
+            let display = (collidesWithOption || collidesWithOrphan) ? "\(base) · \(fallback)" : base
+            return L10n.fmt("固定 {0}", AccountText.isInternalKey(display) ? fallback : display)
         }
-        return "固定 账号\(slot)"
+        return L10n.fmt("固定 {0}", fallback)
     }
 
     func pinError(channel: String, account: String?) -> String? {
         guard let account, account != "default" else { return nil }
         guard let row = channelAccounts?[channel]?.first(where: { $0.id == account }) else {
-            return "该来源无此账号，请重新选择"
+            return L10n.tr("该来源无此账号，请重新选择")
         }
         return row.blockedReason
     }
@@ -2236,7 +2243,7 @@ struct AOPoolDraft {
 
     func pinError(in pools: AOPoolsPayload) -> String? {
         if onlyDisabling { return nil }
-        if let account, account != "default", bindingChannel != channel { return "来源已更改，请重新选择账号" }
+        if let account, account != "default", bindingChannel != channel { return L10n.tr("来源已更改，请重新选择账号") }
         return pools.pinError(channel: channel, account: account)
     }
 

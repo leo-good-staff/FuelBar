@@ -307,7 +307,42 @@ struct CapsuleRingsTests {
         }
     }
 
+    static func englishCaptions() {
+        let catalog = LocaleCatalog()
+        L10n.install(catalog.snapshot(for: "en"))
+        defer { L10n.install(catalog.snapshot(for: "zh-Hans")) }
+        let bridge = AOSnapshotParser.channelAlerts(from: [
+            ["identity_id": "workbuddy_chrome", "last_action_state": "failed", "last_error_class": "auth"]
+        ])
+        let card = QuotaSnapshotV2Parser.parse(["channels": [
+            ["id": "workbuddy", "detected": true, "status": "auth_required"]
+        ]]).channels.first
+        for alert in [bridge["workbuddy"], card?.alert] {
+            check(alert?.code == "relogin" && alert?.badge == "需重登" && alert?.displayBadge == "Relogin",
+                  "both authentication paths use a stable action and a localized badge")
+        }
+        for (label, compact, full) in [("月", "M", "Monthly"), ("周", "W", "Weekly"),
+                                       ("日", "D", "Daily"), ("5h", "5h", "5h")] {
+            let gauge = GaugeDatum(period: label, remaining: 49.9, resetText: nil, resetStyle: .muted)
+            let channel = ChannelQuota(id: "test", name: "Test", gauges: [gauge],
+                                       subText: nil, detailTooltip: nil, isStale: false)
+            let widget = WidgetSnapshot(generatedAt: nil, channels: [channel])
+            let ring = CapsuleRing.project(widget: widget, layout: OverviewLayout(), ao: nil, aoOnline: false)[0]
+            check(gauge.displayTitle == full && gauge.period == label, "full title does not replace the wire label")
+            check(ring.title == compact && ring.help.contains(full + " 49.9%"), "English period \(label)")
+            check(ring.channels.first?.limitingPeriod?.title == label, "preserve original period for sorting and color")
+            for value in ["<0.1%", "49.9%", "<100%", "100%"] {
+                let renderer = ImageRenderer(content: CapsuleCaption(title: ring.title, percent: value))
+                renderer.proposedSize = ProposedViewSize(width: 38, height: nil)
+                let size = renderer.nsImage?.size ?? .zero
+                check(size.width > 0 && size.width <= 38 && size.height > 0 && size.height <= 14,
+                      "English caption \(compact) \(value) fits 38 by 14 pt: \(size)")
+            }
+        }
+    }
+
     static func renderTests() async throws {
+        englishCaptions()
         for period in ["月", "周", "日", "5h", "24h", "—"] {
             for value in ["<0.1%", "49.9%", "<100%", "100%"] {
                 let renderer = ImageRenderer(content: CapsuleCaption(title: period, percent: value))

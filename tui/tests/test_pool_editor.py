@@ -360,3 +360,56 @@ def test_only_legacy_single_account_may_omit_both_sources(api):
     c.handle_key("m")
     c.handle_key("+")
     assert len(changes) == 1 and "来源不一致" in screen(c)
+
+
+@pytest.mark.parametrize("accounts", [False, True])
+def test_locale_pool_columns(api, english, accounts):
+    _, payload, _ = api
+    if accounts:
+        payload["roles"]["worker"][0]["account"] = "default"
+    screen = tui.PoolPanel(payload).render()
+    table = screen.renderables[0].renderable
+    assert [col.ratio for col in table.columns] == [None, 3, 4, *([5, None] if accounts else []), None, None, None]
+    console = Console(width=108, record=True, force_terminal=False)
+    console.print(screen)
+    output = console.export_text()
+    assert "Model" in output and "Source" in output and ("Account" in output) == accounts
+    assert "…" not in output and "账号" not in output and "强度" not in output
+
+
+def test_locale_pool_reloads_open_message(api, english, monkeypatch):
+    _, payload, _ = api
+    panel = tui.PoolPanel(payload)
+    assert panel.handle("d", "")
+    console = Console(width=108, record=True, force_terminal=False)
+    console.print(panel.render())
+    assert "Press d again" in console.export_text()
+    monkeypatch.setenv("AI_QUOTA_LANG", "zh-Hans")
+    tui.i18n.rescan()
+    console.print(panel.render())
+    assert "再按 d 删除当前行" in console.export_text()
+    assert panel.confirm_delete
+
+
+@pytest.mark.parametrize("language", ["en", "zh-Hans"])
+def test_four_role_edit_at_108_columns(api, monkeypatch, language):
+    from rich.cells import cell_len
+
+    monkeypatch.setenv("COLUMNS", "108")
+    monkeypatch.setenv("AI_QUOTA_LANG", language)
+    monkeypatch.setattr(tui, "i18n", tui.LocaleCatalog())
+    create, payload, changes = api
+    payload["roles"]["researcher"] = [dict(payload["roles"]["worker"][0])]
+    ctrl = create()
+    ctrl.handle_key("m")
+    ctrl.handle_key("]")
+    console = Console(width=108, record=True)
+    console.print(ctrl.snapshot_renderable(108))
+    line = next(line for line in console.export_text().splitlines() if "Worker" in line)
+    assert "Worker  [Researcher]  Planner  Reviewer" in line
+    assert cell_len(line) <= 108 and "…" not in line
+    ctrl.handle_key("+")
+    assert changes[-1]["role"] == "researcher" and changes[-1]["weight"] > 1
+    assert payload["roles"]["worker"][0]["weight"] == 1
+    ctrl.handle_key("[")
+    assert ctrl.pool_panel.role == "worker"

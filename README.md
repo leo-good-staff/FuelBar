@@ -2,7 +2,7 @@
 
 # AIQuotaHUD · mac-ai-quota-widget
 
-**Track AI quotas from the macOS menu bar with concentric multi-period rings, customizable period colors, and custom polling lanes.**
+**Check your AI quotas in the macOS menu bar. Hover to see reset times, switch accounts and compare usage across providers.**
 
 ![macOS 14+](https://img.shields.io/badge/macOS-14%2B-111827?style=flat-square&logo=apple&logoColor=white)
 ![Architecture](https://img.shields.io/badge/Arch-Apple%20Silicon%20%26%20Intel-2563EB?style=flat-square)
@@ -13,21 +13,23 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-[Quick start](#quick-start) · [Reading the rings](#reading-the-rings) · [Period colors](#period-colors) · [Polling lanes](#custom-polling-lanes) · [Layout & icons](#layout-and-icons) · [Providers](#supported-providers) · [Multi-account & bridge updates](#multi-account--reliability-updates) · [Toolbox & MCP](#extensible-toolbox-and-ai-native-workflow) · [Architecture](#architecture--plugin-ecosystem) · [Shortcuts](#keyboard-shortcuts)
+[Quick start](#quick-start) · [Reading the rings](#reading-the-rings) · [Languages](#hot-pluggable-language-packs) · [Period colors](#period-colors) · [Polling lanes](#custom-polling-lanes) · [Layout & icons](#layout-and-icons) · [Providers](#supported-providers) · [Multi-account & bridge updates](#multi-account--reliability-updates) · [Toolbox & MCP](#extensible-toolbox-and-ai-native-workflow) · [Architecture](#architecture--plugin-ecosystem) · [Shortcuts](#keyboard-shortcuts)
 
+<p align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/capsule-cycles-dark.png">
-  <img src="docs/assets/capsule-cycles-light.png" width="460" alt="Collapsed capsule bar showing seven slots with concentric period rings, lowest remaining percentages colored by warning threshold, and local reset times">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/en/capsule-dark.png">
+  <img src="docs/assets/en/capsule-light.png" width="467" alt="Concentric quota rings and a Codex hover card with two accounts">
 </picture>
+</p>
 
-<br>
-
+<p align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hero-dark.png">
-  <img src="docs/assets/hero-showcase.png" width="560" alt="Seven quota cards in three columns with percentages, resets and credits">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/en/overview-dark.png">
+  <img src="docs/assets/en/overview-light.png" width="570" alt="Overview with a shared Antigravity card and optional AO routing">
 </picture>
+</p>
 
-<sub>Screenshots show the actual Chinese UI with simulated data (English-first applies to documentation only). Top: collapsed capsule with default concentric period rings. Bottom: expanded overview with six built-in providers shown as seven cards because Antigravity separates Gemini and Claude.</sub>
+<sub>Both themes use the native heads-up display (HUD) and synthetic data. Gemini and Claude share one Antigravity card with a single account switcher.</sub>
 
 </div>
 
@@ -45,7 +47,7 @@ The installer sets up the collector (`ai-quota-daemon`), the native HUD (`/Appli
 
 1. **Click the menu bar icon** to show or hide the HUD. Sign in to your providers, then click refresh. Unconfigured channels stay hidden. Right-click the icon to connect WorkBuddy.
 2. **Click the up arrow** at the top right to collapse the HUD into the concentric-ring capsule. Hover over a ring for details, click the refresh button to update all channels in place, or click the down arrow to expand.
-3. **Choose 编辑布局 (Edit layout)** to arrange cards. Open **采集设置 (Collection settings)** from the right-click menu or Toolbox to customize period colors, channel icons, and custom polling lanes. Run `ai-quota-tui --once` to see the same local snapshot in your terminal.
+3. **Choose Edit Layout** to arrange cards. Open **Polling Settings** from the right-click menu or Toolbox to customize period colors, channel icons, and custom polling lanes. Run `ai-quota-tui --once` to see the same local snapshot in your terminal.
 
 **Upgrading from an older version?** Run `./install.sh` from the updated checkout to upgrade the collector, HUD and terminal dashboard together. Add `--with-mcp` if you use MCP. Reopen the terminal dashboard, restart any connected MCP server and refresh once to load the new channel definitions.
 
@@ -73,83 +75,63 @@ The additional cleanup by `--purge-config` is limited to the directory above. Cu
 
 </details>
 
+## Hot-Pluggable Language Packs
+
+Right-click the HUD and choose **Language**, or press `[s] -> [g]` in the terminal dashboard to cycle languages. Both interfaces share `~/.config/ai-quota-hud/ui-preferences.json` and follow the system by default. A valid `AI_QUOTA_LANG` override such as `AI_QUOTA_LANG=en ai-quota-tui` takes priority for that process.
+
+To add Japanese, save this minimal pack as `ja.json`. Back up any existing file with that name first.
+
+```bash
+mkdir -p ~/.config/ai-quota-hud/locales
+cat > ~/.config/ai-quota-hud/locales/ja.json <<'JSON'
+{"version": 1, "code": "ja", "display_name": "日本語", "match_prefixes": ["ja"], "fallback": "en", "messages": {"当前显示": "表示中", "当前显示  {0}": "表示中  {0}"}}
+JSON
+```
+
+Select **日本語**. “Showing” becomes “表示中”. The `{0}` slot keeps the account label, and “Show in HUD” comes from the English fallback. Add, edit or remove a JSON pack while the apps are running. No rebuild or restart is needed for pack changes. After upgrading the programs themselves, relaunch the HUD and reopen the terminal dashboard once.
+
+<p align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/en/languages-dark.png">
+  <img src="docs/assets/en/languages-light.png" width="1100" alt="The same snapshot in English and Simplified Chinese">
+</picture>
+</p>
+
 ## Reading the rings
 
-In the **collapsed capsule** (top hero screenshot), each channel slot stacks **up to 3 concentric rings** (outer to inner), one per quota period. By contrast, the **expanded overview cards** show a separate 270° gauge per period colored by remaining percentage.
+Set the capsule scale in **Polling Settings**. It starts at **80%**, defaults to **115%** and tops out at **250%** when the screen is wide enough. Hover over Codex and use `‹ 1/2 ›` to switch the account shown on both the capsule and the overview.
 
-- **Period color vs. warning color (kept strictly separate).**
-  - **Concentric arcs and period labels** use the **period color** so you can tell windows apart at a glance: built-in adaptive defaults are purple for monthly (`月`), blue for weekly (`周`), teal for daily (`日`), magenta/pink for hour windows (`5h`, etc.), and neutral gray for other custom periods.
-  - **Percentage warning colors** apply separately to the **percentage text** under each ring and the **status dots** in the hover card (plus the `+N` overflow count): green at `50%` or above, orange from `20%` to below `50%`, and red for positive values below `20%`. Customizing period colors never alters warning thresholds or warning colors.
+The capsule stacks up to three rings per channel. The expanded cards show one gauge per period. Compact labels `M / W / D / 5h` mean monthly, weekly, daily and five-hour windows.
+
+- **Concentric arcs and period labels** use the **period color** so you can tell windows apart at a glance: built-in adaptive defaults are purple for monthly, blue for weekly, teal for daily, magenta/pink for hour windows (`5h`, etc.), and neutral gray for other custom periods.
+- **Percentage warning colors** apply separately to the **percentage text** under each ring and the **status dots** in the hover card (plus the `+N` overflow count): green at `50%` or above, orange from `20%` to below `50%`, and red for positive values below `20%`. Customizing period colors never alters warning thresholds or warning colors.
 - **Ring order and the 3-ring cap.** Known windows (`month`, `week`, `day`, `<N>h`) sort from longest on the outside to shortest on the inside; custom periods keep their declared positions. If a channel has more than three periods, up to three appear on the rings—prioritizing `month`, `week`, and the lowest remaining period—while hovering always shows the full list.
-- **Lowest remaining and its reset time.** The caption below each ring picks the period with the lowest valid remaining percentage (first declared period on ties) and displays that **same** window’s local reset time (`HH:mm`). In the default capsule screenshot above:
-  - **Codex** stacks three rings (`月` outer, `周` middle, `5h` inner) and displays `周 28%` (blue label, orange warning value) with `00:00`.
-  - **Claude** stacks two rings (`周`, `5h`) and displays `5h 12%` (magenta label, red warning value) with `07:09`.
-  - **Gemini** shows one ring (`日`) with `日 5.5%` and `15:18`.
-  - **Bailian** shows `周 43%` with a red alert dot at the top right and omits the reset line because no valid reset time is present. The ring never borrows a time from another window.
-- **Exhausted, missing, and tiny values.** `0%` shows an empty gray track with `0%` in primary text color (like **Kimi** `月 0%` at `20:27` and **MiniMax** `5h 0%` at `11:45`). A channel with no valid reading shows a dashed gray track and `—` (like **WorkBuddy**). Positive values below `0.1%` display as `<0.1%`.
+- **Read the lowest window first.** Codex has 76% monthly, 38% weekly and 92% over five hours. The caption shows `W 38%` and the weekly reset time. Ties follow declaration order. Missing reset times stay blank.
+- **Zero and missing readings.** An empty track means `0%`. A dashed track with `—` means no reading. Positive values below 0.1% show as `<0.1%`.
 - **Up to seven slots and `+N` overflow.** Slots follow your saved card order. With more than seven channels, the first six keep their concentric rings and the last slot shows `+N`, colored by the lowest remaining warning threshold across the hidden channels. Hover over `+N` to list each hidden channel’s lowest quota and reset time.
 - **Refresh in place.** Click the refresh button on the right to update all channels without expanding. The button spins and ignores further clicks until the refresh finishes. If automatic polling is paused, a manual refresh leaves it paused.
 
 ### Period colors
 
-Open **采集设置 → 周期配色** (Collection settings → Period colors) to customize ring and label colors globally or override them for individual channels. Changes are stored locally in `~/Library/Application Support/AIQuotaHUD/period-colors.json` (`0700` dir / `0600` file, atomic replace), take effect **immediately** without clicking **保存采集设置**, and remain completely independent of polling configuration (`daemon-config.json`).
+Open **Polling Settings → Period Colors** to customize ring and label colors globally or override them for individual channels. Changes are stored locally in `~/Library/Application Support/AIQuotaHUD/period-colors.json` (`0700` dir / `0600` file, atomic replace), take effect **immediately** without clicking **Save Settings**, and remain completely independent of polling configuration (`daemon-config.json`).
 
 <p align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/capsule-colors-dark.png">
-  <img src="docs/assets/capsule-colors-light.png" width="460" alt="Collapsed capsule with custom period colors: week and day changed globally to green and Codex week overridden to magenta, while 28%, 12%, 5.5%, and 43% keep orange or red warning colors">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/en/settings-dark.png">
+  <img src="docs/assets/en/settings-light.png" width="464" alt="Polling lanes, capsule size and period colors">
 </picture>
 </p>
 
-<p align="center">
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/quota-hover-dark.png">
-  <img src="docs/assets/quota-hover.png" width="240" alt="Hover card for codex showing 5h 100%, week 28% resetting 01-02 00:00, and month 72%, with warning dots separate from custom period labels">
-</picture>
-</p>
-
-<sub>Same simulated Codex reading across both images: <code>5h</code> <code>100%</code> (no reset time, omitted), <code>周</code> <code>28%</code> (<code>01-02 00:00</code>), and <code>月</code> <code>72%</code> (no reset time, omitted). Customized period colors (<code>周</code> and <code>日</code> globally green; Codex’s <code>周</code> overridden to magenta) change the rings and period labels only; percentage warning text (<code>28%</code>, <code>43%</code> orange; <code>12%</code>, <code>5.5%</code> red) and hover dots stay on the green/orange/red scale.</sub>
-
-- **Global defaults.** Pick a color for any declared period across installed providers (`月`, `周`, `日`, `5h`, or custom plugin periods; scrolls when more than four exist).
-- **Per-channel overrides.** Expand **按渠道单独覆盖** (`已改 X/Y`) to override individual channels independently—including separating Gemini and Claude under Antigravity. Precedence is **channel override → global custom color → built-in adaptive default**.
-- **Reset controls.** Each customized period has an undo button; each modified channel offers **还原渠道** (Reset channel); **全部还原** (Reset all) clears every override (and also unlocks editing if the palette file is damaged).
+- **Global defaults.** Pick a color for any declared period across installed providers (Monthly, Weekly, Daily, 5h, or custom plugin periods; scrolls when more than four exist).
+- **Per-channel overrides.** Expand **Channel Overrides** (`X/Y changed`) to override individual channels independently—including separating Gemini and Claude under Antigravity. Precedence is **channel override → global custom color → built-in adaptive default**.
+- **Reset controls.** Each customized period has an undo button; each modified channel offers **Reset Channel**; **Reset All** clears every override (and also unlocks editing if the palette file is damaged).
 - **Hover details.** Hovering any ring shows every declared period, its remaining %, warning dot, local `MM-dd HH:mm` reset time when valid, credits when available, stale state, and alert details. Customized period colors tint their period labels in the hover card (default uncustomized labels stay neutral gray) and update live even while the pointer stays still.
-
-<details>
-<summary>Show period color settings with per-channel override</summary>
-
-<p align="center">
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/settings-palette-dark.png">
-  <img src="docs/assets/settings-palette-light.png" width="360" alt="Period color settings showing global period swatches, Reset all, and expanded per-channel overrides with Codex week overridden and Reset channel button">
-</picture>
-</p>
-
-</details>
 
 ## Layout and icons
 
-Choose **编辑布局** (Edit layout), then **二列** (two columns) or **三列** (three). Choose **新建组** (New group), confirm a name and drag cards to reorder them or move them between groups. The blue line marks where the card will land. **完成** saves locally, **撤销** undoes one step and **取消** discards the edit. Narrow screens temporarily use two columns.
+Choose **Edit Layout** and select two or three columns. Use **New Group** to name a group, then drag cards to the blue insertion line. **Done** saves the layout locally. **Undo** reverses one step and **Cancel** discards the edit. Narrow screens temporarily use two columns.
 
-<p align="center">
-<picture>
-  <img src="docs/assets/layout-editor.png" width="540" alt="Dragging Kimi into the 常用助手 group. The blue line marks the position before Gemini.">
-</picture>
-</p>
-
-Right-click the menu bar icon and open **采集设置 → 渠道设置** (Collection settings → Channel settings). Click an icon to select a local PNG or JPEG up to 5 MiB and 4096 pixels on its longest side. Your image overrides the plugin icon for that channel and applies immediately on this Mac. Gemini and Claude have separate icons; the undo button restores the default for just that channel.
-
-<details>
-<summary>Show Collection settings with per-channel icons, lane dropdowns, and period colors</summary>
-
-<p align="center">
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/settings-dark.png">
-  <img src="docs/assets/settings.png" width="360" alt="Collection settings showing fast and slow polling lanes, separate custom icons for Gemini and Claude with restore buttons, timeout and retry steppers, lane dropdowns, and default period colors">
-</picture>
-</p>
-
-</details>
+Right-click the menu bar icon and open **Polling Settings → Providers**. Click an icon to select a local PNG or JPEG up to 5 MiB and 4096 pixels on its longest side. Your image overrides the plugin icon for that channel and applies immediately on this Mac. Gemini and Claude have separate icons; the undo button restores the default for just that channel.
 
 ## Supported Providers
 
@@ -158,7 +140,7 @@ Right-click the menu bar icon and open **采集设置 → 渠道设置** (Collec
 | Provider | Detection Source | Displayed Windows & Credits |
 |---|---|---|
 | **Codex** | `~/.codex/auth.json` | Usually 5h / weekly, also recognizes daily or monthly windows |
-| **Antigravity (Gemini / Claude)** | `agy` CLI (`$AGY_BIN` / `PATH` / `~/.local/bin/agy`) | Dual cards for Gemini & Claude (5h / weekly) |
+| **Antigravity (Gemini / Claude)** | `agy` CLI (`$AGY_BIN` / `PATH` / `~/.local/bin/agy`) | Gemini and Claude side by side (5h / weekly) |
 | **Kimi** | `~/.kimi/credentials/kimi-code.json` (auto-refresh supported) | Shared monthly / weekly / daily / 5h balances and their reset times |
 | **Alibaba Bailian (Token Plan)** | `bl` CLI (`$BL_BIN` / `PATH` / `~/.local/bin/bl`) | Monthly / weekly / 5h remaining % and credits when available |
 | **MiniMax** | `$MINIMAX_CODING_API_KEY` / `~/.config/ai-quota-hud/minimax.json` / `~/.kimi/config.toml` | Weekly / 5h quotas & reset times |
@@ -174,7 +156,33 @@ Matching weekly and 5h reset times cannot establish that a local snapshot belong
 
 ## Multi-Account & Reliability Updates
 
-- **Independent multi-account collection (Codex & Antigravity).** `ai-quota-daemon` maintains a private local account registry separate from any legacy routing files, allowing multiple isolated Codex and Antigravity accounts with per-account selection in both `AIQuotaHUD.app` and `ai-quota-tui`. Removing an account revokes its snapshot entry before cleaning up local metadata (quarantining state on failure rather than falling back to stale readings). The HUD Account Manager page also supports inline `+ 添加账号` (with directory selection) and two-step `移除`. In the menu bar HUD, open Account Manager and choose Web Login (OAuth) or Terminal Login (device code) to add an isolated account in one click, or run `ai-quota-daemon accounts login --provider codex|antigravity --method browser|terminal` (choose one value from each pair).
+Codex and Antigravity use isolated per-account probes. Each registered account has its own readings. You can use them without installing the routing bridge.
+
+1. Open **Accounts → + Sign In**. Choose **Sign In via Browser** or **Sign In via Terminal**. Advanced import also accepts an existing configuration directory.
+2. **Showing** marks the selected account. Choose **Show in HUD** on another row, or use the arrows on the hover card. This changes the displayed quota and leaves the CLI default login alone.
+3. In the terminal UI (TUI), `ai-quota-tui` shows readable account prefixes. Use `,` and `.` to move backward or forward on the first channel that supports switching. For another channel, press `a`, select it with `[` or `]`, then choose an account with the arrow keys and press Enter.
+
+<p align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/en/accounts-dark.png">
+  <img src="docs/assets/en/accounts-light.png" width="472" alt="Two isolated Codex accounts and browser or terminal sign-in options">
+</picture>
+</p>
+
+### Optional AO routing
+
+The optional [Agent Orchestrator (AO) bridge](plugins/ao-bridge/README.md) exposes **Worker / Researcher / Planner / Reviewer**. Researcher has a separate pool for top-tier reasoning models. In the terminal dashboard, `/` cycles pools, `m` opens the editor and `[` / `]` change roles.
+
+- **Parallel accounts.** With two or more eligible accounts, an automatic row can yield several candidates for one model. D'Hondt rotation accounts for recent assignments and active jobs, first choosing a provider/account bucket, then a model. The two GPT Pro rows below have separate scores.
+- **Monthly-only plans.** With pacing and provider protection on, a plan without a native weekly window uses a rolling weekly allowance of 25% of its monthly quota. When that allowance runs out, `exhausted` excludes the candidate even from low-quota fallback. In the example, WorkBuddy still has 67% of its monthly credit, but its weekly allowance has run out.
+
+<p align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/en/routing-dark.png">
+  <img src="docs/assets/en/routing-light.png" width="400" alt="Four role pools, two GPT Pro accounts and an exhausted weekly budget">
+</picture>
+</p>
+
 - **Dynamic timeouts & non-blocking snapshots.** Default provider budgets are now **Codex `30s` / `1` retry**, **Antigravity `75s` / `1` retry**, and **Bailian `30s` / `0` retries** (with the previous `15s` Bailian fallback clamp removed); other built-in providers stay at `15s` / `0` retries. `AIQuotaHUD.app` computes its manual refresh deadline dynamically from the active config as `clamp(max(timeout × (retries + 1)) + 30s, 90s, 360s)`. In the optional `ao-bridge`, `GET /v1/snapshot` tracks post-build stamps for self-written files and performs byte/generation-idempotent cache writes to avoid rebuild loops, while external `account-links.json` updates still invalidate immediately.
 - **Account-link routing & `codebuddy-cli` model discovery.** Optional `plugins/ao-bridge` supports verified bijective account links (`ao-pool.py accounts link/unlink`), passes real anonymous single-account quota readings through to unpaired default accounts without claiming pairing, hides raw automatic account hashes (such as `aoa_*`) on single-account HUD candidate rows while keeping aliases, organizations, strict bindings, and multi-account labels visible, and discovers `codebuddy-cli` models dynamically from the local CLI (`8s` timeout, `300s` success TTL cache) alongside non-blocking background catalog fetches on `GET /v1/pools`.
 
@@ -182,13 +190,7 @@ Matching weekly and 5h reset times cannot establish that a local snapshot belong
 
 ## Extensible Toolbox and AI-Native Workflow
 
-<p align="center">
-<picture>
-  <img src="docs/assets/toolbox-showcase.png" width="360" alt="Toolbox with two-factor codes, WorkBuddy sign-in, collection settings and sample tools">
-</picture>
-</p>
-
-- `native` includes **2FA TOTP** (shared securely via macOS Keychain), **WorkBuddy sign-in** and **collection settings**.
+- `native` includes **2FA TOTP** (shared securely via macOS Keychain), **WorkBuddy sign-in** and **Polling Settings**.
 - `web_url` embeds a web page with optional health checks (`healthUrl`) and auto-launch (`startCmd`).
 - `web_bundle` runs local HTML/JS apps under `aihud-bundle://` with `window.AIHUD` theme and clipboard bridge.
 - `command` renders a script’s `CommandCardPayload` JSON as native metric tiles, progress bars, status badges, and action buttons.
@@ -271,9 +273,11 @@ Add one reviewed Python file to the [providers package](daemon/ai_quota_daemon/p
 
 A plugin can define multiple channels, each with its own name, ordered windows and default icon. The HUD and terminal read these declarations from `provider_registry` in the snapshot. MCP also recognizes custom windows. Once all components are up to date, install the new module, restart the collector and refresh. No HUD rebuild is needed. See the [contribution guide](CONTRIBUTING.md) and [two-channel example](daemon/tests/fixtures/orbit.py).
 
+### Ecosystem and extension guides
+
 | Module | Purpose | Documentation |
 |---|---|---|
-| **AO Routing Bridge** | Optional multi-role model pool & pacing preview | [plugins/ao-bridge/README.md](plugins/ao-bridge/README.md) |
+| **AO Routing Bridge** | Four role pools, account rotation and pacing previews | [plugins/ao-bridge/README.md](plugins/ao-bridge/README.md) |
 | **MCP Server** | Zero-dependency Python stdlib JSON-RPC 2.0 server | [mcp/README.md](mcp/README.md) |
 | **Agent Skill & Tool Dev** | `CommandCardPayload`, `window.AIHUD`, and starter templates | [SKILL.md](skills/mac-ai-quota-widget/SKILL.md) · [tool-development.md](skills/mac-ai-quota-widget/references/tool-development.md) |
 | **Contributing** | Add provider cards, optional plugins, or toolbox templates | [CONTRIBUTING.md](CONTRIBUTING.md) · [docs/README.md](docs/README.md) |
@@ -285,8 +289,10 @@ A plugin can define multiple channels, each with its own name, ordered windows a
 <details>
 <summary>Menu Bar HUD & Terminal TUI Controls</summary>
 
-- **Menu Bar HUD (`AIQuotaHUD.app`)**: Left-click icon to toggle popover; right-click icon or card to stream-refresh, pause/resume auto-refresh, open Toolbox / 2FA / Collection Settings, sign in to WorkBuddy, launch TUI, snap under menu bar, or toggle desktop/always-on-top pinning.
-- **Terminal dashboard (`ai-quota-tui`)** — `--once` for one frame · `--compact` for compact mode · `r` reload snapshot · `R` probe all providers · `p` pause/resume auto-refresh · `s` open/close the Collection Settings panel (`↑`/`↓` or `j`/`k` select row, `-`/`+` or `[`/`]` adjust, `l`/`Space` cycle through the provider’s polling lanes, `r`/`0` restore defaults, `s`/`Esc` back) · `v` compact/full view · `Tab` / `[` / `]` switch routing tabs & pools (when bridge is active) · `q` / `Esc` quit.
+- **Menu Bar HUD (`AIQuotaHUD.app`)**: Left-click icon to toggle popover; right-click icon or card to stream-refresh, pause/resume auto-refresh, open Toolbox / 2FA / Polling Settings, sign in to WorkBuddy, launch TUI, snap under menu bar, or toggle desktop/always-on-top pinning.
+
+- **Account and language shortcuts** — `,` / `.` switch accounts, `s` then `g` changes the language, and `/` cycles role pools.
+- **Terminal dashboard (`ai-quota-tui`)** — `--once` for one frame · `--compact` for compact mode · `r` reload snapshot · `R` probe all providers · `p` pause/resume auto-refresh · `s` open/close the Polling Settings panel (`↑`/`↓` or `j`/`k` select row, `-`/`+` or `[`/`]` adjust, `l`/`Space` cycle through the provider’s polling lanes, `r`/`0` restore defaults, `s`/`Esc` back) · `v` compact/full view · `Tab` / `[` / `]` switch routing tabs & pools (when bridge is active) · `q` / `Esc` quit.
 
 </details>
 
@@ -296,17 +302,10 @@ Polling lanes and intervals (`polling_lanes`), provider assignments (`provider_l
 
 ### Custom polling lanes
 
-<p align="center">
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/settings-reassign-dark.png">
-  <img src="docs/assets/settings-reassign-light.png" width="360" alt="Collection settings showing a custom 60-minute hourly lane with Kimi assigned to it and an inline reassign prompt while deleting the slow lane">
-</picture>
-</p>
-
-- **Defaults & ranges.** Out of the box there are two lanes: `fast` (`快通道`, 300s / 5 min) and `slow` (`慢通道`, 600s / 10 min). Antigravity defaults to `slow` (75s timeout, 1 retry); Codex defaults to `fast` (30s timeout, 1 retry); Bailian defaults to `fast` (30s timeout, 0 retries); other built-in providers default to `fast` (15s timeout, 0 retries). Every lane accepts **1–120 minutes (60–7200s)**, timeouts **5–180s**, and retries **0–3**. Manual refresh in the HUD dynamically scales its deadline from those configured budgets (`90s–360s`).
-- **Manage lanes in the HUD.** In **采集设置** (Collection settings), click **+ 新增通道** to add a custom lane, use the pencil icon to rename it (1–24 printable characters) or pick presets (`1`, `5`, `10`, `20`, `60` min), and adjust minutes with `−` / `+`. Deleting an unused lane removes it immediately; deleting an in-use lane prompts you inline (**改派至**) to reassign its providers first (at least one lane must remain).
-- **Provider-level dropdown assignment.** Under **渠道设置**, assign each provider through its **通道** dropdown, then click **保存采集设置** to hot-reload. Bindings stay keyed by `provider_id` and `lane.id`, so all channels from the same provider (such as Antigravity’s Gemini and Claude) share one polling schedule. **恢复采集默认值** stages a reset back to `fast` and `slow` until you save.
-- **TUI & CLI support.** Press `s` in `ai-quota-tui` to adjust intervals (1–120 min) for all existing lanes, timeouts, and retries, and press `l` / `Space` to cycle a provider across existing lanes (`r` / `0` resets to `fast` and `slow`). From the CLI, run `ai-quota-daemon config get` to list lane IDs, then assign any existing lane with `--lane PROVIDER=LANE_ID`. Creating, renaming, and deleting custom lanes is done in the HUD Collection Settings page.
+- **Defaults & ranges.** Out of the box there are two lanes: `fast` (Fast, 300s / 5 min) and `slow` (Slow, 600s / 10 min). Antigravity defaults to `slow` (75s timeout, 1 retry); Codex defaults to `fast` (30s timeout, 1 retry); Bailian defaults to `fast` (30s timeout, 0 retries); other built-in providers default to `fast` (15s timeout, 0 retries). Every lane accepts **1–120 minutes (60–7200s)**, timeouts **5–180s**, and retries **0–3**. Manual refresh in the HUD dynamically scales its deadline from those configured budgets (`90s–360s`).
+- **Manage lanes in the HUD.** In **Polling Settings**, click **+ Add Lane** to add a custom lane, use the pencil icon to rename it (1–24 printable characters) or pick presets (`1`, `5`, `10`, `20`, `60` min), and adjust minutes with `−` / `+`. Deleting an unused lane removes it immediately; deleting an in-use lane prompts you inline (**Move to**) to reassign its providers first (at least one lane must remain).
+- **Provider-level dropdown assignment.** Under **Providers**, assign each provider through its **Lane** dropdown, then click **Save Settings** to hot-reload. Bindings stay keyed by `provider_id` and `lane.id`, so all channels from the same provider (such as Antigravity’s Gemini and Claude) share one polling schedule. **Restore Defaults** stages a reset back to `fast` and `slow` until you save.
+- **TUI & CLI support.** Press `s` in `ai-quota-tui` to adjust intervals (1–120 min) for all existing lanes, timeouts, and retries, and press `l` / `Space` to cycle a provider across existing lanes (`r` / `0` resets to `fast` and `slow`). From the CLI, run `ai-quota-daemon config get` to list lane IDs, then assign any existing lane with `--lane PROVIDER=LANE_ID`. Creating, renaming, and deleting custom lanes is done in the HUD Polling Settings page.
 - **Locking & independence.** All three interfaces share the `daemon-config.json.lock` file lock, preserve unknown keys, and never overwrite corrupt JSON. Legacy `fast_interval_sec` / `slow_interval_sec` keys remain emitted when those lanes exist. Period colors (`period-colors.json`) and custom icons are separate from collection settings, and manual refresh stays independent of auto-refresh pause.
 
 ```bash

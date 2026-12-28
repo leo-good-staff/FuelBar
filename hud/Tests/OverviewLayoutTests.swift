@@ -889,7 +889,45 @@ struct OverviewLayoutTests {
         exit(1)
     }
 
+    static func localizedGroupNames() {
+        let catalog = LocaleCatalog()
+        let defaults = LayoutDefaults()
+        let store = OverviewStore(defaults: defaults)
+        let saved = OverviewLayout(groups: [.init(id: UUID(), name: "Ungrouped")])
+        check(store.write(saved), "English label is a valid stored group name")
+        L10n.install(catalog.snapshot(for: "en"))
+        defer { L10n.install(catalog.snapshot(for: "zh-Hans")) }
+        let restored = OverviewSession(defaults: defaults)
+        check(restored.warning == nil && restored.layout == saved, "changing language preserves stored groups")
+        restored.begin()
+        restored.change(.columns(2))
+        restored.finish()
+        check(!restored.editing && store.read()?.preferredColumns == 2 &&
+              store.read()?.groups == saved.groups, "existing English name does not quarantine the layout")
+
+        let session = OverviewSession(defaults: LayoutDefaults())
+        let group = OverviewLayout.Group(id: UUID(), name: "Team")
+        session.begin()
+        session.change(.add(group))
+        check(session.sections.last?.title == "Ungrouped", "localize the unassigned section")
+        for id in [nil, group.id] {
+            let edit = OverviewSession(defaults: LayoutDefaults())
+            edit.begin()
+            edit.change(.add(group))
+            edit.startNaming(id)
+            guard let token = edit.naming?.id else {
+                check(false, "group editor opened")
+                continue
+            }
+            edit.updateName(" Ungrouped ", token: token)
+            edit.submitName(token)
+            check(edit.naming?.error != nil && edit.layout.groups == [group],
+                  "interactive create and rename reject the translated reserved name")
+        }
+    }
+
     static func runTests() async throws {
+        localizedGroupNames()
         try restartTest()
         try mergedLayoutTests()
         dragTests()

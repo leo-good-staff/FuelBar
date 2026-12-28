@@ -2990,3 +2990,274 @@ def test_r2_p1_6_deleted_sibling_view_file_falls_back_to_default(account_view):
     assert ctrl_init.handle_key(".") is True
     assert json.loads((views / "agy-gemini.json").read_text())["account_key"] == "acc_1"
     assert json.loads((views / "agy-claude.json").read_text())["account_key"] == "acc_1"
+
+
+@pytest.mark.parametrize("index", range(24))
+def test_locale_shared_cases(index, locale_fixtures, monkeypatch):
+    cases = json.loads((locale_fixtures / "cases.json").read_text())
+    assert len(cases) == 24
+    case = cases[index]
+    catalog = tui.LocaleCatalog(locale_fixtures / "builtin", locale_fixtures / "user")
+    monkeypatch.setattr(tui, "i18n", catalog)
+    catalog.code = catalog.resolve(case["env"], case["preference"], case["preferred"])
+    assert catalog.code == case["expected_code"]
+    assert tui._tf(case["key"], *case["args"]) == case["expected"]
+
+
+def test_locale_merge_and_templates(locale_fixtures, tmp_path, monkeypatch):
+    import shutil
+
+    builtin = shutil.copytree(locale_fixtures / "builtin", tmp_path / "base")
+    user = shutil.copytree(locale_fixtures / "bad", tmp_path / "locales")
+    catalog = tui.LocaleCatalog(builtin, user)
+    monkeypatch.setattr(tui, "i18n", catalog)
+    monkeypatch.setenv("AI_QUOTA_LANG", "en")
+    catalog.rescan()
+    assert set(catalog.packs) == {"en", "fr", "zh-hans"}
+    assert catalog.resolve("SYSTEM", "fr", ["en"]) == "fr"
+    assert tui._t("覆盖") == "Core"
+    (user / "en.d").mkdir()
+    (user / "en.d/a.json").write_text(json.dumps(dict(version=1, code="EN", messages={"覆盖": "a"})))
+    (user / "en.d/b.json").write_text(json.dumps(dict(version=1, code="en", messages={"覆盖": "b"})))
+    (user / "en.json").write_text('{"version":1,"code":"en","display_name":"bad"}')
+    catalog.rescan()
+    assert tui._t("覆盖") == "b"
+    main = dict(version=1, code="EN", display_name="Custom", fallback=None, messages={"覆盖": "main"})
+    (user / "en.json").write_text(json.dumps(main))
+    catalog.rescan()
+    assert ("EN", "Custom") in catalog.available_languages
+    assert tui._t("覆盖") == "main" and tui._t("回退") == "Fallback"
+    for invalid in ("", "{0:.1f}", "{01}", "{a}", "{-1}", "{", "}", "{0}{1}", "{0} {"):
+        main["messages"] = {"参数 {0}": invalid, "覆盖": "ok"}
+        (user / "en.json").write_text(json.dumps(main))
+        catalog.rescan()
+        assert tui._tf("参数 {0}", "%@") == "Arg %@"
+        assert tui._t("覆盖") == "ok"
+
+
+def test_locale_security_and_limits(locale_fixtures, tmp_path, monkeypatch):
+    import os
+
+    monkeypatch.setenv("AI_QUOTA_LANG", "ab")
+    builtin = tmp_path / "base"
+    user = tmp_path / "home/locales"
+    user.mkdir(parents=True)
+    builtin.mkdir()
+    catalog = tui.LocaleCatalog(builtin, user)
+    monkeypatch.setattr(tui, "i18n", catalog)
+    limits = json.loads((locale_fixtures / "bad/boundaries.json").read_text())
+    main = user / limits["main"]
+    data = b'{"version":1,"code":"ab","display_name":"AB","messages":{"sample":"main"}}'
+    for size, valid in zip(limits["file_bytes"], (True, False), strict=True):
+        main.write_bytes(data.ljust(size))
+        catalog.rescan()
+        assert ("ab" in catalog.packs) == valid
+    main.write_bytes(data)
+    (builtin / main.name).write_bytes(data)
+    shards = user / "ab.d"
+    shards.mkdir()
+    for index in range(limits["indices"][0], limits["indices"][1] + 1):
+        part = user / limits["fragment_pattern"].format(index=index)
+        part.write_text(json.dumps(dict(version=1, code="ab", messages={"sample": str(index)})))
+    catalog.rescan()
+    assert tui._t("sample") == str(limits["last_included"])
+    part.unlink()
+    catalog.rescan()
+    assert tui._t("sample") == "main"
+    (builtin / main.name).unlink()
+    main.rename(tmp_path / main.name)
+    main.symlink_to(tmp_path / main.name)
+    os.mkfifo(user / "cd.json")
+    catalog.rescan()
+    assert not catalog.packs
+    main.unlink()
+    main.write_bytes(data)
+    shards.rename(tmp_path / "outside")
+    shards.symlink_to(tmp_path / "outside")
+    (builtin / "ab.json").write_bytes(data)
+    (builtin / "ab.d").symlink_to(tmp_path / "outside")
+    main.unlink()
+    catalog.rescan()
+    assert tui._t("sample") == "main"
+    shards.unlink()
+    shards.mkdir()
+    (shards / "part.json").symlink_to(tmp_path / "outside/10.json")
+    catalog.rescan()
+    assert tui._t("sample") == "main"
+    main.write_bytes(data)
+    alias = tmp_path / "link"
+    alias.symlink_to(user.parent)
+    assert not tui.LocaleCatalog(alias, alias / "locales").packs
+    user.rename(tmp_path / "linked")
+    user.symlink_to(tmp_path / "linked")
+    assert not tui.LocaleCatalog(user, user).packs
+
+
+def test_locale_period_and_isolation(english):
+    channel = account_channel("codex", (17, 43))
+    for i, row in enumerate(channel["accounts"]):
+        row["alias"] = f"Team{i}"
+        row["gauges"][0]["period_id"] = "week"
+    channel["accounts"][0]["error_code"] = "isolation_unverified"
+    snapshot = tui.parse_widget_snapshot(dict(schema_version=2, channels=[channel]))
+    card = snapshot.channels[0]
+    assert not card.identity_verified and not card.gauges
+    gauge = card.accounts[1].gauges[0]
+    assert (gauge.period, gauge.period_id) == ("周", "week")
+    assert tui._period(gauge.period, gauge.period_id, False) == "Weekly"
+    assert tui._period("周", "custom", True) == "周"
+    out = render_to_str(tui.AccountPanel(card).render(snapshot, None))
+    assert "Unverified" in out and "17%" not in out and "W 43%" in out
+    assert "Showing  Team0" in out and "Enter show" in out and not re.search("[一-龥]", out)
+
+
+def test_locale_english_coverage(english):
+    import ast
+
+    folder = TUI_DIR.parent / "locales/en.d"
+    messages = json.loads((folder / "tui.json").read_bytes())["messages"]
+    for file in folder.glob("*.json"):
+        other = json.loads(file.read_bytes())["messages"]
+        for key in messages.keys() & other.keys():
+            assert messages[key] == other[key]
+    source = ast.parse((TUI_DIR / "ai_quota_tui.py").read_bytes())
+    keys = set()
+    for call in ast.walk(source):
+        if not isinstance(call, ast.Call) or not isinstance(call.func, ast.Name) or call.func.id not in ("_t", "_tf"):
+            continue
+        if not isinstance(call.args[0], ast.Constant):
+            continue
+        key = call.args[0].value
+        keys.add(key)
+        assert tui._slots(key) == {str(i) for i in range(len(call.args) - 1)}, key
+    assert "当前显示  {0}" in keys and "Enter 设为显示" in keys
+    assert not keys - messages.keys()
+    # Include raw status keys, pool messages and headings translated at render time.
+    parents = {node: parent for parent in ast.walk(source) for node in ast.iter_child_nodes(parent)}
+    literals = {node.value for node in parents if isinstance(node, ast.Constant)
+                and isinstance(node.value, str) and re.search("[一-龥]", node.value)
+                and not isinstance(parents[node], (ast.JoinedStr, ast.Expr))}
+    wire_labels = {"月", "周", "日", "余", "剩"}
+    credit_pattern = r"余 ([0-9,]+) / ([0-9,]+) 积分"
+    assert not literals - wire_labels - {credit_pattern} - messages.keys()
+    for key, value in messages.items():
+        assert value and tui._slots(key) is not None and tui._slots(key) == tui._slots(value), key
+        assert tui.i18n.packs["en"].messages[key] == value
+
+
+@pytest.mark.parametrize("compact", [False, True])
+def test_locale_english_width(english, compact, tmp_path):
+    import os
+    from rich.cells import cell_len
+
+    snapshot = tmp_path / "quota.json"
+    snapshot.write_text(json.dumps(make_full_widget_payload()))
+    env = dict(os.environ, COLUMNS="108", HOME=str(tmp_path))
+    cmd = [sys.executable, str(TUI_DIR / "ai_quota_tui.py"), "--once", "--snapshot", str(snapshot),
+           "--ao-url", "http://127.0.0.1:1"]
+    cli = subprocess.check_output(cmd + (["--compact"] if compact else []), env=env, text=True, timeout=10)
+    widget = tui.parse_widget_snapshot(make_full_widget_payload(), now=FIXED_NOW)
+    ao = tui.parse_ao_snapshot(make_full_ao_payload(), make_health_payload())
+    for tab in (1, 2):
+        screen = render_to_str(tui.build_renderable(widget, ao, compact=compact, active_tab=tab, term_width=108))
+        for text in (screen, cli):
+            assert not re.search("[一-龥…]", text), text
+            assert max(map(cell_len, text.splitlines())) <= 108
+            for channel in widget.channels:
+                for gauge in channel.gauges:
+                    assert tui.format_percent(gauge.remaining).strip() in text
+        assert "AO Routing" in screen and "Bailian" in screen
+    settings = render_to_str(tui.build_settings_renderable(tui.DaemonSettings(), 0))
+    assert not re.search("[一-龥…]", settings), settings
+    assert "Polling Settings" in settings and "[g] Language: English" in settings
+
+
+def test_locale_dense_row_and_literal_alias(english):
+    channel = account_channel("codex")
+    one, two = channel["accounts"]
+    one.update(alias="账号7", credits={"remaining": 12345, "total": 67891},
+               gauges=[dict(period=period, remaining_pct=pct)
+                       for period, pct in (("月", 100), ("周", 0.2), ("日", 2.5), ("5h", 42))])
+    two.pop("alias")
+    widget = tui.parse_widget_snapshot(dict(schema_version=2, channels=[channel]))
+    panel = render_to_str(tui.AccountPanel(widget.channels[0]).render(widget, None))
+    for label in ("Showing  账号7 (1/2)", "Account 2", "100%", "0.2%", "2.5%", "42%", "67,891"):
+        assert label in panel, panel
+    assert "…" not in panel
+
+
+def test_locale_directory_replacement_and_invalid_input(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    root = home / "locales"
+    root.mkdir(parents=True)
+    monkeypatch.setenv("AI_QUOTA_HOME", str(home))
+    monkeypatch.setenv("AI_QUOTA_LANG", "en")
+    catalog = tui.LocaleCatalog()
+    monkeypatch.setattr(tui, "i18n", catalog)
+    shard = root / "en.d"
+    shard.mkdir()
+    part = shard / "a.json"
+    part.write_text('{"version":1,"code":"en","messages":{"状态":"X"}}')
+    catalog.check_for_changes()
+    assert tui._t("状态") == "X"
+    shard.rename(root / "saved")
+    shard.mkdir()
+    part.write_text('{"version":1,"code":"en","messages":{"状态":"Y"}}')
+    catalog.check_for_changes()
+    assert tui._t("状态") == "Y"
+    part.write_text('{"version":1,"code":"en","messages":{"状态":"Z"},"x":NaN}')
+    catalog.check_for_changes()
+    assert tui._t("状态") == "Status"
+    bad = home / "ui-preferences.json"
+    bad.write_bytes(b'{"version":1,"language":"en","x":NaN}')
+    with pytest.raises(ValueError, match="Cannot parse"):
+        catalog.select("zh-Hans")
+    assert bad.read_bytes().endswith(b"NaN}")
+
+
+def test_locale_legacy_missing_reset(english):
+    widget = tui.parse_widget_snapshot({"entries": []}, now=FIXED_NOW)
+    assert widget.channels[-1].gauges[0].period == "余"
+    text = render_to_str(tui.build_renderable(widget, tui.AOSnapshot(online=False), compact=True))
+    assert "Left" in text and not re.search("[一-龥…]", text)
+
+
+def test_locale_rejects_unpaired_surrogate(english, tmp_path):
+    shard = tmp_path / "locales/en.d"
+    shard.mkdir(parents=True)
+    part = shard / "bad.json"
+    part.write_text(json.dumps(dict(version=1, code="en", messages={"状态": "\ud800"})))
+    tui.i18n.check_for_changes()
+    assert tui._t("状态") == "Status"
+    prefs = tmp_path / "ui-preferences.json"
+    original = json.dumps(dict(version=1, language="en", extra="\udc00")).encode()
+    prefs.write_bytes(original)
+    with pytest.raises(ValueError, match="Cannot parse"):
+        tui.i18n.select("zh-Hans")
+    assert prefs.read_bytes() == original
+
+
+@pytest.mark.parametrize("language", ["en", "zh-Hans"])
+def test_four_role_routing_at_108_columns(tmp_path, monkeypatch, language):
+    from rich.cells import cell_len
+
+    monkeypatch.setenv("AI_QUOTA_LANG", language)
+    monkeypatch.setenv("COLUMNS", "108")
+    monkeypatch.setattr(tui, "i18n", tui.LocaleCatalog())
+    payload = make_full_ao_payload()
+    roles = ("worker", "researcher", "planner", "reviewer")
+    pools = {r: dict(role=r, state="ok", candidates=[], preview=[]) for r in reversed(roles)}
+    pools["researcher"]["candidates"] = [dict(model="research-pro", provider="codex", eligible=True, weight=2)]
+    payload["rotation_roles"] = pools
+    ctrl = tui.TUIController(tmp_path / "stub", "http://127.0.0.1:1", 1, False)
+    ctrl.ao = tui.parse_ao_snapshot(payload)
+    ctrl.handle_key("/")
+    assert ctrl.selected_role == "researcher"
+    out = render_to_str(ctrl.snapshot_renderable(108), width=108)
+    line = next(line for line in out.splitlines() if "Worker (0)" in line)
+    assert "Worker (0)  [Researcher (1)]  Planner (0)  Reviewer (0)" in line
+    assert cell_len(line) <= 108 and "…" not in line
+    assert "research-pro" in out
+    for role in ("planner", "reviewer", "worker"):
+        ctrl.handle_key("]")
+        assert ctrl.selected_role == role

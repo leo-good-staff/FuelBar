@@ -12,6 +12,8 @@ import fcntl
 import hashlib
 import json
 import os
+import plistlib
+import stat
 from pathlib import Path
 import re
 import select
@@ -25,6 +27,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from xml.parsers.expat import ExpatError
 from typing import Any, Iterator
 
 # Ensure `rich` is available even when invoked via system /usr/bin/python3.
@@ -59,6 +62,264 @@ EPOCH_CUTOFF = 946_684_800  # 2000-01-01T00:00:00Z
 STALE_AFTER_SECONDS = 15 * 60
 
 
+# i18n — the HUD and TUI share language packs and ui-preferences.json.
+_LOCALE_CODE = re.compile(r"[A-Za-z]{2,3}(?:-[A-Za-z0-9]{2,8})*")
+_SLOT = re.compile(r"{{|}}|{(0|[1-9][0-9]*)}|[{}]")
+_PREFS = "ui-preferences.json"
+_PREF_LIMIT = 64 * 1024
+
+
+def _valid_code(value):
+    return isinstance(value, str) and _LOCALE_CODE.fullmatch(value) is not None
+
+
+def _slots(text):
+    slots = set()
+    for match in _SLOT.finditer(text):
+        if len(match[0]) == 1:
+            return None
+        if match[1] is not None:
+            slots.add(match[1])
+    return slots
+
+
+@dataclass
+class LocalePack:
+    code: str
+    display_name: str
+    prefixes: list[str]
+    fallback: str | None
+    user: bool
+    messages: dict[str, str] = field(default_factory=dict)
+    periods_compact: dict[str, str] = field(default_factory=dict)
+    periods_full: dict[str, str] = field(default_factory=dict)
+
+    @classmethod
+    def parse(cls, doc, user):
+        code, name = doc["code"], doc.get("display_name")
+        prefixes, fallback = doc.get("match_prefixes", [code]), doc.get("fallback", "en")
+        if not isinstance(name, str) or not 1 <= len(name) <= 40:
+            return None
+        if not isinstance(prefixes, list) or not all(isinstance(p, str) for p in prefixes):
+            return None
+        if fallback is not None and (not _valid_code(fallback) or fallback.lower() == code.lower()):
+            return None
+        return cls(code, name, prefixes, fallback, user)
+
+    def overlay(self, doc):
+        for field_name in ("messages", "periods_compact", "periods_full"):
+            entries = doc.get(field_name)
+            if not isinstance(entries, dict):
+                continue
+            for key, value in entries.items():
+                if isinstance(value, str) and value and (slots := _slots(key)) is not None and slots == _slots(value):
+                    getattr(self, field_name)[key] = value
+
+
+@contextlib.contextmanager
+def _locale_dir(path, parent=None):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _locale_json(directory, name, limit):
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+            raise ValueError
+        raw = bytearray()
+        while len(raw) <= limit:
+            chunk = os.read(fd, min(16384, limit + 1 - len(raw)))
+            if not chunk:
+                break
+            raw.extend(chunk)
+    finally:
+        os.close(fd)
+    if len(raw) > limit:
+        raise ValueError
+    doc = json.loads(raw)
+    # Python also accepts non-finite numbers and unpaired UTF-16 escapes.
+    json.dumps(doc, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    if not isinstance(doc, dict) or type(doc.get("version")) is not int or doc["version"] != 1:
+        raise ValueError
+    return doc
+
+
+def _builtin_locales():
+    root = Path(__file__).resolve().parent
+    for path in (os.getenv("AI_QUOTA_BUILTIN_LOCALES"), root / "locales"):
+        if path:
+            with contextlib.suppress(OSError), _locale_dir(path):
+                return Path(path)
+    return root.parent / "locales"
+
+
+def _system_languages():
+    languages = []
+    with contextlib.suppress(OSError, ValueError, ExpatError, plistlib.InvalidFileException, RecursionError):
+        path = Path.home() / "Library/Preferences/.GlobalPreferences.plist"
+        with path.open("rb") as handle:
+            doc = plistlib.load(handle)
+        if isinstance(doc, dict) and isinstance(doc.get("AppleLanguages"), list):
+            languages.extend(tag for tag in doc["AppleLanguages"] if isinstance(tag, str))
+    return languages + [os.getenv(key, "").split(".")[0] for key in ("LC_ALL", "LC_MESSAGES", "LANG")]
+
+
+def _file_stamp(fd, name, path, signature):
+    with contextlib.suppress(OSError):
+        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        signature[path] = (info.st_ino, info.st_size, info.st_mtime_ns)
+
+
+def _scan_locales(root, user, signature, load):
+    mains, shards = {}, {}
+    with contextlib.suppress(OSError), _locale_dir(root.parent if user else root) as base:
+        if user:
+            signature[root.parent] = os.fstat(base).st_ino
+            _file_stamp(base, _PREFS, root.parent / _PREFS, signature)
+        with _locale_dir(root.name if user else ".", base) as fd:
+            signature[root] = os.fstat(fd).st_ino
+            paths = []
+            for name in os.listdir(fd):
+                if name.endswith(".json") and _valid_code(name[:-5]):
+                    paths.append(name)
+                elif name.endswith(".d") and _valid_code(name[:-2]):
+                    with contextlib.suppress(OSError), _locale_dir(name, fd) as sub:
+                        signature[root / name] = os.fstat(sub).st_ino
+                        paths.extend(name + "/" + part for part in os.listdir(sub) if part.endswith(".json"))
+            seen = set()
+            for path in sorted(paths, key=lambda p: (p.lower(), p))[:64]:
+                directory, _, name = path.rpartition("/")
+                key = (directory[:-2] if directory else name[:-5]).lower()
+                with contextlib.suppress(OSError, ValueError, RecursionError), _locale_dir(directory or ".", fd) as sub:
+                    _file_stamp(sub, name, root / path, signature)
+                    if not load or (not directory and key in seen):
+                        continue
+                    if not directory:
+                        seen.add(key)
+                    doc = _locale_json(sub, name, 512 * 1024)
+                    if not _valid_code(doc.get("code")) or doc["code"].lower() != key:
+                        continue
+                    if directory:
+                        shards.setdefault(key, []).append(doc)
+                    elif pack := LocalePack.parse(doc, user):
+                        mains[key] = (pack, doc)
+    return mains, shards
+
+
+class LocaleCatalog:
+    def __init__(self, builtin_root=None, user_root=None):
+        self.builtin = builtin_root or _builtin_locales()
+        self.user = user_root or daemon_config_dir() / "locales"
+        self.rescan()
+
+    @property
+    def available_languages(self):
+        return [(p.code, p.display_name) for _, p in sorted(self.packs.items())]
+
+    def rescan(self):
+        signature = {}
+        base, base_parts = _scan_locales(self.builtin, False, signature, True)
+        custom, custom_parts = _scan_locales(self.user, True, signature, True)
+        packs = {}
+        for key, (pack, _) in (base | custom).items():
+            if key in base:
+                pack.overlay(base[key][1])
+                for part in base_parts.get(key, []):
+                    pack.overlay(part)
+            for part in custom_parts.get(key, []):
+                pack.overlay(part)
+            if key in custom:
+                pack.overlay(custom[key][1])
+            packs[key] = pack
+        self.packs = packs
+        self.signature = signature
+        try:
+            self.selection = self.preferences().get("language", "system")
+        except (ValueError, OSError, RecursionError):
+            self.selection = "system"
+        self.code = self.resolve(os.getenv("AI_QUOTA_LANG"), self.selection)
+
+    def check_for_changes(self):
+        signature = {}
+        _scan_locales(self.builtin, False, signature, False)
+        _scan_locales(self.user, True, signature, False)
+        if self.signature != signature:
+            self.rescan()
+
+    def resolve(self, env, preference, preferred=None):
+        if env != "system":
+            for choice in (env, preference):
+                if choice and (pack := self.packs.get(choice.lower())):
+                    return pack.code
+        tags = list(filter(None, _system_languages() if preferred is None else preferred))
+        for tag in tags:
+            tag = tag.lower().replace("_", "-")
+            matches = []
+            for key, pack in self.packs.items():
+                for prefix in [pack.code, *pack.prefixes]:
+                    p = prefix.lower().replace("_", "-")
+                    if p and (tag == p or tag.startswith(p + "-")):
+                        matches.append((-len(p), not pack.user, key))
+            if matches:
+                return self.packs[min(matches)[2]].code
+        return self.packs["en"].code if tags and "en" in self.packs else None
+
+    def lookup(self, table, key, default):
+        pack = self.packs.get((self.code or "").lower())
+        if pack:
+            value = getattr(pack, table).get(key)
+            fallback = self.packs.get((pack.fallback or "").lower())
+            return value or (getattr(fallback, table).get(key, default) if fallback else default)
+        return default
+
+    def preferences(self):
+        try:
+            with _locale_dir(self.user.parent) as fd:
+                doc = _locale_json(fd, _PREFS, _PREF_LIMIT)
+            if doc.get("language") != "system" and not _valid_code(doc.get("language")):
+                raise ValueError
+            return doc
+        except FileNotFoundError:
+            return {}
+
+    def select(self, language):
+        if language != "system" and not _valid_code(language):
+            raise ValueError(_t("无效的语言代码"))
+        try:
+            doc = self.preferences()
+        except (ValueError, OSError, RecursionError) as exc:
+            raise ValueError(_t("ui-preferences.json 无法解析，请修复或删除后重试")) from exc
+        doc.update(version=1, language=language, updated_at=datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
+        _atomic_write_json(self.user.parent / _PREFS, doc, limit=_PREF_LIMIT)
+        self.rescan()
+
+
+def _tf(zh_tpl: str, *args) -> str:
+    text = i18n.lookup("messages", zh_tpl, zh_tpl)
+    if "{" not in text and "}" not in text:
+        return text
+    values = {str(i): str(arg) for i, arg in enumerate(args)}
+    if _slots(text) is None:
+        return zh_tpl
+    return _SLOT.sub(lambda m: values.get(m[1], "") if m[1] else m[0][0], text)
+
+
+def _t(zh: str) -> str:
+    return _tf(zh)
+
+
+def _period(label, period_id=None, compact=False):
+    if period_id is None and label in ("余", "剩"):
+        return i18n.lookup("periods_full", "left", label)
+    key = period_id or {"月": "month", "周": "week", "日": "day"}.get(label, label)
+    return i18n.lookup("periods_compact" if compact else "periods_full", key, label)
+
+
 # ---------------------------------------------------------------------------
 # Data models
 # ---------------------------------------------------------------------------
@@ -70,6 +331,7 @@ class GaugeDatum:
     remaining: float | None
     reset_text: str
     reset_style: str  # "normal" | "hourly" | "muted"
+    period_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -84,6 +346,9 @@ class AccountReading:
     identity_verified: bool = False
     claim_digest: str | None = None
     error_code: str = ""
+
+    def iso_blocked(self, channel_iso_unverified: bool) -> bool:
+        return channel_iso_unverified or self.error_code == "isolation_unverified" or self.badge == "隔离未证"
 
 
 @dataclass(frozen=True)
@@ -306,12 +571,12 @@ def format_age(seconds: float | None) -> str:
         return "—"
     s = max(0, int(seconds))
     if s < 60:
-        return f"{s}s前"
+        return _tf("{0}s前", s)
     if s < 3600:
-        return f"{s // 60}m前"
+        return _tf("{0}m前", s // 60)
     if s < 86400:
-        return f"{s // 3600}h前"
-    return f"{s // 86400}d前"
+        return _tf("{0}h前", s // 3600)
+    return _tf("{0}d前", s // 86400)
 
 
 def reset_label(
@@ -326,7 +591,7 @@ def reset_label(
     valid = valid_reset_date(dt)
     if valid is None:
         if hourly and remaining is not None and remaining >= 99.95:
-            return ("满额", "muted")
+            return (_t("满额"), "muted")
         return ("—", "muted")
     if hourly and (valid - now_dt).total_seconds() < 24 * 3600:
         return (local_dt(valid).strftime("%H:%M"), "hourly")
@@ -411,7 +676,7 @@ def _gauges(raw: Any, spec: ChannelMeta | None, now: datetime) -> list[GaugeDatu
             continue
         reset = parse_iso(_text(row.get("resets_at"), 64))
         text, style = reset_label(label, reset, pct, now, period_id=key)
-        gauges[label] = GaugeDatum(label, pct, text, style)
+        gauges[label] = GaugeDatum(label, pct, text, style, key)
     return [gauges[k] for k in periods if k in gauges] if spec else list(gauges.values())
 
 
@@ -833,6 +1098,15 @@ def _match_local_hint(
     return hints.get(pid, {}).get(qkey) if (hints and qkey and pid) else None
 
 
+class _NumberedAccount(str):
+    """Only generated labels localize. An identical user alias must stay literal."""
+
+
+def _positioned_label(base, slot, total):
+    label = f"{base} ({slot}/{total})"
+    return _NumberedAccount(label) if isinstance(base, _NumberedAccount) else label
+
+
 def _resolve_account_display_meta(entries: list[dict[str, Any]]) -> dict[str, tuple[str, int, int]]:
     """Return {key: (readable_label, slot_1_based, total)} without ever emitting acc_/aoa_."""
     seen: set[str] = set()
@@ -852,9 +1126,9 @@ def _resolve_account_display_meta(entries: list[dict[str, Any]]) -> dict[str, tu
         if "@" in ep or is_internal_key(ep) or _looks_sensitive_identity(ep):
             ep = ""
         org_name = _clean_readable_label(entry.get("org_name"), max_len=12, domain_tag=dtag)
-        base = alias or ep or org_name or f"账号{slot}"
+        base = alias or ep or org_name or _NumberedAccount(f"账号{slot}")
         if is_internal_key(base):
-            base = f"账号{slot}"
+            base = _NumberedAccount(f"账号{slot}")
         prepared.append({"key": key, "base": base, "email_prefix": ep, "org_name": org_name, "slot": slot})
         keys_by_base.setdefault(base, set()).add(key)
         if ep and ep != base:
@@ -872,8 +1146,8 @@ def _resolve_account_display_meta(entries: list[dict[str, Any]]) -> dict[str, tu
             label = base
         else:
             ue, uo = _unique(item["email_prefix"], emails_by_base.get(base)), _unique(item["org_name"], orgs_by_base.get(base))
-            label = f"{base} · {ue}" if ue else (f"{base} · {uo}" if uo else f"{base} ({slot}/{total})")
-        resolved[key] = (f"账号{slot}" if is_internal_key(label) else label, slot, total)
+            label = f"{base} · {ue}" if ue else (f"{base} · {uo}" if uo else _positioned_label(base, slot, total))
+        resolved[key] = (_NumberedAccount(f"账号{slot}") if is_internal_key(label) else label, slot, total)
     return resolved
 
 
@@ -916,13 +1190,25 @@ def _ensure_local_view_dir(path: Path) -> None:
         pass
 
 
+def _display_account(label: str) -> str:
+    if not isinstance(label, _NumberedAccount):
+        return label
+    number, sep, suffix = label.removeprefix("账号").partition(" ")
+    return _tf("账号{0}", number) + sep + suffix
+
+
+def _display_credits(value: str) -> str:
+    match = re.fullmatch(r"余 ([0-9,]+) / ([0-9,]+) 积分", value)
+    return _tf("余 {0} / {1} 积分", match[1], match[2]) if match else value
+
+
 def _account_mode_label(channel: ChannelQuota) -> str:
     if channel.account_mode == "anonymous_single":
-        return "当前单号（匿名/未证多号）"
+        return _t("当前单号（匿名/未证多号）")
     if channel.account_mode == "verified_multi":
-        return "逐号已证"
+        return _t("逐号已证")
     if channel.account_mode == "unverified_multi":
-        return "未证多号"
+        return _t("未证多号")
     return ""
 
 
@@ -956,12 +1242,12 @@ def _reading(row: dict, spec: ChannelMeta | None, now: datetime, key: str = "") 
             text = format_full_credits(left, total)
     error_code = _text(row.get("error_code"))
     status = _text(row.get("status"))
-    iso_unverified = error_code == "isolation_unverified" or status == "isolation_unverified"
+    iso_unverified = "isolation_unverified" in (error_code, status) or row.get("badge") == "隔离未证"
     verified = (row.get("identity_verified") is True) and not iso_unverified
     if iso_unverified or (key and not verified):
         gauges = []
         text = None
-    badge = badges.get(error_code) or badges.get(status)
+    badge = badges.get(error_code) or badges.get(status) or ("隔离未证" if iso_unverified else None)
     if key and not verified and not badge:
         badge = "未证"
     elif key and not gauges and not text and not badge:
@@ -1027,7 +1313,7 @@ def _channel_reading(
         })
     display_meta = _resolve_account_display_meta(display_entries)
     members = {
-        key: replace(item, label=display_meta.get(key, (f"账号{idx}", idx, len(members)))[0])
+        key: replace(item, label=display_meta.get(key, (_NumberedAccount(f"账号{idx}"), idx, len(members)))[0])
         for idx, (key, item) in enumerate(members.items(), start=1)
     }
 
@@ -1081,11 +1367,12 @@ def _channel_reading(
             )
     if len(members) > 1:
         base_lbl, slot, total = display_meta.get(current.key, (current.label, 1, len(members)))
-        label = base_lbl if _POSITION_SUFFIX_RE.search(base_lbl) else f"{base_lbl} ({slot}/{total})"
+        label = base_lbl if _POSITION_SUFFIX_RE.search(base_lbl) else _positioned_label(base_lbl, slot, total)
     else:
         label = ""
     badge = current.badge or ("隔离未证" if channel_iso_unverified else None)
-    verified = current.identity_verified and not channel_iso_unverified and badge != "隔离未证"
+    iso_blocked = current.iso_blocked(channel_iso_unverified)
+    verified = current.identity_verified and not iso_blocked
     gauges = [] if (channel_iso_unverified or not verified) else current.gauges
     credits = None if (channel_iso_unverified or not verified) else current.credits
     mode = "verified_multi" if verified else "unverified_multi"
@@ -1338,6 +1625,11 @@ def short_model_name(model: str | None) -> str | None:
     return model
 
 
+def _display_alert(alert: str) -> str:
+    ident, sep, state = alert.partition(" ")
+    return ident + sep + _t(state)
+
+
 def _translate_ao_state(raw: str) -> str:
     return {
         "app_unobserved": "待确认",
@@ -1432,9 +1724,9 @@ def _resolve_rotation_labels(
         if not ident:
             continue
         slot, _ = slot_map[ch][ident]
-        m["base"] = m["base"] or f"账号{slot}"
+        m["base"] = m["base"] or _NumberedAccount(f"账号{slot}")
         if is_internal_key(m["base"]):
-            m["base"] = f"账号{slot}"
+            m["base"] = _NumberedAccount(f"账号{slot}")
         base = m["base"]
         ids_by_ch_base.setdefault(ch, {}).setdefault(base, set()).add(ident)
         if m["email_prefix"] and m["email_prefix"] != base:
@@ -1452,7 +1744,7 @@ def _resolve_rotation_labels(
         em, om = emails_by_ch_base.get(ch, {}).get(base, {}), orgs_by_ch_base.get(ch, {}).get(base, {})
         ue = m["email_prefix"] if (m["email_prefix"] and sum(1 for v in em.values() if v == m["email_prefix"]) == 1) else ""
         uo = m["org_name"] if (m["org_name"] and sum(1 for v in om.values() if v == m["org_name"]) == 1) else ""
-        return f"{base} · {ue}" if ue else (f"{base} · {uo}" if uo else f"{base} ({slot}/{total})")
+        return f"{base} · {ue}" if ue else (f"{base} · {uo}" if uo else _positioned_label(base, slot, total))
 
     return (
         [replace(c, account=_pick_label(m), account_alias=m["clean_alias"], org_name=m["clean_org"]) for c, m in zip(candidates, meta_entries)],
@@ -1883,37 +2175,37 @@ def build_header_panel(
     left = Text()
     if ao.online:
         left.append("● ", style=dot_color)
-    left.append("AI 余量", style="bold")
+    left.append(_t("AI 余量"), style="bold")
     left.append(f"  {ts}", style="grey74")
 
     mid = Text()
     enabled = widget.auto_refresh_enabled if widget.auto_refresh_enabled is not None else ao.auto_refresh_enabled
     if enabled:
-        mid.append("● 自动刷新: 开启", style="#33CC73")
+        mid.append(_t("● 自动刷新: 开启"), style="#33CC73")
     else:
-        mid.append("⏸ 自动刷新: 已暂停", style="bold #F2A626")
+        mid.append(_t("⏸ 自动刷新: 已暂停"), style="bold #F2A626")
 
     right = Text()
     if ao.online:
         wd_label = {
-            "healthy": "WD 正常",
-            "degraded": "WD 降级",
-            "warning": "WD 告警",
-            "busy": "WD 忙碌",
-        }.get(ao.watchdog_state or "", f"WD {ao.watchdog_state or '未知'}")
+            "healthy": _t("WD 正常"),
+            "degraded": _t("WD 降级"),
+            "warning": _t("WD 告警"),
+            "busy": _t("WD 忙碌"),
+        }.get(ao.watchdog_state or "", "WD " + (ao.watchdog_state or _t("未知")))
         right.append(wd_label, style=watchdog_style(ao.watchdog_state, True))
         if ao.health and ao.health.total_units > 0:
             u_ok = ao.health.online_units
             u_tot = ao.health.total_units
             u_style = "#33CC73" if u_ok == u_tot else "#F2A626"
             right.append(" | ", style="grey50")
-            right.append(f"桥接 {u_ok}/{u_tot} 在线", style=u_style)
+            right.append(_tf("桥接 {0}/{1} 在线", u_ok, u_tot), style=u_style)
         else:
             right.append(" | ", style="grey50")
-            right.append("桥接在线", style="#33CC73")
+            right.append(_t("桥接在线"), style="#33CC73")
 
     if ao.alerts:
-        right.append(f" | 告警: {' · '.join(ao.alerts[:2])}", style="#F2A626")
+        right.append(" | " + _tf("告警: {0}", " · ".join(_display_alert(a) for a in ao.alerts[:2])), style="#F2A626")
 
     grid = Table.grid(expand=True)
     grid.add_column(justify="left", no_wrap=True)
@@ -1953,21 +2245,22 @@ def _render_provider_card(
     title_style = "bold grey62" if channel.is_stale else "bold"
     if channel.symbol:
         title_line.append(channel.symbol + " ", style=title_style)
-    title_line.append(channel.name, style=title_style)
+    title_line.append(_t(channel.name), style=title_style)
     if channel.symbol and channel.gauges:
         lowest = min(channel.gauges, key=lambda g: g.remaining)
-        title_line.append(f" · {lowest.period} {format_percent(lowest.remaining).strip()}", style=title_style)
+        title_line.append(f" · {_period(lowest.period, lowest.period_id, True)} {format_percent(lowest.remaining).strip()}", style=title_style)
     if channel.badge:
-        title_line.append(" " + channel.badge, style="#F2A626")
+        title_line.append(" " + _t(channel.badge), style="#F2A626")
     elif channel.is_stale:
-        title_line.append(" (陈旧)", style="bright_black")
+        title_line.append(_t(" (陈旧)"), style="bright_black")
     lines.append(_pad_card_line(title_line, inner_width, soft_indent))
 
     mode_label = _account_mode_label(channel)
     if channel.account_label:
-        label = Text(channel.account_label, style="cyan" if channel.selected_key else "yellow")
+        account = _display_account(channel.account_label) if channel.selected_key else _t(channel.account_label)
+        label = Text(account, style="cyan" if channel.selected_key else "yellow")
         show_inline_mode = bool(channel.selected_key and mode_label)
-        if show_inline_mode and cell_len(channel.account_label) + 3 + cell_len(mode_label) <= inner_width:
+        if show_inline_mode and cell_len(label.plain) + 3 + cell_len(mode_label) <= inner_width:
             label.append(" · ", style="grey50")
             label.append(mode_label, style="#33CC73" if channel.account_mode == "verified_multi" else "yellow")
             lines.append(_pad_card_line(label, inner_width, soft_indent))
@@ -1990,7 +2283,7 @@ def _render_provider_card(
 
     for g in channel.gauges:
         row = Text()
-        row.append(f"{g.period:<2}", style="grey74")
+        row.append(_period(g.period, g.period_id, True).ljust(2), style="grey74")
         row.append(" ")
         row.append_text(make_bar(g.remaining, width=bar_width))
         row.append(" ")
@@ -1998,14 +2291,14 @@ def _render_provider_card(
         pct_style = "bright_black" if g.remaining is None else "bold"
         row.append(pct, style=pct_style)
         row.append(" ")
-        row.append(g.reset_text, style=_reset_rich_style(g.reset_style))
+        row.append(_t(g.reset_text), style=_reset_rich_style(g.reset_style))
         lines.append(_pad_card_line(row, inner_width, soft_indent))
 
     credits = channel.credits_text
     if channel.id == "alibabatokenplan" and not credits and bailian_credits:
         credits = bailian_credits
     if credits:
-        c_line = Text(credits, style="#FBBF24")
+        c_line = Text(_display_credits(credits), style="#FBBF24")
         lines.append(_pad_card_line(c_line, inner_width, soft_indent))
 
     while len(lines) < 4:
@@ -2028,14 +2321,15 @@ def _render_ao_card(ao: AOSnapshot, bar_width: int, cell_width: int) -> Panel:
 
     model_name = ao.next_model if ao.online and ao.next_model else "--"
     header = Table.grid(expand=True, padding=(0, 1) if soft_indent else 0, pad_edge=soft_indent)
-    header.add_column(justify="left", width=7, no_wrap=True)
+    title_width = cell_len(_t("AO 路由"))
+    header.add_column(justify="left", width=title_width, no_wrap=True)
     header.add_column(justify="right", overflow="ellipsis", no_wrap=True)
-    left_hdr = Text("AO 路由", style="bold")
+    left_hdr = Text(_t("AO 路由"), style="bold")
     right_hdr = Text(
         model_name,
         style="cyan" if ao.online and ao.next_model else "bright_black",
     )
-    right_hdr.truncate(max(1, inner_width - (11 if soft_indent else 8)), overflow="ellipsis")
+    right_hdr.truncate(max(1, inner_width - title_width - (4 if soft_indent else 1)), overflow="ellipsis")
     header.add_row(left_hdr, right_hdr)
 
     force_ok = ao.online and ao.next_model_remaining is None and ao.watchdog_state == "healthy"
@@ -2050,19 +2344,19 @@ def _render_ao_card(ao: AOSnapshot, bar_width: int, cell_width: int) -> Panel:
         bar_row.append(format_percent(rem), style="bold" if rem is not None else "bright_black")
 
     if not ao.online:
-        status_text = Text("离线", style="bright_black")
+        status_text = Text(_t("离线"), style="bright_black")
     else:
         wd_ok = ao.watchdog_state == "healthy"
         aligned = ao.codex_alignment == "aligned"
         if wd_ok and aligned:
-            status_text = Text("WD正常 · Codex对齐", style="#33CC73")
+            status_text = Text(_t("WD正常 · Codex对齐"), style="#33CC73")
         elif wd_ok:
-            align_note = ao.codex_alignment or "未知"
-            status_text = Text(f"WD正常 · Codex {align_note}", style="#F2A626")
+            align_note = ao.codex_alignment or _t("未知")
+            status_text = Text(_tf("WD正常 · Codex {0}", align_note), style="#F2A626")
         else:
-            status_text = Text(f"WD异常 ({ao.watchdog_state or '--'})", style="#F56157")
+            status_text = Text(_tf("WD异常 ({0})", ao.watchdog_state or '--'), style="#F56157")
 
-    alert_line = Text(ao.alerts[0], style="#F2A626") if ao.alerts else Text("")
+    alert_line = Text(_display_alert(ao.alerts[0]), style="#F2A626") if ao.alerts else Text("")
 
     return Panel(
         Group(
@@ -2092,14 +2386,7 @@ def apply_kimi_monthly_reset(
     changed = False
     for g in channel.gauges:
         if g.period == "月" and g.reset_style == "muted" and g.reset_text in (None, "—"):
-            updated.append(
-                GaugeDatum(
-                    period=g.period,
-                    remaining=g.remaining,
-                    reset_text=mmdd,
-                    reset_style="normal",
-                )
-            )
+            updated.append(replace(g, reset_text=mmdd, reset_style="normal"))
             changed = True
         else:
             updated.append(g)
@@ -2133,7 +2420,7 @@ def build_cards_grid(
         for ch in widget.channels
     ]
     if not cards:
-        cards.append(Panel("未检测到已配置的 AI 工具"))
+        cards.append(Panel(Text(_t("未检测到已配置的 AI 工具"))))
     if ao.online:
         cards.append(_render_ao_card(ao, bar_width=bar_width, cell_width=cell_width))
     cols = min(cols, len(cards))
@@ -2158,56 +2445,59 @@ def _translate_candidate_pacing(p: PacingInfo | None) -> tuple[str, str]:
         if p.deficit_guard_disabled and (
             p.rho < 1.0 or p.state in {"deficit", "deficit_severe"}
         ):
-            return (f"{ratio} 免保护", "bright_black")
+            return (_tf("{0} 免保护", ratio), "bright_black")
         if p.state in {"surplus_urgent", "surplus"}:
             if p.boost_preview:
                 style = "bold #2DD4BF" if p.state == "surplus_urgent" else "#2DD4BF"
                 return (f"{ratio} ↑{p.boost_preview}", style)
-            return (f"{ratio} 盈余", "bright_black")
+            return (_tf("{0} 盈余", ratio), "bright_black")
         if p.state in {"deficit_severe", "deficit"}:
             style = "#F56157" if p.state == "deficit_severe" else "#F2A626"
-            return (f"{ratio} ↓保护", style)
-        return (f"{ratio} 均衡", "bright_black")
+            return (_tf("{0} ↓保护", ratio), style)
+        return (_tf("{0} 均衡", ratio), "bright_black")
     pct_s = f"{int(round(p.surplus_pct)):+d}%" if p.surplus_pct is not None else ""
     if p.state in {"surplus_urgent", "surplus"}:
         if p.boost_preview:
-            tag = f"↑升档({p.boost_preview})"
+            tag = _tf("↑升档({0})", p.boost_preview)
         elif p.state == "surplus_urgent":
-            tag = "↑升档"
+            tag = _t("↑升档")
         else:
-            tag = "↑盈余"
+            tag = _t("↑盈余")
         style = "bold #2DD4BF" if p.state == "surplus_urgent" else "#2DD4BF"
         return (f"{pct_s} {tag}".strip(), style)
     if p.state in {"deficit_severe", "deficit"}:
         style = "#F56157" if p.state == "deficit_severe" else "#F2A626"
-        return (f"{pct_s} ↓保护".strip(), style)
+        return (_tf("{0} ↓保护", pct_s).strip(), style)
     if p.surplus_pct is not None:
-        return ("均衡", "bright_black")
+        return (_t("均衡"), "bright_black")
     return ("--", "bright_black")
 
 
 def _translate_candidate_status(c: CandidateEntry) -> tuple[str, str]:
     if not c.eligible:
-        reason = public_text(c.skip_reason) or "不可用"
-        return (f"跳过:{reason}", "#F56157")
+        reason = public_text(c.skip_reason) or _t("不可用")
+        return (_tf("跳过:{0}", reason), "#F56157")
     if c.routing_effect == "unknown" or c.quota_state == "unknown":
-        return ("未知", "bright_black")
+        return (_t("未知"), "bright_black")
     if c.quota_state == "stale":
-        return ("正常(陈旧)", "#F2A626")
-    return ("正常(实测)", "#33CC73")
+        return (_t("正常(陈旧)"), "#F2A626")
+    return (_t("正常(实测)"), "#33CC73")
 
 
-PRIMARY_ROLES = ("worker", "planner", "reviewer")
+PRIMARY_ROLES = ("worker", "researcher", "planner", "reviewer")
 ROLE_DISPLAY_NAMES = {
     "worker": "Worker",
+    "researcher": "Researcher",
     "planner": "Planner",
     "reviewer": "Reviewer",
 }
 
 
 def ordered_role_keys(ao: AOSnapshot) -> list[str]:
-    extras = sorted(r for r in ao.rotation_roles if r not in PRIMARY_ROLES)
-    return [*PRIMARY_ROLES, *extras]
+    if not ao.rotation_roles:
+        return list(PRIMARY_ROLES)
+    present = [r for r in PRIMARY_ROLES if r in ao.rotation_roles]
+    return present + sorted(r for r in ao.rotation_roles if r not in PRIMARY_ROLES)
 
 
 def role_display_name(role: str) -> str:
@@ -2235,10 +2525,10 @@ def _format_candidate_thinking(c: CandidateEntry) -> str:
 
 def _build_tab1_content(ao: AOSnapshot, selected_role: str = "worker") -> Group:
     if not ao.online:
-        return Group(Text("AO 桥接离线 (http://127.0.0.1:17786 不可达)，仅显示 本地快照。", style="#F2A626"))
+        return Group(Text(_t("AO 桥接离线 (http://127.0.0.1:17786 不可达)，仅显示 本地快照。"), style="#F2A626"))
 
     role_line = Text()
-    role_line.append("角色池: ", style="bold grey78")
+    role_line.append(_t("角色池: "), style="bold grey78")
     for idx, rkey in enumerate(ordered_role_keys(ao)):
         if idx > 0:
             role_line.append("  ", style="grey50")
@@ -2250,7 +2540,7 @@ def _build_tab1_content(ao: AOSnapshot, selected_role: str = "worker") -> Group:
         else:
             role_line.append(label, style="grey62")
     if selected_role != "worker":
-        role_line.append("   顶档池：生效配速加减权，不触发额外升档", style="grey70")
+        role_line.append(_t("   顶档池：生效配速加减权，不触发额外升档"), style="grey70")
 
     active_pool = ao.rotation_roles.get(selected_role)
     if active_pool is None and selected_role == "worker":
@@ -2267,14 +2557,14 @@ def _build_tab1_content(ao: AOSnapshot, selected_role: str = "worker") -> Group:
     next_line = Text()
     next_line.append("Next 5: ", style="bold grey78")
     if not next_items:
-        next_line.append("暂无候选预览", style="bright_black")
+        next_line.append(_t("暂无候选预览"), style="bright_black")
     else:
         for idx, p in enumerate(next_items):
             if idx > 0:
                 next_line.append("  →  ", style="grey50")
             name = short_model_name(p.model) or p.model
             if p.account:
-                name += f" · {p.account}"
+                name += f" · {_display_account(p.account)}"
             pct = f"{p.quota_pct:.0f}%" if p.quota_pct is not None else "--"
             style = "bold cyan" if idx == 0 else "white"
             next_line.append(f"{p.step}. {name} ", style=style)
@@ -2287,15 +2577,15 @@ def _build_tab1_content(ao: AOSnapshot, selected_role: str = "worker") -> Group:
         padding=(0, 0 if has_acct else 1),
         header_style="bold grey74",
     )
-    table.add_column("模型", overflow="ellipsis", no_wrap=True, ratio=2)
-    table.add_column("渠道", overflow="ellipsis", no_wrap=True)
-    table.add_column("权", justify="right", no_wrap=True)
-    table.add_column("思考", justify="left", no_wrap=True)
-    table.add_column("用/活", justify="right", no_wrap=True)
-    table.add_column("分", justify="right", no_wrap=True)
-    table.add_column("余量", justify="right", no_wrap=True)
-    table.add_column("配速", justify="left", overflow="ellipsis", no_wrap=True)
-    table.add_column("状态", justify="left", no_wrap=True)
+    table.add_column(Text(_t("模型")), overflow="ellipsis", no_wrap=True, ratio=2)
+    table.add_column(Text(_t("渠道")), overflow="ellipsis", no_wrap=True)
+    table.add_column(Text(_t("权")), justify="right", no_wrap=True)
+    table.add_column(Text(_t("思考")), justify="left", no_wrap=True)
+    table.add_column(Text(_t("用/活")), justify="right", no_wrap=True)
+    table.add_column(Text(_t("分")), justify="right", no_wrap=True)
+    table.add_column(Text(_t("余量")), justify="right", no_wrap=True)
+    table.add_column(Text(_t("配速")), justify="left", overflow="ellipsis", no_wrap=True)
+    table.add_column(Text(_t("状态")), justify="left", no_wrap=True)
 
     for c in cands:
         w_str = f"{c.weight:g}" if c.weight is not None else "--"
@@ -2305,7 +2595,7 @@ def _build_tab1_content(ao: AOSnapshot, selected_role: str = "worker") -> Group:
         pace_str, pace_style = _translate_candidate_pacing(c.pacing)
         status_str, status_style = _translate_candidate_status(c)
         table.add_row(
-            Text(f"{c.model} · {c.account}" if c.account else c.model),
+            Text(f"{c.model} · {_display_account(c.account)}" if c.account else c.model),
             c.provider,
             w_str,
             Text(think_str, style="#2DD4BF" if c.fast else ("white" if c.effort else "bright_black")),
@@ -2317,35 +2607,35 @@ def _build_tab1_content(ao: AOSnapshot, selected_role: str = "worker") -> Group:
         )
 
     if not cands:
-        return Group(role_line, next_line, Text("暂无候选模型数据", style="bright_black"))
+        return Group(role_line, next_line, Text(_t("暂无候选模型数据"), style="bright_black"))
     return Group(role_line, next_line, table)
 
 
 def _translate_channel_status(ch: BridgeChannel) -> tuple[str, str]:
     if ch.identity_id == "workbuddy_billing" and ch.fp_status == "missing":
-        return ("预期无计费凭据", "grey62")
+        return (_t("预期无计费凭据"), "grey62")
     if ch.last_action_state and ch.last_action_state not in _NON_ALERT_ACTION_STATES:
-        return (_translate_ao_state(ch.last_action_state), "#F2A626")
+        return (_t(_translate_ao_state(ch.last_action_state)), "#F2A626")
     if ch.fp_status == "missing":
-        return ("指纹缺失", "#F56157")
+        return (_t("指纹缺失"), "#F56157")
     if ch.fp_status == "unreachable":
         style = "grey62" if ch.kind == "monitor" else "#F56157"
-        return ("不可达", style)
+        return (_t("不可达"), style)
     if ch.needs_app_refresh:
         style = "grey62" if ch.kind == "monitor" else "#F2A626"
-        return ("待刷新", style)
-    return ("正常", "#33CC73")
+        return (_t("待刷新"), style)
+    return (_t("正常"), "#33CC73")
 
 
 def _build_tab2_content(ao: AOSnapshot) -> Group:
     if not ao.online:
-        return Group(Text("AO 桥接离线，无法读取切号桥接与指纹状态。", style="#F2A626"))
+        return Group(Text(_t("AO 桥接离线，无法读取切号桥接与指纹状态。"), style="#F2A626"))
 
     summary = Text()
     align_ok = ao.codex_alignment == "aligned"
-    summary.append("Codex 对齐: ", style="bold grey78")
+    summary.append(_t("Codex 对齐: "), style="bold grey78")
     summary.append(
-        ao.codex_alignment or "未知",
+        ao.codex_alignment or _t("未知"),
         style="#33CC73" if align_ok else "#F2A626",
     )
     if ao.codex_active_fp8:
@@ -2361,11 +2651,11 @@ def _build_tab2_content(ao: AOSnapshot) -> Group:
         pad_edge=False,
         header_style="bold grey74",
     )
-    table.add_column("身份通道", no_wrap=True)
-    table.add_column("类型", no_wrap=True)
-    table.add_column("指纹状态", no_wrap=True)
-    table.add_column("最近动作", overflow="ellipsis", no_wrap=True)
-    table.add_column("状态", no_wrap=True)
+    table.add_column(Text(_t("身份通道")), no_wrap=True)
+    table.add_column(Text(_t("类型")), no_wrap=True)
+    table.add_column(Text(_t("指纹状态")), no_wrap=True)
+    table.add_column(Text(_t("最近动作")), overflow="ellipsis", no_wrap=True)
+    table.add_column(Text(_t("状态")), no_wrap=True)
 
     for ch in ao.channels:
         fp_text = Text()
@@ -2398,7 +2688,7 @@ def _build_tab2_content(ao: AOSnapshot) -> Group:
         )
 
     if not ao.channels:
-        return Group(summary, Text("暂无通道指纹数据", style="bright_black"))
+        return Group(summary, Text(_t("暂无通道指纹数据"), style="bright_black"))
     return Group(summary, table)
 
 
@@ -2406,11 +2696,11 @@ def build_details_panel(ao: AOSnapshot, active_tab: int, selected_role: str = "w
     tabs = Text()
     role_lbl = role_display_name(selected_role)
     if active_tab == 1:
-        tabs.append(f" [1. AO 轮转队列 & 候选池 · {role_lbl}] ", style="bold black on cyan")
-        tabs.append("   2. 切号桥接与指纹状态 ", style="grey62")
+        tabs.append(_tf(" [1. AO 轮转队列 & 候选池 · {0}] ", role_lbl), style="bold black on cyan")
+        tabs.append(_t("   2. 切号桥接与指纹状态 "), style="grey62")
     else:
-        tabs.append(" 1. AO 轮转队列 & 候选池 ", style="grey62")
-        tabs.append("   [2. 切号桥接与指纹状态] ", style="bold black on cyan")
+        tabs.append(_t(" 1. AO 轮转队列 & 候选池 "), style="grey62")
+        tabs.append(_t("   [2. 切号桥接与指纹状态] "), style="bold black on cyan")
 
     content = _build_tab1_content(ao, selected_role=selected_role) if active_tab == 1 else _build_tab2_content(ao)
     return Panel(
@@ -2426,20 +2716,20 @@ def build_details_panel(ao: AOSnapshot, active_tab: int, selected_role: str = "w
 def build_footer(status_msg: str | None = None, online: bool = True, editable: bool = False, accounts: bool = False) -> Table:
     hints = Text()
     pairs = [
-        ("[r]", " 刷新快照  "),
-        ("[R]", " 探测全部  "),
-        ("[p]", " 暂停/开启自动刷新  "),
-        ("[/]", " 切换角色池  "),
-        ("[Tab]", " 切换底部详情  "),
-        ("[v]", " 完整/极简  "),
-        ("[s]", " 采集设置  "),
-        ("[q]", " 退出"),
+        ("[r]", _t(" 刷新快照  ")),
+        ("[R]", _t(" 探测全部  ")),
+        ("[p]", _t(" 暂停/开启自动刷新  ")),
+        ("[/]", _t(" 切换角色池  ")),
+        ("[Tab]", _t(" 切换底部详情  ")),
+        ("[v]", _t(" 完整/极简  ")),
+        ("[s]", _t(" 采集设置  ")),
+        ("[q]", _t(" 退出")),
     ]
     if accounts:
-        pairs[2] = ("[p]", " 自动刷新开关  ")
-        pairs.insert(1, ("[a]", " 账号  "))
+        pairs[2] = ("[p]", _t(" 自动刷新开关  "))
+        pairs.insert(1, ("[a]", _t(" 账号  ")))
     if editable and online:
-        pairs.insert(-1, ("[m]", " 模型池  "))
+        pairs.insert(-1, ("[m]", _t(" 模型池  ")))
     for key, desc in pairs:
         if not online and key in ("[/]", "[Tab]", "[v]"):
             continue
@@ -2533,17 +2823,21 @@ class SettingsRow:
     lane_id: str | None = None
 
 
+def _lane_name(name):
+    return _t(name) if name in ("快通道", "慢通道") else name
+
+
 def settings_rows(
     registry: list[DaemonProviderMeta] | tuple[DaemonProviderMeta, ...] | None = None,
     settings: DaemonSettings | None = None,
 ) -> list[SettingsRow]:
     providers = list(registry) if registry else list(DEFAULT_DAEMON_REGISTRY)
-    rows = [SettingsRow("interval", None, row["name"] + "周期", "1–120 分钟", key)
+    rows = [SettingsRow("interval", None, _tf("{0}周期", _lane_name(row["name"])), _t("1–120 分钟"), key)
             for key, row in (settings or DaemonSettings()).polling_lanes.items()]
     for meta in providers:
-        rows.append(SettingsRow("timeout", meta.id, f"{meta.display_name} 超时", "5–180 秒"))
+        rows.append(SettingsRow("timeout", meta.id, _tf("{0} 超时", _t(meta.display_name)), _t("5–180 秒")))
     for meta in providers:
-        rows.append(SettingsRow("retry", meta.id, f"{meta.display_name} 超时重试", "0–3 次"))
+        rows.append(SettingsRow("retry", meta.id, _tf("{0} 超时重试", _t(meta.display_name)), _t("0–3 次")))
     return rows
 
 
@@ -2707,15 +3001,15 @@ def _read_daemon_document(path: Path) -> dict[str, Any]:
     try:
         raw = path.read_text(encoding="utf-8")
     except (OSError, UnicodeError) as exc:
-        raise DaemonConfigError(f"无法读取 {path}: {exc}") from exc
+        raise DaemonConfigError(_tf("无法读取 {0}: {1}", path, exc)) from exc
     if not raw.strip():
-        raise DaemonConfigError(f"{path} 为空文件，已保留原文件")
+        raise DaemonConfigError(_tf("{0} 为空文件，已保留原文件", path))
     try:
         data = json.loads(raw)
     except ValueError as exc:
-        raise DaemonConfigError(f"{path} 不是合法 JSON，已保留原文件") from exc
+        raise DaemonConfigError(_tf("{0} 不是合法 JSON，已保留原文件", path)) from exc
     if not isinstance(data, dict):
-        raise DaemonConfigError(f"{path} 须为 JSON 对象，已保留原文件")
+        raise DaemonConfigError(_tf("{0} 须为 JSON 对象，已保留原文件", path))
     return data
 
 
@@ -2801,8 +3095,12 @@ def _daemon_config_lock(path: Path) -> Iterator[None]:
         os.close(fd)
 
 
-def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
+def _atomic_write_json(path: Path, payload: dict[str, Any], *, limit: int | None = None) -> None:
+    if limit is not None:
+        data = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        if len(data.encode("utf-8")) > limit:
+            raise ValueError(_t("ui-preferences.json 超过 64 KiB，无法保存"))
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
         os.chmod(path.parent, 0o700)
     except OSError:
@@ -2811,8 +3109,11 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
     tmp_path = Path(tmp_name)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            json.dump(payload, handle, ensure_ascii=False, indent=2)
-            handle.write("\n")
+            if limit is not None:
+                handle.write(data)
+            else:
+                json.dump(payload, handle, ensure_ascii=False, indent=2)
+                handle.write("\n")
             handle.flush()
             os.fchmod(handle.fileno(), 0o600)
             os.fsync(handle.fileno())
@@ -2844,11 +3145,11 @@ def save_daemon_settings(
                 merged.polling_lanes[key] = latest.polling_lanes.get(key, {}) | row
         elif settings.polling_lanes != base.polling_lanes:
             if latest.polling_lanes != base.polling_lanes:
-                raise DaemonConfigError("采集通道已变化，请重新打开设置")
+                raise DaemonConfigError(_t("采集通道已变化，请重新打开设置"))
             for key, row in settings.polling_lanes.items():
                 interval = _tolerant_float(row["interval_sec"], DAEMON_INTERVAL_RANGE, -1)
                 if interval < 0 or key not in merged.polling_lanes:
-                    raise DaemonConfigError("通道或刷新周期无效")
+                    raise DaemonConfigError(_t("通道或刷新周期无效"))
                 merged.polling_lanes[key]["interval_sec"] = interval
 
         for field in ("timeouts", "retries", "lanes"):
@@ -2860,13 +3161,13 @@ def save_daemon_settings(
                     if field == "timeouts":
                         value = _tolerant_float(value, DAEMON_TIMEOUT_RANGE, -1)
                         if value < 0:
-                            raise DaemonConfigError("超时须为 5–180 秒")
+                            raise DaemonConfigError(_t("超时须为 5–180 秒"))
                     elif field == "retries":
                         value = _tolerant_int(value, DAEMON_RETRY_RANGE, -1)
                         if value < 0:
-                            raise DaemonConfigError("重试须为 0–3 次")
+                            raise DaemonConfigError(_t("重试须为 0–3 次"))
                     elif value not in merged.polling_lanes:
-                        raise DaemonConfigError("目标通道不存在，请重新打开设置")
+                        raise DaemonConfigError(_t("目标通道不存在，请重新打开设置"))
                     values[key] = value
             raw = doc.get("provider_" + field)
             offline = {k: v for k, v in raw.items()
@@ -2920,14 +3221,14 @@ def step_settings_value(settings: DaemonSettings, row: SettingsRow, direction: i
 def settings_row_value(settings: DaemonSettings, row: SettingsRow) -> str:
     if row.lane_id is not None:
         seconds = settings.polling_lanes[row.lane_id]["interval_sec"]
-        return f"{seconds / 60:g} 分钟（{seconds:g}s）"
+        return _tf("{0} 分钟（{1}s）", f"{seconds / 60:g}", f"{seconds:g}")
     if row.provider is None:
         return "-"
     if row.kind == "timeout":
         value = settings.timeouts.get(row.provider, DEFAULT_DAEMON_TIMEOUTS.get(row.provider, 15.0))
         return f"{value:g}s"
     value = settings.retries.get(row.provider, DEFAULT_DAEMON_RETRIES.get(row.provider, 0))
-    return f"{int(value)} 次"
+    return _tf("{0} 次", int(value))
 
 
 def build_settings_panel(
@@ -2941,21 +3242,21 @@ def build_settings_panel(
     rows = settings_rows(providers, settings)
     lane_by_id = {m.id: settings.lanes.get(m.id, m.default_lane) for m in providers}
     table = Table(box=box.SIMPLE_HEAVY, expand=True, show_edge=False, pad_edge=False)
-    table.add_column("项目", style="bold", no_wrap=True)
-    table.add_column("当前值", justify="right", no_wrap=True)
-    table.add_column("通道", justify="center", no_wrap=True)
-    table.add_column("可调范围", justify="right", style="grey62", no_wrap=True)
+    table.add_column(Text(_t("项目")), style="bold", no_wrap=True)
+    table.add_column(Text(_t("当前值")), justify="right", no_wrap=True)
+    table.add_column(Text(_t("通道")), justify="center", no_wrap=True)
+    table.add_column(Text(_t("可调范围")), justify="right", style="grey62", no_wrap=True)
     height = max(1, shutil.get_terminal_size().lines - 8)
     start = max(0, min(selected - height // 2, len(rows) - height))
     for index, row in enumerate(rows[start:start+height], start):
         style = "bold #38BDF8" if index == selected else ""
         marker = "▶ " if index == selected else "  "
         if row.lane_id is not None:
-            names = [p.display_name for p in providers if lane_by_id[p.id] == row.lane_id]
-            lane_cell = Text("当前: " + (" · ".join(names) or "无"), style="grey74")
+            names = [_t(p.display_name) for p in providers if lane_by_id[p.id] == row.lane_id]
+            lane_cell = Text(_t("当前: ") + (" · ".join(names) or _t("无")), style="grey74")
         else:
             lane_id = lane_by_id[row.provider]
-            lane_cell = Text(settings.polling_lanes[lane_id]["name"], style="bold cyan")
+            lane_cell = Text(_lane_name(settings.polling_lanes[lane_id]["name"]), style="bold cyan")
         table.add_row(
             Text(marker + row.label, style=style),
             Text(settings_row_value(settings, row), style=style),
@@ -2967,7 +3268,7 @@ def build_settings_panel(
         body = Group(table, Text(error, style="bold #F87171"))
     return Panel(
         body,
-        title="采集设置 · daemon-config.json",
+        title=Text(_t("采集设置") + " · daemon-config.json"),
         title_align="left",
         border_style="grey42",
         padding=(0, 1),
@@ -2977,14 +3278,20 @@ def build_settings_panel(
 def build_settings_footer(status_msg: str | None = None) -> Table:
     hints = Text()
     for key, desc in (
-        ("[↑/↓]", " 选择行  "),
-        ("[-/+]", " 调整当前项  "),
-        ("[l/空格]", " 切换通道  "),
-        ("[r]", " 恢复默认  "),
-        ("[s]", " 返回主面板"),
+        ("[↑/↓]", _t(" 选择行  ")),
+        ("[-/+]", _t(" 调整当前项  ")),
+        (_t("[l/空格]"), _t(" 切换通道  ")),
+        ("[r]", _t(" 恢复默认  ")),
+        ("[s]", _t(" 返回主面板")),
     ):
         hints.append(key, style="bold cyan")
         hints.append(desc, style="grey74")
+    pack = i18n.packs.get((i18n.code or "").lower())
+    language = pack.display_name if pack else _t("跟随系统")
+    if pack and i18n.selection == "system" and not os.getenv("AI_QUOTA_LANG"):
+        language = _t("跟随系统") + " (" + language + ")"
+    hints.append("  [g]", style="bold cyan")
+    hints.append(" " + _t("语言 / Language") + ": " + language, style="grey74")
     grid = Table.grid(expand=True)
     grid.add_column(justify="left")
     if status_msg:
@@ -3077,10 +3384,10 @@ def stream_progress_text(done: Any, total: Any) -> str:
         total_i = int(total)
         done_i = int(done)
     except (TypeError, ValueError):
-        return "刷新中…"
+        return _t("刷新中…")
     if total_i <= 0:
-        return "刷新中…"
-    return f"刷新中 {done_i}/{total_i}…"
+        return _t("刷新中…")
+    return _tf("刷新中 {0}/{1}…", done_i, total_i)
 
 
 def read_key(fd: int, timeout: float) -> str | None:
@@ -3160,15 +3467,20 @@ def binding_error(member: dict) -> str:
 
 
 class PoolPanel:
-    roles = ("worker", "planner", "reviewer")
+    roles = PRIMARY_ROLES
 
     def __init__(self, data: dict, account_hints: dict[str, dict[str, LocalAccountHint]] | None = None):
         self.data = data
         self.account_hints = account_hints or {}
-        self.role = self.roles[0]
+        self.role = self.available_roles[0]
         self.index = 0
         self.message = ""
         self.confirm_delete = False
+
+    @property
+    def available_roles(self) -> tuple[str, ...]:
+        present = tuple(r for r in self.roles if r in (self.data.get("roles") or {}))
+        return present or self.roles
 
     @property
     def rows(self) -> list[dict]:
@@ -3222,14 +3534,14 @@ class PoolPanel:
                 cur["alias"] = cur["alias"] or _clean_readable_label(r.get("account_alias") or r.get("alias"))
                 cur["org_name"] = cur["org_name"] or _clean_readable_label(r.get("org_name"))
         entries.extend(missing.values())
-        label = _resolve_account_display_labels(entries).get(key, "") if key else ""
+        label = _display_account(_resolve_account_display_labels(entries).get(key, "")) if key else ""
         if automatic:
-            label = "自动" + ("→" + label if label else "")
+            label = _t("自动") + ("→" + label if label else "")
         buckets = member.get("buckets")
         bucket = buckets.get(provider) if (provider and isinstance(buckets, dict)) else None
         pct = bucket.get("remaining_pct") if isinstance(bucket, dict) else None
-        quota = format_percent(pct).strip() if type(pct) in (float, int) and 0 <= pct <= 100 else "未知"
-        return label or "账号缺失", quota
+        quota = format_percent(pct).strip() if type(pct) in (float, int) and 0 <= pct <= 100 else _t("未知")
+        return label or _t("账号缺失"), quota
 
     def next_account(self, row: dict, copy: bool) -> str | None:
         if "channel_accounts" not in self.data:
@@ -3266,7 +3578,8 @@ class PoolPanel:
         self.message = ""
         if key in ("[", "]"):
             step = 1 if key == "]" else -1
-            self.role = self.roles[(self.roles.index(self.role) + step) % len(self.roles)]
+            roles = self.available_roles
+            self.role = roles[(roles.index(self.role) + step) % len(roles)]
             self.index = 0
             return True
         if not self.rows:
@@ -3373,27 +3686,32 @@ class PoolPanel:
     def render(self) -> Group:
         table = Table.grid(expand=True, padding=(0, 1))
         show_accounts = bool(self.data.get("channel_accounts")) or any(r.get("account") for r in self.rows)
-        names = ["状态", "来源", "模型", *(["账号", "余量"] if show_accounts else []), "强度", "权重", "Fast"]
-        for name in names:
-            table.add_column(ratio={"模型": 4, "账号": 5, "来源": 3}.get(name),
-                             no_wrap=True, overflow="ellipsis")
-        table.add_row(*names, style="bold cyan")
+        columns = [("status", "状态"), ("source", "来源"), ("model", "模型")]
+        if show_accounts:
+            columns.extend([("account", "账号"), ("remaining", "余量")])
+        columns.extend([("strength", "强度"), ("weight", "权重"), ("fast", "Fast")])
+        ratios = {"model": 4, "account": 5, "source": 3}
+        for column_id, _ in columns:
+            table.add_column(ratio=ratios.get(column_id), no_wrap=True, overflow="ellipsis")
+        table.add_row(*(Text(_t(name)) for _, name in columns), style="bold cyan")
         height = max(1, shutil.get_terminal_size().lines - 9)
         start = max(0, self.index - height + 1)
         for i, row in enumerate(self.rows[start:start + height], start):
             style = "reverse" if i == self.index else ("" if row["enabled"] else "dim")
-            table.add_row(("› " if i == self.index else "  ") + ("启用" if row["enabled"] else "停用"),
+            table.add_row(Text(("› " if i == self.index else "  ") + (_t("启用") if row["enabled"] else _t("停用"))),
                           Text(row["channel"]), Text(row["model"]),
                           *(map(Text, self.account_display(row)) if show_accounts else ()),
                           Text(row.get("effort") or "—"),
-                          f'{row["weight"]:g}', ("开" if row["fast"] else "关") if row["supports_fast"] else "—",
+                          f'{row["weight"]:g}', Text(_t("开") if row["fast"] else _t("关")) if row["supports_fast"] else "—",
                           style=style)
+        tabs = "  ".join(f"[{role_display_name(r)}]" if r == self.role else role_display_name(r)
+                         for r in self.available_roles)
         return Group(
-            Panel(table, title=f"模型池配置 · {self.role.title()} · {len(self.rows)}", border_style="cyan"),
-            Text(self.message or ("即时保存" if self.rows else "暂无候选"), style="yellow"),
-            Text("[ / ] 角色   ↑↓ 或 j/k 选择   空格 启停   -/+ 权重   e 思考强度"),
-            Text("c 来源   n 模型   f Fast   d 删除   m / Esc / q 返回"),
-            *([Text("a 切换账号   A 复制为异号行", style="cyan")] if show_accounts else []),
+            Panel(table, title=Text(_tf("模型池配置 · {0} · {1}", tabs, len(self.rows))), border_style="cyan"),
+            Text(_t(self.message) if self.message else (_t("即时保存") if self.rows else _t("暂无候选")), style="yellow"),
+            Text(_t("[ / ] 角色   ↑↓ 或 j/k 选择   空格 启停   -/+ 权重   e 思考强度")),
+            Text(_t("c 来源   n 模型   f Fast   d 删除   m / Esc / q 返回")),
+            *([Text(_t("a 切换账号   A 复制为异号行"), style="cyan")] if show_accounts else []),
         )
 
 
@@ -3406,38 +3724,38 @@ class AccountPanel:
     def render(self, widget: WidgetSnapshot, status: str | None) -> Group:
         ch = next((c for c in widget.channels if c.id == self.channel_id), None)
         if ch is None:
-            return Group(Text("渠道已移除 · Esc 返回", style="yellow"))
+            return Group(Text(_t("渠道已移除 · Esc 返回"), style="yellow"))
         table = Table.grid(expand=True, padding=(0, 1))
-        for ratio in (3, 2, 3):
+        for ratio in (3, 2):
             table.add_column(ratio=ratio, no_wrap=True, overflow="ellipsis")
-        table.add_row("账号 / 组织", "标识", "余量", style="bold cyan")
+        table.add_column(ratio=3, overflow="fold")
+        table.add_row(Text(_t("账号 / 组织")), Text(_t("标识")), Text(_t("余量")), style="bold cyan")
         rows = ch.accounts
         index = next((i for i, r in enumerate(rows) if r.key == self.key), -1)
-        position = f"{index + 1}/{len(rows)}" if index >= 0 else f"{len(rows)} 项"
+        position = f"{index + 1}/{len(rows)}" if index >= 0 else _tf("{0} 项", len(rows))
         height = max(1, shutil.get_terminal_size().lines - 8)
         start = max(0, index - height + 1)
         for row in rows[start:start + height]:
             prefix = "● " if row.key == ch.selected_key else "  "
-            row_iso_blocked = (
-                ch.channel_isolation_unverified
-                or row.badge == "隔离未证"
-                or row.error_code == "isolation_unverified"
-            )
+            row_iso_blocked = row.iso_blocked(ch.channel_isolation_unverified)
             row_blocked = row_iso_blocked or not row.identity_verified
-            quota = [] if row_blocked else [f"{g.period} {format_percent(g.remaining).strip()}" for g in row.gauges]
-            credits = None if row_blocked else row.credits
+            quota = [] if row_blocked else [
+                f"{_period(g.period, g.period_id, True)} {format_percent(g.remaining).strip()}" for g in row.gauges
+            ]
+            credits = _display_credits(row.credits) if row.credits and not row_blocked else None
             row_state = row.badge or (
                 "隔离未证" if row_iso_blocked else ("逐号已证" if row.identity_verified else "未证")
             )
-            info = [row_state, "陈旧" if row.stale else "", *quota, credits]
-            table.add_row(Text(prefix + row.label), Text(row.key), Text("  ".join(filter(None, info))),
+            info = [_t(row_state), _t("陈旧") if row.stale else "", *quota, credits]
+            table.add_row(Text(prefix + _display_account(row.label)), Text(row.key), Text("  ".join(filter(None, info))),
                           style="reverse" if row.key == self.key else "")
         mode_label = _account_mode_label(ch)
-        title_parts = [f"账号 · {ch.name} · {ch.id}", *([mode_label] if mode_label else []), "本地视图", position]
+        title_parts = [_tf("账号 · {0} · {1}", _t(ch.name), ch.id), *([mode_label] if mode_label else []), _t("本地视图"), position]
+        acct = _display_account(ch.account_label) if ch.selected_key else _t(ch.account_label)
         return Group(
             Panel(table, title=Text(" · ".join(title_parts)), border_style="cyan"),
-            Text(self.message or status or f"当前查看  {ch.account_label or ch.selected_key}", style="yellow"),
-            Text("[ / ] 渠道   ↑↓ 或 j/k 选择   Enter 切看   r 更新此账号   Esc 返回"),
+            Text(_t(self.message) if self.message else status or _tf("当前显示  {0}", acct or ch.selected_key), style="yellow"),
+            Text(_tf("[ / ] 渠道   ↑↓ 或 j/k 选择   {0}   r 更新此账号   Esc 返回", _t("Enter 设为显示"))),
         )
 
 
@@ -3501,9 +3819,9 @@ class TUIController:
     def current_status(self) -> str | None:
         with self.lock:
             if self.probing:
-                return self.probe_progress or "探测中..."
+                return self.probe_progress or _t("探测中...")
             if self.toggling:
-                return "切换自动刷新中..."
+                return _t("切换自动刷新中...")
             if self.status_msg and self.status_expires_at and time.monotonic() > self.status_expires_at:
                 self.status_msg = None
                 self.status_expires_at = 0.0
@@ -3576,13 +3894,13 @@ class TUIController:
                         done_seen = True
                         ok = bool(event.get("ok", "channels" in event))
                         if event.get("busy"):
-                            detail = "刷新进行中"
+                            detail = _t("刷新进行中")
             proc.wait(timeout=5)
             if not done_seen:
                 ok = proc.returncode == 0
-                detail = "refresh-now 超时" if proc.returncode == -9 else f"refresh-now 退出码 {proc.returncode}"
+                detail = _t("refresh-now 超时") if proc.returncode == -9 else _tf("refresh-now 退出码 {0}", proc.returncode)
         except OSError as exc:
-            detail = f"refresh-now 失败: {exc.strerror or 'error'}"
+            detail = _tf("refresh-now 失败: {0}", exc.strerror or 'error')
         finally:
             watchdog.cancel()
             if proc.stdout is not None:
@@ -3599,10 +3917,10 @@ class TUIController:
             if self.probing:
                 return
             self.probing = True
-            self.probe_progress = f"更新中 · {cid} · {key}"
+            self.probe_progress = _tf("更新中 · {0} · {1}", cid, key)
 
         def worker() -> None:
-            message = "账号更新失败"
+            message = _t("账号更新失败")
             try:
                 daemon = Path.home() / ".local/bin/ai-quota-daemon"
                 result = subprocess.run(
@@ -3621,13 +3939,13 @@ class TUIController:
                             self.widget = widget
                         target = next((row for row in channel.accounts if row.key == key), None)
                         if target:
-                            message = f"{cid} · {key} · {target.badge or '已更新'}"
+                            message = f"{cid} · {key} · " + (_t(target.badge) if target.badge else _t("已更新"))
                         elif not channel.selected_key and channel.account_label:
-                            message = channel.account_label
+                            message = _t(channel.account_label)
                         else:
-                            message = "更新失败，未返回所选账号"
+                            message = _t("更新失败，未返回所选账号")
             except subprocess.TimeoutExpired:
-                message = "账号更新超时"
+                message = _t("账号更新超时")
             except (OSError, subprocess.CalledProcessError, ValueError):
                 pass
             finally:
@@ -3659,7 +3977,7 @@ class TUIController:
                 if not ok and not use_daemon:
                     tool = _resolve_tool("ao-pool")
                     if not tool:
-                        self.set_status(detail or "未找到 ao-pool", ttl=4.0)
+                        self.set_status(detail or _t("未找到 ao-pool"), ttl=4.0)
                         return
                     res = subprocess.run(
                         [tool, "quota", "--refresh"],
@@ -3670,16 +3988,16 @@ class TUIController:
                         timeout=90,
                     )
                     ok = res.returncode == 0
-                    detail = f"探测退出码 {res.returncode}"
+                    detail = _tf("探测退出码 {0}", res.returncode)
                 self.refresh_data()
                 if ok:
-                    self.set_status("全渠道探测完成", ttl=3.0)
+                    self.set_status(_t("全渠道探测完成"), ttl=3.0)
                 else:
                     self.set_status(detail, ttl=4.0)
             except subprocess.TimeoutExpired:
-                self.set_status("探测超时", ttl=4.0)
+                self.set_status(_t("探测超时"), ttl=4.0)
             except OSError as exc:
-                self.set_status(f"探测失败: {exc.strerror or 'error'}", ttl=4.0)
+                self.set_status(_tf("探测失败: {0}", exc.strerror or 'error'), ttl=4.0)
             finally:
                 with self.lock:
                     self.probing = False
@@ -3700,7 +4018,7 @@ class TUIController:
                 daemon = Path.home() / ".local/bin/ai-quota-daemon"
                 bridge = daemon if os.access(daemon, os.X_OK) else daemon.with_name("ao-quota-bridge")
                 if not bridge.exists():
-                    self.set_status("未找到 ao-quota-bridge", ttl=4.0)
+                    self.set_status(_t("未找到 ao-quota-bridge"), ttl=4.0)
                     return
                 mode = "on" if target_enabled else "off"
                 res = subprocess.run(
@@ -3716,16 +4034,16 @@ class TUIController:
                         self.auto_refresh_enabled = target_enabled
                     self.refresh_data()
                     self.set_status(
-                        "已开启自动刷新" if target_enabled else "已暂停自动刷新",
+                        _t("已开启自动刷新") if target_enabled else _t("已暂停自动刷新"),
                         ttl=3.0,
                     )
                 else:
                     self.refresh_data()
-                    self.set_status(f"切换失败 ({res.returncode})", ttl=4.0)
+                    self.set_status(_tf("切换失败 ({0})", res.returncode), ttl=4.0)
             except subprocess.TimeoutExpired:
-                self.set_status("切换超时", ttl=4.0)
+                self.set_status(_t("切换超时"), ttl=4.0)
             except OSError as exc:
-                self.set_status(f"切换失败: {exc.strerror or 'error'}", ttl=4.0)
+                self.set_status(_tf("切换失败: {0}", exc.strerror or 'error'), ttl=4.0)
             finally:
                 with self.lock:
                     self.toggling = False
@@ -3785,11 +4103,11 @@ class TUIController:
                 self.refresh_data()
             elif not panel.source_matches(self.ao):
                 self.pool_panel = None
-                self.set_status("预览和编辑配置来源不一致，无法编辑")
+                self.set_status(_t("预览和编辑配置来源不一致，无法编辑"))
             elif not panel.handle(key, self.ao_url):
                 self.pool_panel = None
                 self.pools = None
-                self.set_status(panel.message)
+                self.set_status(_t(panel.message))
             return True
         if self.account_panel is not None:
             return self.handle_account_key(self.account_panel, key)
@@ -3801,7 +4119,7 @@ class TUIController:
         if key == "m" and self.pools:
             panel = PoolPanel(self.pools, account_hints=self.account_hints)
             if not panel.source_matches(self.ao):
-                self.set_status("预览和编辑配置来源不一致，无法编辑")
+                self.set_status(_t("预览和编辑配置来源不一致，无法编辑"))
                 return True
             self.pool_panel = panel
             if self.ao.pools_revision and self.ao.pools_revision != self.pools.get("revision"):
@@ -3840,7 +4158,7 @@ class TUIController:
         elif key in {",", ".", "<", ">"}:
             self.cycle_account_view(1 if key in {".", ">"} else -1)
         elif key == "r":
-            self.set_status("刷新中...", ttl=1.5)
+            self.set_status(_t("刷新中..."), ttl=1.5)
             threading.Thread(target=self._manual_refresh_worker, daemon=True).start()
         elif key == "R":
             self.trigger_probe_all()
@@ -3895,17 +4213,18 @@ class TUIController:
         with self.lock:
             self.account_hints, self.widget = hints, widget
         if write_error:
-            self.set_status("部分保存失败，请刷新确认" if written else "无法保存查看选择", ttl=3.0)
+            self.set_status(_t("部分保存失败，请刷新确认") if written else _t("无法保存查看选择"), ttl=3.0)
             return
         if not all(read_view(t.id) == next_key and next((c.selected_key for c in widget.channels if c.id == t.id), "") == next_key for t in targets):
-            self.set_status("保存校验失败，请刷新确认", ttl=3.0)
+            self.set_status(_t("保存校验失败，请刷新确认"), ttl=3.0)
             return
         updated_primary = next((ch for ch in widget.channels if ch.id == primary.id), None)
-        self.set_status(f"已切换账号 -> {(updated_primary.account_label if updated_primary else '') or '已切换'}", ttl=3.0)
+        account = _display_account(updated_primary.account_label) if updated_primary else ""
+        self.set_status(_tf("已切换账号 -> {0}", account or _t("已切换")), ttl=3.0)
 
     def _manual_refresh_worker(self) -> None:
         self.refresh_data()
-        self.set_status("已刷新", ttl=2.0)
+        self.set_status(_t("已刷新"), ttl=2.0)
 
     # -- collection settings -------------------------------------------------
 
@@ -3959,6 +4278,16 @@ class TUIController:
                 self.settings_row = (self.settings_row + 1) % len(rows)
             self.wake_event.set()
             return True
+        if key == "g":
+            choices = ["system", *(code for code, _ in i18n.available_languages)]
+            index = next((i for i, code in enumerate(choices) if code.lower() == i18n.selection.lower()), 0)
+            try:
+                i18n.select(choices[(index + 1) % len(choices)])
+                self.settings_error = None
+            except (ValueError, OSError) as exc:
+                self.settings_error = str(exc)
+            self.settings_status = None
+            return True
         if key in {"l", "L", " "}:
             with self.lock:
                 settings = self.settings
@@ -3966,7 +4295,7 @@ class TUIController:
                 if row.provider is None:
                     return True
                 toggle_provider_lane(settings, row.provider)
-            self._persist_settings(settings, SETTINGS_SAVED_HINT)
+            self._persist_settings(settings, _t(SETTINGS_SAVED_HINT))
             return True
         if key in {"-", "[", "_"}:
             direction = -1
@@ -3979,12 +4308,12 @@ class TUIController:
                 settings = self.settings
                 row = rows[self.settings_row]
                 step_settings_value(settings, row, direction)
-            self._persist_settings(settings, SETTINGS_SAVED_HINT)
+            self._persist_settings(settings, _t(SETTINGS_SAVED_HINT))
             return True
         if key in {"r", "0"}:
             self._persist_settings(
                 DaemonSettings.defaults_for(self.settings_providers),
-                "已恢复默认值 · " + SETTINGS_SAVED_HINT, reset=True,
+                _tf("已恢复默认值 · {0}", _t(SETTINGS_SAVED_HINT)), reset=True,
             )
             return True
         return True
@@ -4067,8 +4396,13 @@ def run_interactive(controller: TUIController, console: Console) -> int:
             screen=True,
             auto_refresh=False,
         ) as live:
+            last_locale_check = time.monotonic()
             while True:
                 key = read_key(fd, timeout=0.2)
+                now = time.monotonic()
+                if now - last_locale_check >= 1.0:
+                    i18n.check_for_changes()
+                    last_locale_check = now
                 if key is not None:
                     if not controller.handle_key(key):
                         break
@@ -4164,6 +4498,9 @@ def main(argv: list[str] | None = None) -> int:
         manual_snapshot_path=args.manual_snapshot,
     )
     return run_interactive(controller, console)
+
+
+i18n = LocaleCatalog()
 
 
 if __name__ == "__main__":

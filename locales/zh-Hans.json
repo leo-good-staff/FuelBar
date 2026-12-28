@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "code": "zh-Hans",
+  "display_name": "简体中文",
+  "match_prefixes": ["zh-Hans", "zh-CN", "zh-SG"],
+  "fallback": null,
+  "periods_compact": {"month": "月", "week": "周", "day": "日", "5h": "5h"},
+  "periods_full": {"month": "月", "week": "周", "day": "日", "5h": "5h", "left": "余"},
+  "messages": {}
+}

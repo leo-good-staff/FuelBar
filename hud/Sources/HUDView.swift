@@ -36,6 +36,17 @@ final class HUDState: ObservableObject {
         didSet { if activePage != .overview { leaveOverview() } }
     }
     @Published var totpReturnPage: HUDPage = .overview
+    @Published var languageError: String?
+
+    @MainActor func selectLanguage(_ code: String, prefs: UIPreferencesStore) {
+        do {
+            try prefs.select(code)
+            languageError = nil
+        } catch {
+            languageError = L10n.tr(error.localizedDescription)
+        }
+    }
+
     @Published var restartsInProgress: Set<HUDRestartTarget> = []
     @Published var pinnedToDesktop: Bool {
         didSet { defaults.set(pinnedToDesktop, forKey: "aiqh.pinnedV2") }
@@ -206,7 +217,7 @@ struct SpinningRefreshButton: View {
         }
         .buttonStyle(.plain)
         .disabled(isRefreshing)
-        .help(helpText ?? (isRefreshing ? "刷新中…" : "真实刷新全部渠道"))
+        .help(helpText ?? (isRefreshing ? L10n.tr("刷新中…") : L10n.tr("真实刷新全部渠道")))
     }
 }
 
@@ -234,7 +245,7 @@ struct BreathingDot: View {
             .opacity(bright ? 0.85 : 0.25)
             .animation(.easeInOut(duration: 1.1).repeatForever(autoreverses: true), value: bright)
             .onAppear { bright = true }
-            .help("刷新中")
+            .help(L10n.tr("刷新中"))
     }
 }
 
@@ -246,6 +257,7 @@ struct HUDRootView: View {
     @ObservedObject var toolboxModel: ToolboxModel
     @ObservedObject var totpModel: TOTPModel
     @ObservedObject var daemonSettingsModel: DaemonSettingsModel
+    @ObservedObject var prefs = UIPreferencesStore()
     @StateObject var icons = ChannelIconStore()
     @StateObject var periodColors = PeriodColorStore()
 
@@ -284,14 +296,16 @@ struct HUDRootView: View {
                     capsuleScalePct: $state.capsuleScalePct,
                     maxScalePct: state.maxCapsuleScalePct,
                     onBack: { state.activePage = .overview },
-                    onLayoutChange: state.onLayoutChange
+                    onLayoutChange: state.onLayoutChange,
+                    localeRevision: prefs.revision
                 )
                 .modifier(ExpandedHUDSurface())
             } else if state.activePage == .totp {
                 TOTPView(
                     model: totpModel,
                     onBack: { state.activePage = state.totpReturnPage },
-                    onLayoutChange: state.onLayoutChange
+                    onLayoutChange: state.onLayoutChange,
+                    localeRevision: prefs.revision
                 )
                 .modifier(ExpandedHUDSurface())
             } else if case .tool(let id) = state.activePage {
@@ -312,7 +326,19 @@ struct HUDRootView: View {
             }
         }
         .fixedSize()
+        .onChange(of: prefs.revision) { _, _ in
+            state.overview.objectWillChange.send()
+            state.onLayoutChange()
+        }
         .contextMenu { HUDContextMenu(loader: loader, state: state) }
+        .alert(L10n.tr("无法保存语言设置"), isPresented: Binding(
+            get: { state.languageError != nil },
+            set: { if !$0 { state.languageError = nil } }
+        )) {
+            Button(L10n.tr("确定")) { state.languageError = nil }
+        } message: {
+            Text(state.languageError ?? "")
+        }
     }
 }
 
@@ -324,33 +350,45 @@ struct HUDContextMenu: View {
         if state.activePage == .overview && !state.collapsed {
             OverviewContextMenu(session: state.overview)
         }
-        Button("隐藏窗口") { state.onHideWindow() }
+        Button(L10n.tr("隐藏窗口")) { state.onHideWindow() }
         Divider()
-        Button("刷新") { state.onRefresh() }
+        Button(L10n.tr("刷新")) { state.onRefresh() }
             .disabled(loader.manualRefreshing)
-        Button(loader.autoRefreshEnabled ? "暂停自动刷新" : "开启自动刷新") {
+        Button(loader.autoRefreshEnabled ? L10n.tr("暂停自动刷新") : L10n.tr("开启自动刷新")) {
             state.onToggleAutoRefresh()
         }
         .disabled(loader.togglingAutoRefresh)
-        Button("在终端打开 TUI") { state.onOpenTUI() }
-        Button("工具箱", action: state.onOpenToolbox)
-        Button("2FA 验证码", action: state.onOpenTOTP)
-        Button("采集设置…", action: state.onOpenDaemonSettings)
+        Button(L10n.tr("在终端打开 TUI")) { state.onOpenTUI() }
+        Button(L10n.tr("工具箱"), action: state.onOpenToolbox)
+        Button(L10n.tr("2FA 验证码"), action: state.onOpenTOTP)
+        Button(L10n.tr("采集设置…"), action: state.onOpenDaemonSettings)
+        if let prefs = loader.prefs {
+            Picker(L10n.tr("语言 / Language"), selection: Binding(
+                get: { prefs.selection },
+                set: { state.selectLanguage($0, prefs: prefs) }
+            )) {
+                Text(L10n.tr("跟随系统")).tag("system")
+                ForEach(prefs.catalog.availableLanguages, id: \.code) { language in
+                    Text(verbatim: language.displayName).tag(language.code)
+                }
+            }
+            .pickerStyle(.menu)
+        }
         Divider()
-        Button(state.pinnedToDesktop ? "切换为始终置顶" : "贴到桌面层") { state.onTogglePin() }
-        Button(state.collapsed ? "展开卡片" : "折叠为胶囊") { state.onToggleCollapse() }
+        Button(state.pinnedToDesktop ? L10n.tr("切换为始终置顶") : L10n.tr("贴到桌面层")) { state.onTogglePin() }
+        Button(state.collapsed ? L10n.tr("展开卡片") : L10n.tr("折叠为胶囊")) { state.onToggleCollapse() }
         Divider()
-        Button("连接 WorkBuddy", action: state.onConnectWorkBuddy)
-        Button(HUDRestartTarget.daemon.title, action: state.onRestartDaemon)
+        Button(L10n.tr("连接 WorkBuddy"), action: state.onConnectWorkBuddy)
+        Button(L10n.tr(HUDRestartTarget.daemon.title), action: state.onRestartDaemon)
             .disabled(state.restartsInProgress.contains(.daemon))
         if loader.aoAvailable {
-            Button(HUDRestartTarget.bridge.title, action: state.onRestartBridge)
+            Button(L10n.tr(HUDRestartTarget.bridge.title), action: state.onRestartBridge)
                 .disabled(state.restartsInProgress.contains(.bridge))
         }
-        Button("贴靠菜单栏下方") { state.onSnapToMenuBar() }
-        Button("重置到左上角") { state.onResetPosition() }
+        Button(L10n.tr("贴靠菜单栏下方")) { state.onSnapToMenuBar() }
+        Button(L10n.tr("重置到左上角")) { state.onResetPosition() }
         Divider()
-        Button("退出 AIQuotaHUD") { state.onQuit() }
+        Button(L10n.tr("退出 AIQuotaHUD")) { state.onQuit() }
     }
 }
 
@@ -422,7 +460,7 @@ struct ExpandedCard: View {
         let cards = OverviewCards(loader.widget, ao: loader.aoAvailable)
         return ZStack(alignment: .topLeading) {
             if plan.emptyMessage {
-                Text("未检测到已配置的 AI 工具")
+                Text(L10n.tr("未检测到已配置的 AI 工具"))
                     .font(.callout).frame(width: plan.contentWidth, height: OverviewPlan.messageHeight)
                     .background(Color.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 12))
             }
@@ -445,7 +483,7 @@ struct ExpandedCard: View {
                     .position(x: slot.frame.midX, y: slot.frame.midY)
             }
             ForEach(plan.tails.filter(\.empty), id: \.group) { tail in
-                Text("拖到此处").font(.caption).foregroundStyle(.secondary)
+                Text(L10n.tr("拖到此处")).font(.caption).foregroundStyle(.secondary)
                     .frame(width: tail.frame.width, height: tail.frame.height)
                     .background(RoundedRectangle(cornerRadius: 9)
                         .strokeBorder(Color.secondary.opacity(0.5), style: StrokeStyle(dash: [4, 4])))
@@ -469,7 +507,7 @@ struct ExpandedCard: View {
                         .fill(QuotaColors.watchdogColor(loader.ao?.watchdogState, online: loader.aoOnline))
                         .frame(width: 7, height: 7)
                 }
-                Text("AI 余量")
+                Text(L10n.tr("AI 余量"))
                     .font(.system(size: 13, weight: .semibold)).fixedSize()
                 // 刷新进行中：时间戳位置换成等宽进度「刷新 3/6…」，结束后平滑切回时间戳
                 if loader.manualRefreshing {
@@ -490,7 +528,7 @@ struct ExpandedCard: View {
                         .transition(.opacity)
                 }
                 if !loader.autoRefreshEnabled {
-                    Text("已暂停")
+                    Text(L10n.tr("已暂停"))
                         .font(.system(size: 9, weight: .semibold))
                         .foregroundStyle(Color(red: 0.95, green: 0.65, blue: 0.15))
                         .lineLimit(1)
@@ -498,10 +536,12 @@ struct ExpandedCard: View {
             }
             .lineLimit(1)
             .frame(maxWidth: .infinity, alignment: .leading)
-            OverviewButton(label: "编辑布局", title: "编辑布局", help: "切换列数、分组、拖动排序") {
+            OverviewButton(label: L10n.tr("编辑布局"), title: L10n.tr("编辑布局"), help: L10n.tr("切换列数、分组、拖动排序")) {
                 if !state.collapsed && state.activePage == .overview { session.begin() }
             }
-            .frame(width: 44, height: 18)
+            .fixedSize(horizontal: true, vertical: false)
+            .frame(minWidth: 44)
+            .frame(height: 18)
             Button(action: { state.onToggleAutoRefresh() }) {
                 Image(systemName: loader.autoRefreshEnabled ? "pause.circle" : "play.circle.fill")
                     .font(.system(size: 11, weight: .medium))
@@ -512,12 +552,12 @@ struct ExpandedCard: View {
             .buttonStyle(.plain)
             .disabled(loader.togglingAutoRefresh)
             .opacity(loader.togglingAutoRefresh ? 0.4 : 1.0)
-            .help(loader.autoRefreshEnabled ? "暂停自动刷新" : "开启自动刷新")
-            iconButton("terminal", help: "在终端打开 TUI") { state.onOpenTUI() }
-            iconButton("square.grid.2x2", help: "工具箱", action: state.onOpenToolbox)
+            .help(loader.autoRefreshEnabled ? L10n.tr("暂停自动刷新") : L10n.tr("开启自动刷新"))
+            iconButton("terminal", help: L10n.tr("在终端打开 TUI")) { state.onOpenTUI() }
+            iconButton("square.grid.2x2", help: L10n.tr("工具箱"), action: state.onOpenToolbox)
             SpinningRefreshButton(isRefreshing: loader.manualRefreshing) { state.onRefresh() }
-            iconButton(state.pinnedToDesktop ? "pin" : "pin.fill", help: "贴桌面层 / 始终置顶") { state.onTogglePin() }
-            iconButton("chevron.up", help: "折叠") { state.onToggleCollapse() }
+            iconButton(state.pinnedToDesktop ? "pin" : "pin.fill", help: L10n.tr("贴桌面层 / 始终置顶")) { state.onTogglePin() }
+            iconButton("chevron.up", help: L10n.tr("折叠")) { state.onToggleCollapse() }
         }
         .animation(.easeInOut(duration: 0.25), value: loader.manualRefreshing)
     }
@@ -695,6 +735,7 @@ struct ProviderCard: View {
     var paired: OverviewCards.Reading?
     var pairedAccount: OverviewAccount?
     var onCycle: ((Int) -> Void)?
+    var localeRevision: UInt64 = 0
     @Environment(\.channelIcons) private var icons
 
     private var subText: String? { subTextOverride ?? channel.subText }
@@ -703,7 +744,7 @@ struct ProviderCard: View {
         return paired.channel.selectedKey != channel.selectedKey
     }
     private var title: String {
-        let name = paired == nil ? channel.name : "Antigravity"
+        let name = paired == nil ? channel.localizedName : "Antigravity"
         guard !separateAccounts, let label = account?.compactAccountLabel(maxPrefix: paired == nil ? 8 : 12)
         else { return name }
         return "\(name) · \(label)"
@@ -711,8 +752,8 @@ struct ProviderCard: View {
 
     private var tooltip: String? {
         let parts = [account?.email, separateAccounts ? pairedAccount?.email : nil,
-                     tooltipOverride ?? channel.detailTooltip, paired?.channel.detailTooltip, paired?.alert?.detail]
-        return ChannelAlert.mergedTooltip(base: parts.compactMap { $0 }.joined(separator: "\n"), detail: alert?.detail)
+                     tooltipOverride ?? channel.detailTooltip, paired?.channel.detailTooltip, paired?.alert?.displayDetail]
+        return ChannelAlert.mergedTooltip(base: parts.compactMap { $0 }.joined(separator: "\n"), detail: alert?.displayDetail)
     }
 
     var body: some View {
@@ -731,14 +772,14 @@ struct ProviderCard: View {
                     .transition(.identity)
             } else if let alert = alert ?? paired?.alert {
                 let compact = paired == nil && (account?.count ?? 0) > 1 && onCycle != nil
-                Text(compact ? "!" : alert.badge)
+                Text(compact ? "!" : alert.displayBadge)
                     .font(.system(size: 8.5, weight: .medium))
                     .foregroundStyle(QuotaColors.alertColor(alert))
                     .fixedSize()
                     .padding(.horizontal, 4)
                     .padding(.vertical, 1)
                     .background(QuotaColors.alertColor(alert).opacity(0.13), in: Capsule())
-                    .help(alert.detail)
+                    .help(alert.displayDetail)
             }
             if let account, account.count > 1, let onCycle {
                 AccountSwitcher(account: account, cycle: onCycle)
@@ -751,7 +792,7 @@ struct ProviderCard: View {
                     column(paired.channel, account: pairedAccount, alert: paired.alert)
                 }
             } else {
-                ProviderDials(channel: channel, alert: alert)
+                ProviderDials(channel: channel, alert: alert, localeRevision: localeRevision)
             }
         }
         .opacity(paired == nil && channel.isStale ? 0.45 : 1)
@@ -763,14 +804,14 @@ struct ProviderCard: View {
                 if let icons {
                     ChannelIcon(channelID: card.id, icons: icons, defaultIcon: card.defaultIcon, size: 10)
                 }
-                Text(card.name)
+                Text(card.localizedName)
                 if separateAccounts, let label = account?.compactAccountLabel(maxPrefix: 8) {
                     Text("· " + label)
                 }
             }
             .font(.system(size: 9, weight: .semibold))
             .frame(height: 12)
-            ProviderDials(channel: card, alert: alert, compact: true)
+            ProviderDials(channel: card, alert: alert, compact: true, localeRevision: localeRevision)
         }
         .frame(maxWidth: .infinity)
         .opacity(card.isStale ? 0.45 : 1)
@@ -781,10 +822,11 @@ private struct ProviderDials: View {
     let channel: ChannelQuota
     let alert: ChannelAlert?
     var compact = false
+    let localeRevision: UInt64
 
     var body: some View {
         if channel.gauges.isEmpty && (channel.hasAccountMenu || channel.selectedKey != nil || compact) {
-            Text(channel.accountIssue ?? alert?.detail ?? "暂无额度窗口")
+            Text(channel.accountIssue.map(L10n.tr) ?? alert?.displayDetail ?? L10n.tr("暂无额度窗口"))
                 .foregroundStyle(.secondary).frame(height: compact ? 52 : 55)
         } else if channel.gauges.count > 3 {
             ScrollView(.horizontal, showsIndicators: false) { dials }
@@ -797,7 +839,7 @@ private struct ProviderDials: View {
     private var dials: some View {
         HStack(spacing: channel.gauges.count >= 3 ? 6 : 10) {
             ForEach(Array(channel.gauges.enumerated()), id: \.offset) { _, g in
-                GaugeView(remaining: g.remaining, period: g.period,
+                GaugeView(remaining: g.remaining, period: g.displayTitle,
                           caption: g.resetText.map { Text($0).foregroundColor(resetColor(g.resetStyle)) },
                           compact: compact)
             }
@@ -827,7 +869,7 @@ struct AOCard: View {
     }
 
     var body: some View {
-        QuotaCard(title: "AO 路由") {
+        QuotaCard(title: L10n.tr("AO 路由")) {
             Text(modelName)
                 .font(.system(size: 9))
                 .foregroundStyle(.secondary)
@@ -860,6 +902,7 @@ struct DeficitGuardGrid: View {
     let providers: [PacingProvider]
     let settings: AOPacingSettings
     let setGuard: (String, Bool) -> Void
+    var localeRevision: UInt64 = 0
 
     var body: some View {
         LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 4), count: 4), spacing: 4) {
@@ -882,9 +925,10 @@ struct DeficitGuardGrid: View {
                     .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
-                .help("\(provider.title) 降速保护：" + (enabled ? "已开启（点击关闭）" : "已关闭（点击开启）"))
-                .accessibilityLabel("\(provider.title) 降速保护")
-                .accessibilityValue(enabled ? "已开启" : "已关闭")
+                .help(L10n.fmt("{0} 降速保护：{1}", provider.title,
+                               enabled ? L10n.tr("已开启（点击关闭）") : L10n.tr("已关闭（点击开启）")))
+                .accessibilityLabel(L10n.fmt("{0} 降速保护", provider.title))
+                .accessibilityValue(enabled ? L10n.tr("已开启") : L10n.tr("已关闭"))
             }
         }
     }
@@ -925,9 +969,9 @@ struct AORoutingPacingView: View {
                 AOPoolEditorView(loader: loader, pools: pools, onLayoutChange: state.onLayoutChange)
             } else {
                 HStack(spacing: 6) {
-                    toggleChip("配速路由", enabled: loader.pacingSettings.enabled,
+                    toggleChip(L10n.tr("配速路由"), enabled: loader.pacingSettings.enabled,
                                color: HUDPalette.pacingEnabled, action: state.onTogglePacing)
-                    toggleChip("盈余升档", enabled: loader.pacingSettings.surplusBoostEnabled,
+                    toggleChip(L10n.tr("盈余升档"), enabled: loader.pacingSettings.surplusBoostEnabled,
                                color: HUDPalette.hourlyReset, action: state.onToggleSurplusBoost)
                 }
                 if !guardProviders.isEmpty {
@@ -935,13 +979,13 @@ struct AORoutingPacingView: View {
                 }
                 roleSelector
                 if selectedRole != "worker" {
-                    Text("顶档池：生效配速加减权，不触发额外升档")
+                    Text(L10n.tr("顶档池：生效配速加减权，不触发额外升档"))
                         .font(.system(size: 9.5))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
                 }
                 if let error = loader.pacingConfigError {
-                    Text(error)
+                    Text(L10n.tr(error))
                         .font(.system(size: 9.5))
                         .foregroundStyle(HUDPalette.pacingProtection)
                 }
@@ -976,7 +1020,7 @@ struct AORoutingPacingView: View {
                 HStack(spacing: 5) {
                     Image(systemName: "shield")
                         .foregroundStyle(.secondary)
-                    Text("降速保护")
+                    Text(L10n.tr("降速保护"))
                         .fontWeight(.medium)
                     Spacer(minLength: 4)
                     Text(settings.guardSummary)
@@ -990,10 +1034,10 @@ struct AORoutingPacingView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityValue(showDeficitControls ? "已展开" : "已收起")
+            .accessibilityValue(showDeficitControls ? L10n.tr("已展开") : L10n.tr("已收起"))
             if showDeficitControls {
                 DeficitGuardGrid(providers: guardProviders, settings: settings,
-                                 setGuard: loader.setProviderDeficitGuard)
+                                 setGuard: loader.setProviderDeficitGuard, localeRevision: loader.localeRevision)
                     .transition(.opacity)
             }
         }
@@ -1031,22 +1075,22 @@ struct AORoutingPacingView: View {
                 .contentShape(Capsule())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel("\(RolePoolFormatter.displayName(for: role)) 模型池")
-        .accessibilityValue("\(count) 项")
+        .accessibilityLabel(L10n.fmt("{0} 模型池", RolePoolFormatter.displayName(for: role)))
+        .accessibilityValue(L10n.fmt("{0} 项", String(count)))
     }
 
     private var header: some View {
         HStack(spacing: 8) {
             Button(action: { state.activePage = .overview }) {
-                Label("返回", systemImage: "chevron.left")
+                Label(L10n.tr("返回"), systemImage: "chevron.left")
                     .font(.system(size: 10, weight: .medium))
                     .foregroundStyle(.secondary)
                     .padding(.vertical, 3)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help("返回主面板")
-            Text(editingPools ? "AO 路由 · 模型池" : "AO 路由 · 升降档")
+            .help(L10n.tr("返回主面板"))
+            Text(editingPools ? L10n.tr("AO 路由 · 模型池") : L10n.tr("AO 路由 · 升降档"))
                 .font(.system(size: 13, weight: .semibold))
             Spacer(minLength: 0)
             if loader.aoOnline && loader.pools != nil {
@@ -1055,8 +1099,8 @@ struct AORoutingPacingView: View {
                         .font(.system(size: 12)).frame(width: 20, height: 18)
                 }
                 .buttonStyle(.plain)
-                .help(editingPools ? "返回配速" : "配置池")
-                .accessibilityLabel(editingPools ? "返回配速" : "配置池")
+                .help(editingPools ? L10n.tr("返回配速") : L10n.tr("配置池"))
+                .accessibilityLabel(editingPools ? L10n.tr("返回配速") : L10n.tr("配置池"))
             }
             Button(action: state.onOpenPacingConfig) {
                 Image(systemName: "doc.text")
@@ -1066,8 +1110,8 @@ struct AORoutingPacingView: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help("打开 quota-pacing.json")
-            .accessibilityLabel("打开配置")
+            .help(L10n.tr("打开 quota-pacing.json"))
+            .accessibilityLabel(L10n.tr("打开配置"))
             SpinningRefreshButton(isRefreshing: loader.manualRefreshing, action: state.onRefresh)
         }
     }
@@ -1090,7 +1134,7 @@ struct AORoutingPacingView: View {
         }
         .buttonStyle(.plain)
         .accessibilityLabel(title)
-        .accessibilityValue(enabled ? "已开启" : "已关闭")
+        .accessibilityValue(enabled ? L10n.tr("已开启") : L10n.tr("已关闭"))
     }
 
     @ViewBuilder
@@ -1101,7 +1145,7 @@ struct AORoutingPacingView: View {
             ScrollView {
                 LazyVStack(spacing: rowSpacing) {
                     ForEach(pool.candidates) { candidate in
-                        CandidatePacingRow(candidate: candidate, rank: ranks[candidate.id])
+                        CandidatePacingRow(candidate: candidate, rank: ranks[candidate.id], localeRevision: loader.localeRevision)
                             .frame(height: rowHeight)
                     }
                 }
@@ -1110,11 +1154,11 @@ struct AORoutingPacingView: View {
             .frame(height: visibleRows * (rowHeight + rowSpacing) - rowSpacing)
         } else {
             let emptyText: String = {
-                if snapshot == nil { return "AO 桥接离线" }
+                if snapshot == nil { return L10n.tr("AO 桥接离线") }
                 if activePool == nil {
-                    return "当前桥接未提供 \(RolePoolFormatter.displayName(for: selectedRole)) 池"
+                    return L10n.fmt("当前桥接未提供 {0} 池", RolePoolFormatter.displayName(for: selectedRole))
                 }
-                return "当前快照没有候选模型"
+                return L10n.tr("当前快照没有候选模型")
             }()
             Text(emptyText)
                 .font(.system(size: 10))
@@ -1136,7 +1180,7 @@ struct AORoutingPacingView: View {
             Spacer(minLength: 4)
             Button(action: state.onOpenTUI) {
                 HStack(spacing: 3) {
-                    Text("打开 TUI")
+                    Text(L10n.tr("打开 TUI"))
                     Image(systemName: "chevron.right").font(.system(size: 8))
                 }
                 .font(.system(size: 10, weight: .medium))
@@ -1145,7 +1189,7 @@ struct AORoutingPacingView: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help("在终端打开 TUI")
+            .help(L10n.tr("在终端打开 TUI"))
         }
     }
 
@@ -1154,6 +1198,7 @@ struct AORoutingPacingView: View {
 private struct CandidatePacingRow: View {
     let candidate: AOCandidate
     let rank: Int?
+    let localeRevision: UInt64
 
     var body: some View {
         let badge = PacingBadgeFormatter.badge(for: candidate)
@@ -1167,8 +1212,8 @@ private struct CandidatePacingRow: View {
                     .foregroundStyle(accent)
                     .frame(width: 16, height: 16)
                     .background(accent.opacity(0.13), in: Circle())
-                    .help("优先顺位 #\(rank)")
-                    .accessibilityLabel("优先顺位 #\(rank)")
+                    .help(L10n.fmt("优先顺位 #{0}", String(rank)))
+                    .accessibilityLabel(L10n.fmt("优先顺位 #{0}", String(rank)))
             } else {
                 Color.clear.frame(width: 16)
             }
@@ -1186,8 +1231,8 @@ private struct CandidatePacingRow: View {
                         .frame(minWidth: 13, minHeight: 13)
                         .background(.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 4))
                         .fixedSize()
-                        .help("权重 \(weight)")
-                        .accessibilityLabel("权重 \(weight)")
+                        .help(L10n.fmt("权重 {0}", weight))
+                        .accessibilityLabel(L10n.fmt("权重 {0}", weight))
                     if let effort = RolePoolFormatter.effortTag(for: candidate) {
                         Text(effort)
                             .font(.system(size: 8.5, weight: .medium))
@@ -1224,28 +1269,29 @@ private struct CandidatePacingRow: View {
         let channel = RolePoolFormatter.channelLabel(for: candidate)
         let score = String(format: "%.2f", candidate.score)
         let quota = candidate.quotaPct.map { String(format: "%.0f%%", $0) } ?? "—"
-        return "\(channel) · 得分 \(score) · 余量 \(quota)"
+        return L10n.fmt("{0} · 得分 {1} · 余量 {2}", channel, score, quota)
     }
 
     private var tooltip: String {
-        var parts = [candidate.model, "权重 \(RolePoolFormatter.weightText(candidate.weight))"]
+        var parts = [candidate.model, L10n.fmt("权重 {0}", RolePoolFormatter.weightText(candidate.weight))]
         if let label = candidate.accountLabel { parts.append(label) }
         if let effort = RolePoolFormatter.effortTag(for: candidate) { parts.append(effort) }
         if let ch = candidate.channel, !ch.isEmpty {
             parts.append(ch)
         }
         if let pacing = candidate.pacing {
-            let days = pacing.daysLeft.map { String(format: "%.1f 天", $0) } ?? "未知"
-            parts.append("剩余 \(days)")
+            let days = pacing.daysLeft.map { L10n.fmt("{0} 天", String(format: "%.1f", $0)) } ?? L10n.tr("未知")
+            parts.append(L10n.fmt("剩余 {0}", days))
             if let rho = pacing.rho {
-                var runway = String(format: "跑道比 ρ=%.2f · 配速 ×%.2f", rho, pacing.mult ?? 1.0)
+                var runway = L10n.fmt("跑道比 ρ={0} · 配速 ×{1}", String(format: "%.2f", rho),
+                                      String(format: "%.2f", pacing.mult ?? 1.0))
                 if let burst = pacing.burstMult, burst < 1.0 {
                     runway += String(format: " · 5h ×%.2f", burst)
                 }
                 parts.append(runway)
             } else {
                 let delta = String(format: "%+.2f", pacing.scoreDelta)
-                parts.append("分数调整 \(delta)")
+                parts.append(L10n.fmt("分数调整 {0}", delta))
             }
         }
         return parts.joined(separator: " · ")
@@ -1283,7 +1329,7 @@ struct CollapsedCapsule: View {
                          state: state, metrics: metrics)
             Spacer(minLength: 2 * scale)
             SpinningRefreshButton(isRefreshing: loader.manualRefreshing, scale: scale) { state.onRefresh() }
-                .accessibilityLabel("刷新全部渠道")
+                .accessibilityLabel(L10n.tr("刷新全部渠道"))
             Button(action: { state.onToggleCollapse() }) {
                 Image(systemName: "chevron.down")
                     .font(.system(size: 10 * scale, weight: .medium))
@@ -1292,7 +1338,7 @@ struct CollapsedCapsule: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .help("展开")
+            .help(L10n.tr("展开"))
         }
         .padding(.horizontal, 12 * scale)
         .padding(.vertical, metrics.padding)

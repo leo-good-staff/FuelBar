@@ -1,6 +1,7 @@
 import AppKit
 import CoreImage
 import Security
+import SwiftUI
 
 private actor MemoryStore: TOTPAccountStoring {
     var accounts: [SavedTOTPAccount] = []
@@ -222,6 +223,37 @@ struct TOTPTests {
             await sharedModel.reload(clearingCache: true) // simulate manual refresh button
             let forceReloadReads = await backing.reads
             check(sharedModel.selected == acctA && forceReloadReads == [acctA.id, acctB.id, acctA.id], "manual refresh clears cache and re-reads")
+
+            NSApplication.shared.setActivationPolicy(.prohibited)
+            let catalog = LocaleCatalog()
+            defer { L10n.install(catalog.snapshot(for: "zh-Hans")) }
+            let empty = TOTPModel(store: MemoryStore())
+            func page(_ revision: UInt64) -> some View {
+                TOTPView(model: empty, onBack: {}, onLayoutChange: {}, localeRevision: revision)
+                    .frame(width: 332).environment(\.accessibilityEnabled, true)
+            }
+            let host = NSHostingView(rootView: page(0))
+            let panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
+                                backing: .buffered, defer: false)
+            panel.contentView = host
+            panel.setFrameOrigin(CGPoint(x: -10000, y: -10000))
+            panel.orderFrontRegardless()
+            defer { panel.orderOut(nil) }
+            func texts() async throws -> [String] {
+                try await Task.sleep(for: .milliseconds(100))
+                panel.setContentSize(host.fittingSize)
+                host.layoutSubtreeIfNeeded()
+                let nodes = (host.accessibilityChildren() ?? []).map { $0 as AnyObject }
+                return nodes.filter { $0.accessibilityRole?() == .staticText }.compactMap { $0.accessibilityValue?() as String? }
+            }
+            check(try await texts().contains("2FA 验证码"), "Chinese TOTP title")
+            L10n.install(catalog.snapshot(for: "en"))
+            host.rootView = page(1)
+            let english = try await texts()
+            check(english.contains("2FA Codes") && english.contains(where: { $0.contains("No 2FA accounts") }),
+                  "revision updates TOTP title and empty state on the same host")
+            check(QRImportError.invalidPeriod("").errorDescription == "The code period must be a positive integer.",
+                  "English QR validation error")
 
             print("TOTP TESTS PASSED: \(passed)")
         } catch {

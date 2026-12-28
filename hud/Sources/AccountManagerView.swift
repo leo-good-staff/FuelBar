@@ -1,6 +1,18 @@
 import AppKit
 import SwiftUI
 
+extension ChannelQuota {
+    /// Compact per-period read-out, e.g. "周 83% · 5h 33%"; falls back to subText when no gauge is measured.
+    var periodSummary: String {
+        let parts = gauges.compactMap { gauge -> String? in
+            guard let remaining = gauge.remaining else { return nil }
+            return gauge.displayTitle + " " + String(format: "%.0f%%", remaining)
+        }
+        if !parts.isEmpty { return parts.joined(separator: " · ") }
+        return subText ?? L10n.tr("未知")
+    }
+}
+
 struct AccountMenuItems: View {
     @ObservedObject var loader: DataLoader
     let channel: ChannelQuota
@@ -18,7 +30,7 @@ struct AccountMenuItems: View {
             }
         }
         Divider()
-        Button("更新此账号") {
+        Button(L10n.tr("更新此账号")) {
             if let key = channel.selectedKey {
                 Task { await loader.refreshAccount(key, channel: channel.id) }
             }
@@ -32,12 +44,12 @@ extension View {
         let available = channels.filter(\.hasAccountMenu)
         if let first = available.first {
             self.contextMenu {
-                Menu("账号") {
+                Menu(L10n.tr("账号")) {
                     if channels.count == 1 {
                         AccountMenuItems(loader: loader, channel: first)
                     } else {
                         ForEach(available, id: \.id) { channel in
-                            Menu(channel.name) { AccountMenuItems(loader: loader, channel: channel) }
+                            Menu(channel.localizedName) { AccountMenuItems(loader: loader, channel: channel) }
                         }
                     }
                 }
@@ -56,7 +68,7 @@ struct AccountManagerView: View {
     @Environment(\.channelIcons) private var icons
     let onBack: () -> Void
     @State private var providers: [AccountDirectory] = []
-    @State private var message: String?
+    @State private var message: (() -> String)?
     @State private var messageIsError = false
     @State private var editing: String?
     @State private var alias = ""
@@ -114,24 +126,24 @@ struct AccountManagerView: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 9) {
             HStack {
-                Button(action: onBack) { Label("返回", systemImage: "chevron.left") }
+                Button(action: onBack) { Label(L10n.tr("返回"), systemImage: "chevron.left") }
                 Spacer()
-                Text("账号管理").fontWeight(.semibold)
+                Text(L10n.tr("账号管理")).fontWeight(.semibold)
                 Spacer()
-                SpinningRefreshButton(isRefreshing: busy, helpText: "重新读取账号列表") {
+                SpinningRefreshButton(isRefreshing: busy, helpText: L10n.tr("重新读取账号列表")) {
                     Task { await reload() }
                 }
-                .accessibilityLabel("重新读取")
+                .accessibilityLabel(L10n.tr("重新读取"))
             }
             if let message {
-                Text(message)
+                Text(message())
                     .foregroundStyle(messageIsError ? Color.red : .secondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12) {
                     let directories = displayedProviders
-                    if directories.isEmpty { Text("暂无已检测到的来源").foregroundStyle(.secondary) }
+                    if directories.isEmpty { Text(L10n.tr("暂无已检测到的来源")).foregroundStyle(.secondary) }
                     ForEach(directories, id: \.providerID) { provider in
                         section(provider)
                     }
@@ -169,9 +181,9 @@ struct AccountManagerView: View {
         guard !Task.isCancelled else { return }
         providers = results
         let loaded = Set(results.map(\.providerID))
-        let unavailable = targets.filter { !loaded.contains($0.id) }.map(\.displayName)
+        let unavailable = targets.filter { !loaded.contains($0.id) }
         if !unavailable.isEmpty {
-            message = "暂时无法读取 " + unavailable.joined(separator: "、")
+            message = { L10n.fmt("暂时无法读取 {0}", unavailable.map(\.localizedName).joined(separator: L10n.tr("、"))) }
             messageIsError = true
         }
     }
@@ -198,8 +210,8 @@ struct AccountManagerView: View {
         panel.canChooseFiles = false
         panel.allowsMultipleSelection = false
         panel.showsHiddenFiles = true
-        panel.message = "选择账号隔离目录"
-        panel.prompt = "选择目录"
+        panel.message = L10n.tr("选择账号隔离目录")
+        panel.prompt = L10n.tr("选择目录")
         panel.level = .modalPanel
         let expanded = (defaultPath.trimmingCharacters(in: .whitespacesAndNewlines) as NSString).expandingTildeInPath
         var isDir: ObjCBool = false
@@ -229,32 +241,32 @@ struct AccountManagerView: View {
         let aliasInvalid = !trimmedAlias.isEmpty && AccountText.safe(trimmedAlias) == nil
         let loggingInBrowser = browserLoginProvider == providerID
         return VStack(alignment: .leading, spacing: 7) {
-            TextField("别名（可选，如：工作号 / 个人号）", text: $newAlias)
+            TextField(L10n.tr("别名（可选，如：工作号 / 个人号）"), text: $newAlias)
                 .textFieldStyle(.roundedBorder)
                 .disabled(busy)
             if aliasInvalid {
-                Text("别名仅支持字母、数字、空格及 .()-+/·")
+                Text(L10n.tr("别名仅支持字母、数字、空格及 .()-+/·"))
                     .font(.system(size: 10)).foregroundStyle(.red)
             }
             if loggingInBrowser {
                 HStack(spacing: 6) {
                     ProgressView().controlSize(.mini)
-                    Text("已在浏览器打开登录页，完成授权后自动显示…")
+                    Text(L10n.tr("已在浏览器打开登录页，完成授权后自动显示…"))
                         .font(.system(size: 10)).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 4)
-                    Button("取消登录") { loader.cancelBrowserLogin() }
+                    Button(L10n.tr("取消登录")) { loader.cancelBrowserLogin() }
                 }
             } else {
                 HStack(spacing: 6) {
-                    Button("网页登录") { Task { await submitBrowserLogin(providerID) } }
+                    Button(L10n.tr("网页登录")) { Task { await submitBrowserLogin(providerID) } }
                         .buttonStyle(.borderedProminent)
                         .disabled(busy || aliasInvalid)
-                    Button("终端登录") { Task { await submitTerminalLogin(providerID) } }
-                        .help("适合复制链接到无痕或其他浏览器窗口登录第 2 个账号")
+                    Button(L10n.tr("终端登录")) { Task { await submitTerminalLogin(providerID) } }
+                        .help(L10n.tr("适合复制链接到无痕或其他浏览器窗口登录第 2 个账号"))
                         .disabled(busy || aliasInvalid)
                     Spacer()
-                    Button("取消") { closeAddForm() }.disabled(busy)
+                    Button(L10n.tr("取消")) { closeAddForm() }.disabled(busy)
                 }
             }
             if showAdvancedImport {
@@ -263,7 +275,7 @@ struct AccountManagerView: View {
                     TextField(defaultDirectory(for: providerID), text: $newDirectory)
                         .textFieldStyle(.roundedBorder)
                         .disabled(busy)
-                    Button("选择目录…") {
+                    Button(L10n.tr("选择目录…")) {
                         chooseDirectory(defaultPath: trimmedDir.isEmpty ? defaultDirectory(for: providerID) : trimmedDir)
                     }
                     .disabled(busy)
@@ -271,23 +283,23 @@ struct AccountManagerView: View {
                 if submittingAdd {
                     HStack(spacing: 5) {
                         ProgressView().controlSize(.mini)
-                        Text("正在校验并登记账号，首次可能需要约 1 分钟…")
+                        Text(L10n.tr("正在校验并登记账号，首次可能需要约 1 分钟…"))
                             .font(.system(size: 10)).foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 HStack(spacing: 6) {
-                    Button("收起目录导入") { showAdvancedImport = false }
+                    Button(L10n.tr("收起目录导入")) { showAdvancedImport = false }
                         .buttonStyle(.plain)
                         .font(.system(size: 10))
                         .foregroundStyle(.secondary)
                         .disabled(busy)
                     Spacer()
-                    Button("确认添加") { Task { await submitAdd(providerID) } }
+                    Button(L10n.tr("确认添加")) { Task { await submitAdd(providerID) } }
                         .disabled(busy || trimmedDir.isEmpty || aliasInvalid)
                 }
             } else {
-                Button("高级：导入已有配置目录…") {
+                Button(L10n.tr("高级：导入已有配置目录…")) {
                     if newDirectory.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         newDirectory = defaultDirectory(for: providerID)
                     }
@@ -319,11 +331,11 @@ struct AccountManagerView: View {
                                 defaultIcon: iconChannel?.defaultIcon ?? meta?.channels.first { $0.id == iconID }?.icon,
                                 size: 14)
                 }
-                Text(meta?.displayName ?? provider.providerID).fontWeight(.semibold)
+                Text(meta?.localizedName ?? provider.providerID).fontWeight(.semibold)
                 Spacer(minLength: 4)
-                if isolationFailed { Text("隔离未证").foregroundStyle(.orange).font(.system(size: 10)) }
+                if isolationFailed { Text(L10n.tr("隔离未证")).foregroundStyle(.orange).font(.system(size: 10)) }
                 if supportsAddRemove {
-                    Button("+ 登录账号") {
+                    Button(L10n.tr("+ 登录账号")) {
                         if addingProvider == provider.providerID {
                             closeAddForm()
                         } else {
@@ -344,11 +356,11 @@ struct AccountManagerView: View {
             if supportsAddRemove && waitingTerminalProvider == provider.providerID {
                 HStack(spacing: 6) {
                     ProgressView().controlSize(.mini)
-                    Text("已打开终端登录窗口，在终端完成授权后此处将自动刷新")
+                    Text(L10n.tr("已打开终端登录窗口，在终端完成授权后此处将自动刷新"))
                         .font(.system(size: 10)).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 4)
-                    Button("关闭") {
+                    Button(L10n.tr("关闭")) {
                         waitingTerminalProvider = nil
                         terminalBaselineKeys = []
                     }
@@ -359,12 +371,12 @@ struct AccountManagerView: View {
             if supportsAddRemove && addingProvider == provider.providerID {
                 addAccountForm(for: provider.providerID)
             }
-            if !isolationFailed && provider.failed { Text("账号列表异常，请重试") }
+            if !isolationFailed && provider.failed { Text(L10n.tr("账号列表异常，请重试")) }
             if provider.members.isEmpty && !provider.failed {
                 if !channels.isEmpty {
                     quotaRows(channels, member: nil)
                 } else if loader.widget != nil && !provider.standalone {
-                    Text("暂无账号")
+                    Text(L10n.tr("暂无账号"))
                 }
             }
             ForEach(provider.members) { member in
@@ -376,7 +388,7 @@ struct AccountManagerView: View {
     private func memberTitle(_ member: AccountDirectory.Member, peers: [AccountName]) -> String {
         if let alias = member.name.alias, !alias.isEmpty { return alias }
         if let email = member.email { return email }
-        if member.readonly && member.id == "default" { return "本机当前账号" }
+        if member.readonly && member.id == "default" { return L10n.tr("本机当前账号") }
         return member.name.label(among: peers)
     }
 
@@ -407,16 +419,16 @@ struct AccountManagerView: View {
             }
             HStack(spacing: 5) {
                 if editing == id {
-                    TextField("别名", text: $alias)
-                    Button("取消") { editing = nil }
-                    Button("保存") { Task { await save(provider.providerID, key: member.id) } }
+                    TextField(L10n.tr("别名"), text: $alias)
+                    Button(L10n.tr("取消")) { editing = nil }
+                    Button(L10n.tr("保存")) { Task { await save(provider.providerID, key: member.id) } }
                         .disabled(!alias.isEmpty && AccountText.safe(alias) == nil)
                 } else if confirmingRemove == id {
                     Spacer(minLength: 2)
-                    Button("确认移除", role: .destructive) {
+                    Button(L10n.tr("确认移除"), role: .destructive) {
                         Task { await remove(provider.providerID, key: member.id) }
                     }
-                    Button("取消") { confirmingRemove = nil }
+                    Button(L10n.tr("取消")) { confirmingRemove = nil }
                 } else {
                     if let subtitle = memberSubtitle(member) {
                         Text(verbatim: subtitle).font(.system(size: 9.5)).foregroundStyle(.secondary)
@@ -424,19 +436,19 @@ struct AccountManagerView: View {
                     }
                     if let plan = member.plan { planBadge(plan) }
                     if let org = member.name.organization { Text(org).foregroundStyle(.secondary) }
-                    if member.removed { Text("已移除").foregroundStyle(.secondary) }
-                    else if member.is_default == true && !member.readonly { Text("默认").foregroundStyle(.secondary) }
+                    if member.removed { Text(L10n.tr("已移除")).foregroundStyle(.secondary) }
+                    else if member.is_default == true && !member.readonly { Text(L10n.tr("默认")).foregroundStyle(.secondary) }
                     Spacer(minLength: 2)
                     if member.showsWriteActions {
-                        Button("别名") {
+                        Button(L10n.tr("别名")) {
                             confirmingRemove = nil
                             closeAddForm()
                             alias = member.name.alias ?? ""
                             editing = id
                         }
-                        .help("本地来源 · " + member.id)
+                        .help(L10n.fmt("本地来源 · {0}", member.id))
                         if supportsAddRemove && !member.removed {
-                            Button("移除") {
+                            Button(L10n.tr("移除")) {
                                 editing = nil
                                 closeAddForm()
                                 confirmingRemove = id
@@ -464,24 +476,27 @@ struct AccountManagerView: View {
                             ChannelIcon(channelID: channel.id, icons: icons, isStale: channel.isStale,
                                         defaultIcon: channel.defaultIcon, size: 12)
                         }
-                        Text(channel.name)
+                        Text(channel.localizedName)
                     }
-                    Text(removed ? "已移除" : (reading?.alert?.badge ?? reading?.periodSummary ?? "未知"))
+                    Text(removed ? L10n.tr("已移除") : (reading?.alert?.displayBadge ?? reading?.periodSummary ?? L10n.tr("未知")))
                         .monospacedDigit()
                         .help([reading?.detailTooltip, item?.updatedAt.map { ParserUtil.headerTimestamp($0) },
-                               item?.round.map { "第 " + String($0) + " 轮" }].compactMap { $0 }.joined(separator: " · "))
+                               item?.round.map { L10n.fmt("第 {0} 轮", String($0)) }].compactMap { $0 }.joined(separator: " · "))
                     Spacer(minLength: 0)
                     if let item, channel.accounts.count > 1 || !selected {
-                        Button(selected ? "正在查看" : "切看") { loader.selectAccount(item.id, channel: channel.id) }
+                        Button(selected ? L10n.tr("当前显示") : L10n.tr("设为显示")) {
+                            loader.selectAccount(item.id, channel: channel.id)
+                        }
+                            .help(L10n.tr("仅切换小窗与首页展示哪个账号的余量，不改变 CLI 默认登录账号"))
                             .disabled(selected)
                     }
                     SpinningRefreshButton(isRefreshing: fallback ? loader.manualRefreshing : loader.updatingAccount == channel.id,
-                                          helpText: "刷新余量") {
+                                          helpText: L10n.tr("刷新余量")) {
                         if fallback { loader.refreshNow() }
                         else if let member { Task { await loader.refreshAccount(member.id, channel: channel.id) } }
                     }
                     .disabled(removed || loader.updatingAccount != nil || loader.manualRefreshing)
-                    .accessibilityLabel("更新")
+                    .accessibilityLabel(L10n.tr("更新"))
                 }
                 if let member, let error = loader.accountError(channel: channel.id, key: member.id) {
                     Text(error).foregroundStyle(.secondary)
@@ -507,7 +522,7 @@ struct AccountManagerView: View {
             messageIsError = false
             await reloadDirectory(provider)
         } catch {
-            message = "别名未确认保存，请重新读取后检查"
+            message = { L10n.tr("别名未确认保存，请重新读取后检查") }
             messageIsError = true
         }
     }
@@ -533,7 +548,7 @@ struct AccountManagerView: View {
             if waitingTerminalProvider == dir.providerID && newKeys != terminalBaselineKeys {
                 waitingTerminalProvider = nil
                 terminalBaselineKeys = []
-                message = "已检测到新账号并自动刷新"
+                message = { L10n.tr("已检测到新账号并自动刷新") }
                 messageIsError = false
                 refreshedSnapshot = true
             }
@@ -569,11 +584,11 @@ struct AccountManagerView: View {
                 providers[index] = updated
             }
             closeAddForm()
-            message = "账号登录并登记成功"
+            message = { L10n.tr("账号登录并登记成功") }
             messageIsError = false
             await reloadDirectory(providerID)
         } catch {
-            message = error.localizedDescription
+            message = { error.localizedDescription }
             messageIsError = true
         }
     }
@@ -595,7 +610,7 @@ struct AccountManagerView: View {
             waitingTerminalProvider = providerID
             closeAddForm()
         } catch {
-            message = error.localizedDescription
+            message = { error.localizedDescription }
             messageIsError = true
         }
     }
@@ -625,7 +640,7 @@ struct AccountManagerView: View {
             messageIsError = false
             await reloadDirectory(providerID)
         } catch {
-            message = error.localizedDescription
+            message = { error.localizedDescription }
             messageIsError = true
         }
     }
@@ -647,7 +662,7 @@ struct AccountManagerView: View {
             await reloadDirectory(providerID)
         } catch {
             confirmingRemove = nil
-            message = error.localizedDescription
+            message = { error.localizedDescription }
             messageIsError = true
         }
     }

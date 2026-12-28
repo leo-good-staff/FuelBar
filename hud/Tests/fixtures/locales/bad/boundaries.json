@@ -1,0 +1,14 @@
+{
+  "file_bytes": [
+    524288,
+    524289
+  ],
+  "main": "ab.json",
+  "fragment_pattern": "ab.d/{index}.json",
+  "indices": [
+    10,
+    73
+  ],
+  "last_included": 73,
+  "first_excluded": "ab.json"
+}

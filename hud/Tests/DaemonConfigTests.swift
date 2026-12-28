@@ -354,6 +354,32 @@ struct DaemonConfigTests {
         check(corruptModel.loadError != nil, "model surfaces corrupt error")
         check(corruptModel.save() == false, "model refuses to save over corrupt file")
 
+        do {
+            let catalog = LocaleCatalog()
+            defer { L10n.install(catalog.snapshot(for: "zh-Hans")) }
+            let reference = store("zh")
+            var expected = DaemonSettings.defaults
+            expected.pollingLanes[0].intervalSec = 420
+            check((try? reference.save(expected)) == expected, "Chinese reference config")
+            L10n.install(catalog.snapshot(for: "en"))
+            let english = store("en")
+            let settings = DaemonSettingsModel(store: english, snapshotURL: nil)
+            settings.reload()
+            settings.beginRename("fast")
+            settings.setMinutes("fast", 7)
+            check(settings.save(), "save with untouched default name in English")
+            let config = document(english)
+            let rows = config["polling_lanes"] as? [[String: Any]]
+            check(rows?.compactMap { $0["name"] as? String } == ["快通道", "慢通道"] &&
+                  rows?.compactMap { $0["id"] as? String } == ["fast", "slow"] &&
+                  (config as NSDictionary).isEqual(to: document(reference)), "same persisted names, IDs and config in both languages")
+            check(settings.menuTitle(settings.pollingLanes[0]) == "Fast · 7 min", "only the lane display is translated")
+            settings.beginRename("fast")
+            settings.renameText = "工具箱"
+            check(settings.save() && settings.menuTitle(settings.pollingLanes[0]) == "工具箱 · 7 min",
+                  "custom names are not translation keys")
+        }
+
         print("DaemonConfigTests passed: \(passed)")
         exit(0)
     }

@@ -176,13 +176,13 @@ struct WebToolView: View {
                 ProgressView(value: max(0.08, controller.estimatedProgress)).progressViewStyle(.linear)
             }
             switch phase {
-            case .checking: ProgressView("正在检查服务…")
-            case .starting: ProgressView("正在启动服务…")
-            case .offline(let reason): issue("服务未运行", reason, canStart: tool.startCmd != nil)
+            case .checking: ProgressView(L10n.tr("正在检查服务…"))
+            case .starting: ProgressView(L10n.tr("正在启动服务…"))
+            case .offline(let reason): issue(L10n.tr("服务未运行"), reason, canStart: tool.startCmd != nil)
             case .ready:
                 ZStack {
                     WebToolWebView(tool: tool, controller: controller, onBack: onBack, onResize: onResize)
-                    if let error = controller.loadError { issue("无法打开页面", error, canStart: false) }
+                    if let error = controller.loadError { issue(L10n.tr("无法打开页面"), error, canStart: false) }
                 }
             }
         }
@@ -208,12 +208,12 @@ struct WebToolView: View {
             Text(title).font(.headline)
             Text(message).foregroundStyle(.secondary).multilineTextAlignment(.center)
             if canStart {
-                Button("一键启动服务") { manual = true; retry() }.buttonStyle(.borderedProminent)
+                Button(L10n.tr("一键启动服务")) { manual = true; retry() }.buttonStyle(.borderedProminent)
             }
             HStack {
-                Button("重试") { retry() }
+                Button(L10n.tr("重试")) { retry() }
                 if tool.runtime == .webURL {
-                    Button("在浏览器打开") { controller.openInBrowser(tool) }
+                    Button(L10n.tr("在浏览器打开")) { controller.openInBrowser(tool) }
                 }
             }
         }
@@ -230,7 +230,7 @@ struct WebToolView: View {
         guard !Task.isCancelled else { return }
         if online { phase = .ready; return }
         guard let argv = tool.startCmd, requested || (tool.autoStart && !attemptedAutoStart) else {
-            phase = .offline("健康检查未通过，请确认服务已启动。")
+            phase = .offline(L10n.tr("健康检查未通过，请确认服务已启动。"))
             return
         }
         attemptedAutoStart = true
@@ -238,7 +238,7 @@ struct WebToolView: View {
         do {
             try await CommandRunner.startService(argv)
             let ready = try await WebServiceProbe.waitForStartup(probe)
-            if !Task.isCancelled { phase = ready ? .ready : .offline("启动后 8 秒内未响应，请检查启动命令或重试。") }
+            if !Task.isCancelled { phase = ready ? .ready : .offline(L10n.tr("启动后 8 秒内未响应，请检查启动命令或重试。")) }
         } catch {
             if !Task.isCancelled { phase = .offline(error.localizedDescription) }
         }
@@ -267,7 +267,7 @@ struct WebToolWebView: NSViewRepresentable {
         if tool.runtime == .webBundle {
             let handler = BundleSchemeHandler(item: tool) { [weak controller] url in
                 if url == tool.url || url == controller?.webView?.url {
-                    controller?.loadError = "找不到本地入口文件，请检查文件和目录权限。"
+                    controller?.loadError = L10n.tr("找不到本地入口文件，请检查文件和目录权限。")
                 }
             }
             config.setURLSchemeHandler(handler, forURLScheme: "aihud-bundle")
@@ -415,7 +415,7 @@ struct WebToolWebView: NSViewRepresentable {
                 if navigationAction.navigationType == .linkActivated && ["http", "https", "mailto", "tel"].contains(url.scheme) {
                     NSWorkspace.shared.open(url)
                 } else if navigationAction.targetFrame != nil {
-                    controller.loadError = "已阻止跨信任范围的跳转。"
+                    controller.loadError = L10n.tr("已阻止跨信任范围的跳转。")
                 }
                 decisionHandler(.cancel)
                 return
@@ -427,12 +427,12 @@ struct WebToolWebView: NSViewRepresentable {
                      decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
             if response.isForMainFrame {
                 guard let url = response.response.url, permits(url) else {
-                    controller.loadError = "已阻止跨信任范围的重定向。"
+                    controller.loadError = L10n.tr("已阻止跨信任范围的重定向。")
                     decisionHandler(.cancel)
                     return
                 }
                 if tool.runtime == .webBundle, (response.response as? HTTPURLResponse)?.statusCode == 404 {
-                    controller.loadError = "找不到本地入口文件，请检查文件和目录权限。"
+                    controller.loadError = L10n.tr("找不到本地入口文件，请检查文件和目录权限。")
                     decisionHandler(.cancel)
                     return
                 }
@@ -463,7 +463,7 @@ struct WebToolWebView: NSViewRepresentable {
             initiatedByFrame frame: WKFrameInfo,
             completionHandler: @escaping () -> Void
         ) {
-            presentAlert(title: frame.request.url?.host ?? "网页提示", message: message, buttons: ["好"])
+            presentAlert(title: frame.request.url?.host ?? L10n.tr("网页提示"), message: message, buttons: [L10n.tr("好")])
             completionHandler()
         }
 
@@ -474,9 +474,9 @@ struct WebToolWebView: NSViewRepresentable {
             completionHandler: @escaping (Bool) -> Void
         ) {
             let response = presentAlert(
-                title: frame.request.url?.host ?? "网页确认",
+                title: frame.request.url?.host ?? L10n.tr("网页确认"),
                 message: message,
-                buttons: ["确定", "取消"]
+                buttons: [L10n.tr("确定"), L10n.tr("取消")]
             )
             completionHandler(response == .alertFirstButtonReturn)
         }
@@ -489,10 +489,10 @@ struct WebToolWebView: NSViewRepresentable {
             completionHandler: @escaping (String?) -> Void
         ) {
             let alert = NSAlert()
-            alert.messageText = frame.request.url?.host ?? "网页输入"
+            alert.messageText = frame.request.url?.host ?? L10n.tr("网页输入")
             alert.informativeText = prompt
-            alert.addButton(withTitle: "确定")
-            alert.addButton(withTitle: "取消")
+            alert.addButton(withTitle: L10n.tr("确定"))
+            alert.addButton(withTitle: L10n.tr("取消"))
             let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 240, height: 24))
             field.stringValue = defaultText ?? ""
             alert.accessoryView = field

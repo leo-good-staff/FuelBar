@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "code": "es",
+  "display_name": "Español",
+  "match_prefixes": [
+    "xx"
+  ],
+  "messages": {
+    "覆盖": "Spanish"
+  }
+}

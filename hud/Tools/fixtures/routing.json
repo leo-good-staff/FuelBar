@@ -1,0 +1,19 @@
+{
+  "watchdog":{"state":"healthy"},
+  "rotation":{"role":"worker","state":"ok","candidates":[
+    {"candidate_key":"slot-1","model":"GPT Pro","channel":"ao-codex","provider":"codex","effort":"high","resolved_account":"aoa_00001","quota_account_key":"acc_demo1","account_alias":"alex","weight":3,"used":0,"active":1,"score":1.50,"quota_pct":38,"eligible":true,"pacing":{"state":"neutral","rho":1.03}},
+    {"candidate_key":"slot-2","model":"GPT Pro","channel":"ao-codex","provider":"codex","effort":"high","resolved_account":"aoa_00002","quota_account_key":"acc_demo2","account_alias":"dev","weight":3,"used":0,"active":0,"score":3.00,"quota_pct":65,"eligible":true,"pacing":{"state":"surplus","rho":1.42}},
+    {"candidate_key":"slot-3","model":"Gemini Pro","channel":"ao-agy","provider":"agy-gemini","weight":2,"score":2,"eligible":true,"quota_pct":68,"pacing":{"state":"neutral","rho":1.06}},
+    {"candidate_key":"slot-4","model":"Kimi","channel":"ao-kimi","provider":"kimi-code","weight":2,"score":0.84,"eligible":true,"quota_pct":44,"pacing":{"state":"deficit","rho":0.83}},
+    {"candidate_key":"slot-5","model":"WorkBuddy · 25%","channel":"codebuddy-cli","provider":"codebuddy","weight":1,"score":0,"eligible":false,"quota_pct":67,"skip_reason":"exhausted"}
+  ],"preview":[
+    {"candidate_key":"slot-2","model":"GPT Pro","quota_pct":65},
+    {"candidate_key":"slot-3","model":"Gemini Pro","quota_pct":68},
+    {"candidate_key":"slot-1","model":"GPT Pro","quota_pct":38}
+  ]},
+  "rotation_roles":{
+    "researcher":{"role":"researcher","state":"ok","candidates":[{"model":"GPT Pro","effort":"high","provider":"codex","eligible":true},{"model":"Gemini Pro","effort":"high","provider":"agy-gemini","eligible":true}]},
+    "planner":{"role":"planner","state":"ok","candidates":[{"model":"Gemini Pro","provider":"agy-gemini","eligible":true}]},
+    "reviewer":{"role":"reviewer","state":"ok","candidates":[{"model":"Kimi","provider":"kimi-code","eligible":true},{"model":"GPT Pro","provider":"codex","eligible":true}]}
+  }
+}

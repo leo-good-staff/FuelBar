@@ -57,6 +57,16 @@ struct CapsuleMetrics {
     }
 }
 
+extension GaugeDatum {
+    var displayTitle: String { Self.displayTitle(periodID, period, compact: false) }
+
+    static func displayTitle(_ id: String?, _ label: String, compact: Bool) -> String {
+        let key = PeriodColorStore.periodKey(periodID: id, label: label)
+        if key == "剩" || (key == "余" && compact) { return L10n.tr("剩") }
+        return L10n.period(key: key == "余" ? "left" : key, label: label, compact: compact)
+    }
+}
+
 struct CapsuleRing: Identifiable, Equatable {
     struct Period: Equatable {
         let title: String
@@ -78,7 +88,7 @@ struct CapsuleRing: Identifiable, Equatable {
             if let date = ParserUtil.validResetDate(gauge.resetAt), let day = ParserUtil.mmdd(date) {
                 let time = ParserUtil.hhmm(date)
                 resetTime = time
-                resetLabel = "\(day) \(time) 重置"
+                resetLabel = L10n.fmt("{0} {1} 重置", day, time)
             } else {
                 resetTime = nil
                 resetLabel = nil
@@ -86,9 +96,12 @@ struct CapsuleRing: Identifiable, Equatable {
             hourly = gauge.resetStyle == .hourly
         }
 
-        var value: String { QuotaDisplay(remaining).percent ?? "未知" }
+        var value: String { QuotaDisplay(remaining).percent ?? L10n.tr("未知") }
 
         private var key: String { PeriodColorStore.periodKey(periodID: id, label: title) }
+
+        var displayTitle: String { GaugeDatum.displayTitle(id, title, compact: true) }
+        var fullTitle: String { GaugeDatum.displayTitle(id, title, compact: false) }
 
         var hours: Int? {
             switch key {
@@ -125,7 +138,7 @@ struct CapsuleRing: Identifiable, Equatable {
             return lowest
         }
         var remaining: Double? { limitingPeriod?.remaining }
-        var value: String { QuotaDisplay(remaining).percent ?? "未知" }
+        var value: String { QuotaDisplay(remaining).percent ?? L10n.tr("未知") }
 
         func help(folded: Bool) -> String {
             var lines = ["\(name) · \(value)"]
@@ -133,12 +146,12 @@ struct CapsuleRing: Identifiable, Equatable {
                 if let reset = limitingPeriod?.resetLabel { lines.append(reset) }
             } else {
                 lines += periods.map { period in
-                    "\(period.title) \(period.value)" + (period.resetLabel.map { " · \($0)" } ?? "")
+                    "\(period.fullTitle) \(period.value)" + (period.resetLabel.map { " · \($0)" } ?? "")
                 }
                 if let credits { lines.append(credits) }
             }
-            if isStale { lines.append("数据已过期") }
-            if let alert { lines.append(folded ? alert.badge : "\(alert.badge) · \(alert.detail)") }
+            if isStale { lines.append(L10n.tr("数据已过期")) }
+            if let alert { lines.append(folded ? alert.displayBadge : "\(alert.displayBadge) · \(alert.displayDetail)") }
             return lines.joined(separator: folded ? " · " : "\n")
         }
     }
@@ -147,8 +160,11 @@ struct CapsuleRing: Identifiable, Equatable {
     var id: String? { channels.count == 1 ? channels.first?.id : nil }
     var overflow: Int { channels.count > 1 ? channels.count : 0 }
     let width: CGFloat
+    // Both hover caches must update even if the readings and pointer stay still.
+    let localeRevision: UInt64
 
-    init(channels: [Channel], metrics: CapsuleMetrics = CapsuleMetrics()) {
+    init(channels: [Channel], metrics: CapsuleMetrics = CapsuleMetrics(), localeRevision: UInt64 = 0) {
+        self.localeRevision = localeRevision
         self.channels = channels
         width = channels.count > 1 ? metrics.overflowSlot : metrics.slot
     }
@@ -171,11 +187,11 @@ struct CapsuleRing: Identifiable, Equatable {
     var title: String? {
         guard overflow == 0, let period = channels.first?.limitingPeriod else { return nil }
         let title = period.title
-        if period.id != nil { return title }
+        if period.id != nil { return period.displayTitle }
         // Legacy cards may use a non-period caption, e.g. "剩".
         switch title {
-        case "月", "周", "日": return title
-        default: return title.hasSuffix("h") && Int(title.dropLast()) != nil ? title : "—"
+        case "月", "周", "日": return period.displayTitle
+        default: return title.hasSuffix("h") && Int(title.dropLast()) != nil ? period.displayTitle : "—"
         }
     }
     var isStale: Bool { channels.allSatisfy(\.isStale) }
@@ -187,7 +203,7 @@ struct CapsuleRing: Identifiable, Equatable {
 
     static func project(widget: WidgetSnapshot?, layout: OverviewLayout, ao: AOSnapshot?, aoOnline: Bool,
                         periodColors: PeriodColorStore? = nil, metrics: CapsuleMetrics = CapsuleMetrics(),
-                        directories: [String: AccountDirectory] = [:]) -> [Self] {
+                        directories: [String: AccountDirectory] = [:], localeRevision: UInt64 = 0) -> [Self] {
         let cards = OverviewCards(widget, ao: false)
         let ordered = layout.project(cards.ids).flatMap(\.cards)
         let channels = ordered.compactMap { id -> Channel? in
@@ -199,14 +215,14 @@ struct CapsuleRing: Identifiable, Equatable {
             let provider = DataLoader.providerID(for: card, in: widget?.providerRegistry ?? [])
             let account = OverviewAccount(channel: card, directory: provider.flatMap { directories[$0] })
             let label = card.hasAccountMenu ? account.compactAccountLabel(maxPrefix: 12) : nil
-            return Channel(id: key, name: label.map { "\(card.name) · \($0)" } ?? card.name,
+            return Channel(id: key, name: label.map { "\(card.localizedName) · \($0)" } ?? card.localizedName,
                            accountIndex: account.index, accountCount: account.count, periods: periods, icon: card.defaultIcon,
                            credits: credits == "" ? nil : credits, isStale: card.isStale, alert: reading.alert)
         }
         let visible = channels.count > CapsuleLayout.capacity ? CapsuleLayout.capacity - 1 : channels.count
-        var slots = channels.prefix(visible).map { Self(channels: [$0], metrics: metrics) }
+        var slots = channels.prefix(visible).map { Self(channels: [$0], metrics: metrics, localeRevision: localeRevision) }
         if visible < channels.count {
-            slots.append(Self(channels: Array(channels.dropFirst(visible)), metrics: metrics))
+            slots.append(Self(channels: Array(channels.dropFirst(visible)), metrics: metrics, localeRevision: localeRevision))
         }
         return slots
     }
@@ -250,12 +266,12 @@ struct CapsuleRings: View {
         let scale = metrics.scale
         let rings = CapsuleRing.project(widget: loader.widget, layout: overview.savedLayout,
                                         ao: loader.ao, aoOnline: loader.aoOnline, periodColors: periodColors, metrics: metrics,
-                                        directories: loader.cachedAccountDirectories)
+                                        directories: loader.cachedAccountDirectories, localeRevision: loader.localeRevision)
         let timed = rings.contains { $0.resetTime != nil }
         let height = metrics.hitHeight(timed: timed)
         HStack(spacing: 0) {
             if rings.isEmpty {
-                Text(loader.widget == nil ? "加载中…" : "暂无渠道")
+                Text(loader.widget == nil ? L10n.tr("加载中…") : L10n.tr("暂无渠道"))
                     .font(.system(size: 11 * scale, weight: .medium))
             }
             ForEach(rings) { ring in

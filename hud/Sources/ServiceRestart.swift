@@ -5,8 +5,8 @@ enum HUDRestartTarget: Hashable, Sendable {
 
     var title: String {
         switch self {
-        case .daemon: return "重启余量守护进程"
-        case .bridge: return "重启后台桥接"
+        case .daemon: return L10n.tr("重启余量守护进程")
+        case .bridge: return L10n.tr("重启后台桥接")
         }
     }
 

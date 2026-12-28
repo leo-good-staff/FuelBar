@@ -2,7 +2,7 @@
 
 # AIQuotaHUD · mac-ai-quota-widget
 
-**在 macOS 菜单栏查看 AI 余量：多周期同心圆、可自定义周期配色、自定义采集通道，一键刷新全部渠道。**
+**在 macOS 菜单栏看 AI 余量。悬停查看重置时间，切换账号，对比各渠道的剩余额度。**
 
 ![macOS 14+](https://img.shields.io/badge/macOS-14%2B-111827?style=flat-square&logo=apple&logoColor=white)
 ![Architecture](https://img.shields.io/badge/Arch-Apple%20Silicon%20%26%20Intel-2563EB?style=flat-square)
@@ -13,21 +13,23 @@
 
 [English](README.md) | **简体中文**
 
-[快速开始](#快速开始) · [读懂余量](#读懂余量) · [周期配色](#周期配色) · [采集通道](#自定义采集通道) · [布局与图标](#布局与图标) · [支持渠道](#支持渠道一览) · [多账号与稳定性更新](#多账号与稳定性更新) · [工具箱与 MCP](#可扩展工具箱与-ai-原生工作流) · [架构](#架构与插件生态) · [快捷键](#交互快捷键)
+[快速开始](#快速开始) · [读懂余量](#读懂余量) · [语言包](#外置-json-语言包热插拔) · [周期配色](#周期配色) · [采集通道](#自定义采集通道) · [布局与图标](#布局与图标) · [支持渠道](#支持渠道一览) · [多账号与稳定性更新](#多账号与稳定性更新) · [工具箱与 MCP](#可扩展工具箱与-ai-原生工作流) · [架构](#架构与插件生态) · [快捷键](#交互快捷键)
 
+<p align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/capsule-cycles-dark.png">
-  <img src="docs/assets/capsule-cycles-light.png" width="460" alt="折叠胶囊栏展示七个槽位的同心周期环、按预警阈值着色的最低余量百分比与本地重置时间">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/zh-Hans/capsule-dark.png">
+  <img src="docs/assets/zh-Hans/capsule-light.png" width="467" alt="同心周期环和支持两个账号切换的 Codex 悬浮小卡">
 </picture>
+</p>
 
-<br>
-
+<p align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hero-dark.png">
-  <img src="docs/assets/hero-showcase.png" width="560" alt="三列首页展示七张渠道卡的剩余百分比、重置时间和积分">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/zh-Hans/overview-dark.png">
+  <img src="docs/assets/zh-Hans/overview-light.png" width="570" alt="首页的 Antigravity 双栏合卡与可选的 AO 路由卡">
 </picture>
+</p>
 
-<sub>截图均为中文界面，使用模拟数据。上方为默认配色的折叠胶囊同心周期环；下方为展开后的三列首页，6 个内置服务显示 7 张卡（Antigravity 的 Gemini 与 Claude 分开显示）。</sub>
+<sub>明暗两套展示图均用原生浮窗和合成数据生成。Antigravity 把 Gemini 和 Claude 并排显示，外层切号同时切换两栏。</sub>
 
 </div>
 
@@ -75,20 +77,40 @@ cd mac-ai-quota-widget
 
 </details>
 
+## 外置 JSON 语言包热插拔
+
+右键浮窗选择「语言」，或在终端仪表盘按 `[s] -> [g]` 循环切换。两端默认跟随系统，共享 `~/.config/ai-quota-hud/ui-preferences.json` 中的选择。有效的 `AI_QUOTA_LANG` 环境变量优先级更高，例如 `AI_QUOTA_LANG=en ai-quota-tui` 只让这次启动的终端使用英文。
+
+下面用最小的 `ja.json` 添加日语。如果已经有同名文件，请先备份。
+
+```bash
+mkdir -p ~/.config/ai-quota-hud/locales
+cat > ~/.config/ai-quota-hud/locales/ja.json <<'JSON'
+{"version": 1, "code": "ja", "display_name": "日本語", "match_prefixes": ["ja"], "fallback": "en", "messages": {"当前显示": "表示中", "当前显示  {0}": "表示中  {0}"}}
+JSON
+```
+
+选择「日本語」后，「当前显示」会变成「表示中」，`{0}` 保留账号名。示例未翻译「设为显示」，因此回退到英文 “Show in HUD”。运行时增删改语言包无需重编或重启。首次升级程序后要重启浮窗并重新打开终端仪表盘。
+
+<p align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/zh-Hans/languages-dark.png">
+  <img src="docs/assets/zh-Hans/languages-light.png" width="1100" alt="同一份快照在英文与简体中文界面中的显示效果">
+</picture>
+</p>
+
 ## 读懂余量
 
-在**折叠胶囊**（首屏上方截图）中，每个槽位将多个周期叠加为**最多 3 环的同心圆**（从外到内）；**展开后的首页卡片**则仍为每个周期单独绘制 270° 仪表，并按余量百分比着色。
+在「采集设置」调整外部胶囊尺寸。缩放从 **80%** 起，默认 **115%**，上限随屏宽变化，最高 **250%**。悬停在 Codex 圆环上，点小卡的 `‹ 1/2 ›` 就能切换小窗和首页展示的账号。
+
+每个渠道最多叠加三个同心周期环。展开首页后，各周期单独显示仪表。
 
 - **周期色与预警色严格分开**。
   - **同心圆弧和下方周期标签**使用**周期色**区分窗口：内置自适应默认色为月（`月`）紫色、周（`周`）蓝色、日（`日`）青色、小时窗口（如 `5h`）玫红色，其他自定义周期为中性灰。
   - **百分比预警色**单独作用在环下方的**百分比数字**、悬停卡的**状态圆点**以及 `+N` 汇总数字上：至少 `50%` 为绿，`20%` 至不足 `50%` 为橙，大于 `0%` 且不足 `20%` 为红。自定义周期颜色不会改变预警阈值或预警色。
 - **环序与三环上限**。已知窗口（`month`、`week`、`day`、`<N>h`）按周期由长到短从外向内排列；自定义周期保持声明位置。单个渠道超过三个周期时，圆环最多画三层，优先保留 `月`、`周` 和最低余量周期，悬停卡始终展示全部周期。
-- **最低余量与对应重置时间**。环下方取最低的有效百分比（余量相同时取声明顺序靠前的周期），并显示**同一周期**的本地重置时间（`HH:mm`）。对应上方默认配色胶囊图：
-  - **Codex** 叠加三环（外 `月`、中 `周`、内 `5h`），显示 `周 28%`（蓝字标签、橙色预警百分比）与 `00:00`。
-  - **Claude** 叠加两环（`周`、`5h`），显示 `5h 12%`（玫红标签、红色预警百分比）与 `07:09`。
-  - **Gemini** 为单环（`日`），显示 `日 5.5%` 与 `15:18`。
-  - **百炼** 显示 `周 43%`，右上角带红色异常圆点；因无有效重置时间，底部留空，不借用其他周期的时间。
-- **用尽、缺测与极小正值**。`0%` 显示灰色空轨与主文字色 `0%`（图中 **Kimi** `月 0%` / `20:27`、**MiniMax** `5h 0%` / `11:45`）；没有有效读数时显示灰色虚线环和 `—`（图中 **WorkBuddy**）；极小正值显示为 `<0.1%`。
+- **先看最低余量。** 图中 Codex 月余量 76%、周余量 38%、5 小时余量 92%，因此环下显示 `周 38%` 和周重置时间。余量相同取声明靠前的周期。没有重置时间就留空。
+- **区分用尽和缺测。** 空轨道配 `0%` 表示用尽，灰色虚线配 `—` 表示缺测。小于 0.1% 的正值显示为 `<0.1%`。
 - **最多七个位置与 `+N` 溢出**。按已保存的首页顺序排列；超过七个渠道时保留前六环，末位 `+N` 按其余渠道最低余量的预警色着色。悬停 `+N` 可逐个查看最低余量及对应重置时间。
 - **原地刷新**。点小窗右侧的刷新按钮即可刷新全部渠道，不会展开。刷新中按钮旋转，重复点击不会再发起请求。暂停自动刷新时也能手动刷新，之后仍保持暂停。
 
@@ -98,60 +120,21 @@ cd mac-ai-quota-widget
 
 <p align="center">
 <picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/capsule-colors-dark.png">
-  <img src="docs/assets/capsule-colors-light.png" width="460" alt="自定义周期配色后的折叠胶囊：周和日全局改为绿色，Codex 的周单独覆盖为玫红，而 28%、12%、5.5%、43% 仍保持橙或红预警色">
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/zh-Hans/settings-dark.png">
+  <img src="docs/assets/zh-Hans/settings-light.png" width="464" alt="采集通道、外部胶囊尺寸和周期配色">
 </picture>
 </p>
-
-<p align="center">
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/quota-hover-dark.png">
-  <img src="docs/assets/quota-hover.png" width="240" alt="codex 悬停明细卡显示 5h 100%、周 28%（01-02 00:00 重置）和月 72%，状态圆点仍按预警色显示">
-</picture>
-</p>
-
-<sub>两图对应同一组 Codex 模拟读数：<code>5h</code> <code>100%</code>（无重置时间则省略）、<code>周</code> <code>28%</code>（<code>01-02 00:00</code>）、<code>月</code> <code>72%</code>（无重置时间则省略）。自定义周期色（<code>周</code> 与 <code>日</code> 全局改为绿色，Codex 的 <code>周</code> 覆盖为玫红）仅影响圆弧与周期标签，百分比预警文字（<code>28%</code>、<code>43%</code> 橙色；<code>12%</code>、<code>5.5%</code> 红色）与悬停圆点仍保持绿/橙/红。</sub>
 
 - **全局配色**。为已安装插件声明的所有周期统一设色（`月`、`周`、`日`、`5h` 及自定义周期；超过 4 个可滚动）。
 - **按渠道单独覆盖**。展开 **按渠道单独覆盖**（`已改 X/Y`），可分别调整每个渠道——Gemini 与 Claude 也可各自设色。生效优先级为：**渠道覆盖 → 全局自定义色 → 内置自适应默认色**。
 - **还原操作**。每个已改周期旁有单个还原按钮；已改渠道提供 **还原渠道**；顶部 **全部还原** 清空全部自定义色（配色文件损坏时点击全部还原也可恢复可编辑状态）。
 - **悬停明细**。悬停圆环可查看全部周期余量、预警圆点、有效的本地重置时间（`MM-dd HH:mm`）、可用积分、过期标签与异常说明。已自定义的周期色会同步着色悬停卡上的周期标签（未自定义的保持中性灰），且指针静止不动时也会即时更新。
 
-<details>
-<summary>查看周期配色与按渠道单独覆盖界面</summary>
-
-<p align="center">
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/settings-palette-dark.png">
-  <img src="docs/assets/settings-palette-light.png" width="360" alt="周期配色设置界面显示全局色块、全部还原按钮以及展开后的按渠道单独覆盖（Codex 周已单独覆盖并显示还原渠道）">
-</picture>
-</p>
-
-</details>
-
 ## 布局与图标
 
 在首页点 **编辑布局**，选 **二列** 或 **三列**。点 **新建组** 并确认组名，拖动卡片即可排序或跨组移动。蓝线标出松手后的插入位置。点 **完成** 在本机保存，**撤销** 回退一步，**取消** 放弃这次编辑。窄屏会暂用二列。
 
-<p align="center">
-<picture>
-  <img src="docs/assets/layout-editor.png" width="540" alt="编辑布局时将 Kimi 拖入常用助手组，蓝线标出 Gemini 前的插入位置">
-</picture>
-</p>
-
 右键菜单栏图标，进入 **采集设置 → 渠道设置**。点对应图标选择本机 PNG 或 JPEG（不超过 5 MiB，长边不超过 4096 像素），为该渠道覆盖插件默认图标并仅本机即时生效。Gemini 和 Claude 可分别换图，点恢复按钮只还原该渠道的默认图标。
-
-<details>
-<summary>查看采集设置中的独立图标、通道下拉与周期配色入口</summary>
-
-<p align="center">
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/settings-dark.png">
-  <img src="docs/assets/settings.png" width="360" alt="采集设置界面显示快慢通道、Gemini 和 Claude 的独立自定义图标及还原按钮、超时重试步进器、通道下拉和默认周期配色">
-</picture>
-</p>
-
-</details>
 
 ## 支持渠道一览
 
@@ -160,7 +143,7 @@ cd mac-ai-quota-widget
 | 渠道 | 自动探测来源 | 展示周期与余额信息 |
 |---|---|---|
 | **Codex** | `~/.codex/auth.json` | 通常为 5h / 周，也可识别日或月周期 |
-| **Antigravity (Gemini / Claude)** | `agy` CLI（`$AGY_BIN` / `PATH` / `~/.local/bin/agy`） | Gemini & Claude 双卡 5h / 周额度 |
+| **Antigravity (Gemini / Claude)** | `agy` CLI（`$AGY_BIN` / `PATH` / `~/.local/bin/agy`） | Gemini 与 Claude 双栏合卡，分别显示 5h 和周余量 |
 | **Kimi** | `~/.kimi/credentials/kimi-code.json`（支持静默续期） | 共享月总量 / 周 / 日 / 5h 余量与各自的重置时间 |
 | **阿里云百炼 (Token Plan)** | `bl` CLI（`$BL_BIN` / `PATH` / `~/.local/bin/bl`） | 月 / 周 / 5h 余量与积分余额（视返回字段而定） |
 | **MiniMax** | `$MINIMAX_CODING_API_KEY` / `~/.config/ai-quota-hud/minimax.json` / `~/.kimi/config.toml` | 周 / 5h 双周期额度与重置时间 |
@@ -176,19 +159,39 @@ Kimi 的「月」取自 `/coding/v1/usages` 的 `usages.limit_month_total`，余
 
 ## 多账号与稳定性更新
 
-- **独立多账号采集（Codex / Antigravity）**：`ai-quota-daemon` 维护独立于旧路由文件的本地账号注册表，支持多账号隔离采集并在 `AIQuotaHUD.app` 与 `ai-quota-tui` 中按账号切换视图。移除账号时先撤回快照条目再清理本地元数据（失败时进入隔离保护，不回退到过期旧值）。HUD 账号管理页还支持可视化 `+ 添加账号`（含目录选择）与 `移除`。在菜单栏小窗「账号管理」中，可一键选择「网页登录」（OAuth）或「终端登录」（设备码）来添加隔离账号，也可运行 `ai-quota-daemon accounts login --provider codex|antigravity --method browser|terminal`（每组竖线两侧任选一项）。
+Codex 和 Antigravity 使用逐账号隔离探针，各自保存读数。无需安装路由插件即可管理多个账号。
+
+1. 在「账号管理」点「+ 登录账号」，选择「网页登录」或「终端登录」一键添号。已有配置目录也可以用高级导入。
+2. 「当前显示」标记正在展示的账号。点另一行的「设为显示」或悬浮小卡上的箭头即可切号。切换仅改变展示的余量，不会更改命令行工具的默认登录账号。
+3. 终端仪表盘（TUI）`ai-quota-tui` 显示可读账号前缀，按 `,` 或 `.` 切换首个可切号渠道的展示账号。要切换其他渠道，按 `a` 打开账号详情，用 `[` 和 `]` 选渠道，再用上下箭头选中账号并按 Enter。
+
+<p align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/zh-Hans/accounts-dark.png">
+  <img src="docs/assets/zh-Hans/accounts-light.png" width="472" alt="两个独立的 Codex 账号与网页登录、终端登录选项">
+</picture>
+</p>
+
+### 可选的 AO 路由
+
+[Agent Orchestrator（AO）桥接插件](plugins/ao-bridge/README.md) 提供 **Worker / Researcher / Planner / Reviewer** 四个角色。Researcher 使用独立的顶级推理模型池。终端按 `/` 轮换角色，按 `m` 进入编辑器，再用 `[` / `]` 切换角色。
+
+- **多号并行轮转。** 同一模型有两个以上符合条件的账号时，自动行可以展开为多个候选。D'Hondt 加权轮转会计入近期派单和运行中的任务，先选服务商与账号组成的配额桶，再选桶内模型。图中两行 GPT Pro 分别计分。
+- **纯月包滚动周预算。** 开启配速和渠道保护后，没有原生周窗口的月包按月总额的 25% 折算滚动周预算。预算用尽时标记 `exhausted`（已耗尽），即使月余量仍为正，低余量兜底也会跳过该候选。图中 WorkBuddy 的月余量还有 67%，但滚动周预算已经耗尽。
+
+<p align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/zh-Hans/routing-dark.png">
+  <img src="docs/assets/zh-Hans/routing-light.png" width="400" alt="四角色、两个 GPT Pro 账号与已耗尽的滚动周预算">
+</picture>
+</p>
+
 - **动态超时与非阻塞快照**：内置默认预算更新为 **Codex `30s` / 重试 `1` 次**、**Antigravity `75s` / 重试 `1` 次**、**百炼 `30s` / 重试 `0` 次**（已移除此前 `15s` 的百炼回退截断），其余内置服务商保持 `15s` / 重试 `0` 次。`AIQuotaHUD.app` 手动刷新超时按当前生效配置动态计算：`clamp(max(timeout × (retries + 1)) + 30s, 90s, 360s)`。可选 `ao-bridge` 的 `GET /v1/snapshot` 通过自写文件构建后时间戳追踪与幂等缓存写入消除重复重建卡顿，同时外部修改 `account-links.json` 仍立即触发重算。
 - **账号关联路由与 `codebuddy-cli` 动态模型目录**：可选 `plugins/ao-bridge` 支持双边校验的账号关联管理（`ao-pool.py accounts link/unlink`），允许未配对默认账号透传匿名单号真实读数（不伪称已配对）；HUD 在单号自动路由场景隐藏原始 `aoa_*` 哈希标签（保留别名、组织、严格绑定与多号区分）；`GET /v1/pools` 在后台异步拉取动态模型目录，其中 `codebuddy-cli` 从本机 CLI 自动发现（超时 `8s`，成功缓存 TTL `300s`）。
 
 ---
 
 ## 可扩展工具箱与 AI 原生工作流
-
-<p align="center">
-<picture>
-  <img src="docs/assets/toolbox-showcase.png" width="360" alt="工具箱内的验证码、WorkBuddy 连接、采集设置和自定义工具示例">
-</picture>
-</p>
 
 - `native` 内置 **2FA 验证码**（与 macOS 钥匙串安全互通，支持二维码/密钥导入）、**WorkBuddy 账号连接** 和 **采集设置**。
 - `web_url` 可嵌入网页，支持本地服务健康探测（`healthUrl`）与自动拉起（`startCmd`）。
@@ -278,7 +281,7 @@ flowchart TB
 
 | 模块 | 说明 | 文档入口 |
 |---|---|---|
-| **AO 路由插件** | 可选三角色模型池与升降档预览（默认不启用） | [plugins/ao-bridge/README.md](plugins/ao-bridge/README.md) |
+| **AO 路由插件** | 可选四角色模型池与升降档预览（默认不启用） | [plugins/ao-bridge/README.md](plugins/ao-bridge/README.md) |
 | **MCP 服务** | 零依赖 Python stdlib JSON-RPC 2.0 服务与 8 工具规范 | [mcp/README.md](mcp/README.md) |
 | **Agent Skill & 工具开发** | `CommandCardPayload` 协议、`window.AIHUD` 与脚本模板 | [SKILL.md](skills/mac-ai-quota-widget/SKILL.md) · [tool-development.md](skills/mac-ai-quota-widget/references/tool-development.md) |
 | **贡献与 PR 指南** | 新增 Provider 卡片、独立可选插件或工具箱模板 | [CONTRIBUTING.md](CONTRIBUTING.md) · [docs/README.md](docs/README.md) |
@@ -297,6 +300,7 @@ flowchart TB
 ### 终端仪表盘 (`ai-quota-tui`)
 - `ai-quota-tui`：启动实时交互面板（`--once` 输出单帧退出、`--compact` 紧凑视图）
 - `r`：重载本地快照 &nbsp;|&nbsp; `R`：触发全渠道并发探测 &nbsp;|&nbsp; `p`：暂停/恢复自动刷新
+- `,` / `.` 切换展示账号，`s` 后按 `g` 切换语言，`/` 轮换角色池。
 - `s`：打开 / 关闭「采集设置」面板（`↑`/`↓` 或 `j`/`k` 选行，`-`/`+` 或 `[`/`]` 调整，`l`/`空格` 循环切换服务商的采集通道，`r`/`0` 恢复默认，`s`/`Esc` 返回）
 - `v`：切换完整/紧凑模式 &nbsp;|&nbsp; `Tab` / `[` / `]`：切换底部扩展面板或角色池（仅可选插件运行时生效） &nbsp;|&nbsp; `q` / `Esc`：退出
 
@@ -307,13 +311,6 @@ flowchart TB
 采集通道及间隔（`polling_lanes`）、服务商的通道分配（`provider_lanes`）、超时与重试集中在一个可热加载的配置文件里；守护进程在快照 `provider_registry` 中动态同步所有已注册插件并在轮询间隙重读配置，**修改采集参数无需重启 LaunchAgent**。
 
 ### 自定义采集通道
-
-<p align="center">
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/settings-reassign-dark.png">
-  <img src="docs/assets/settings-reassign-light.png" width="360" alt="采集设置界面展示新增的每小时 60 分钟通道、将 Kimi 分配至该通道，以及删除慢通道时的改派确认栏">
-</picture>
-</p>
 
 - **默认值与范围**。默认提供 `fast`（快通道，300s / 5 分钟）与 `slow`（慢通道，600s / 10 分钟）；Antigravity 默认归属慢通道（超时 75s、重试 1 次），Codex 默认归属快通道（超时 30s、重试 1 次），百炼默认归属快通道（超时 30s、不重试），其余内置服务商归属快通道（超时 15s、不重试）。所有通道间隔均支持 **1–120 分钟（60–7200 秒）**，服务商超时 **5–180 秒**，重试 **0–3 次**。浮窗手动刷新截止时间按当前生效配置动态计算（`90s–360s`）。
 - **在浮窗中增删改与改派**。打开 **采集设置**，点 **+ 新增通道** 创建自定义通道；点铅笔图标改名（1–24 个可打印字符）或选择预设（`1`、`5`、`10`、`20`、`60` 分钟），用 `−` / `+` 调整分钟数。删除未占用的通道会立即移除；删除仍有服务商占用的通道时，会展开行内 **改派至** 下拉栏，选定目标通道后点 **确认删除**（至少保留一条通道）。

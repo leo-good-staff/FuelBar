@@ -34,7 +34,7 @@ final class ToolboxModel: ObservableObject {
             tools = try store.load()
             loadError = nil
         } catch {
-            loadError = (error as? LocalizedError)?.errorDescription ?? "无法读取工具箱配置文件。"
+            loadError = (error as? LocalizedError)?.errorDescription ?? L10n.tr("无法读取工具箱配置文件。")
         }
     }
 
@@ -43,13 +43,13 @@ final class ToolboxModel: ObservableObject {
     }
 
     var customSectionTitle: String {
-        guard showingForm else { return "自定义工具" }
-        return editingID == nil ? "添加工具" : "编辑工具"
+        guard showingForm else { return L10n.tr("自定义工具") }
+        return editingID == nil ? L10n.tr("添加工具") : L10n.tr("编辑工具")
     }
 
     var formHint: String? {
         guard showingForm, !tools.isEmpty else { return nil }
-        return "已有 \(tools.count) 个自定义工具，点「取消」或右上角 × 返回列表"
+        return L10n.fmt("已有 {0} 个自定义工具，点「取消」或右上角 × 返回列表", String(tools.count))
     }
 
     func beginAdd() {
@@ -100,7 +100,7 @@ final class ToolboxModel: ObservableObject {
     @discardableResult
     func saveForm() -> Bool {
         if loadError != nil {
-            formError = "配置文件格式损坏，请先修复后再保存。"
+            formError = L10n.tr("配置文件格式损坏，请先修复后再保存。")
             return false
         }
         do {
@@ -126,7 +126,7 @@ final class ToolboxModel: ObservableObject {
                 item.cwd = cwd.isEmpty ? nil : cwd
                 if !timeout.isEmpty {
                     guard let value = Double(timeout), (1...60).contains(value) else {
-                        throw ToolboxValidationError.invalid("超时请填 1 到 60 秒。")
+                        throw ToolboxValidationError.invalid(L10n.tr("超时请填 1 到 60 秒。"))
                     }
                     item.timeoutSec = value
                 }
@@ -139,7 +139,7 @@ final class ToolboxModel: ObservableObject {
             cancelForm()
             return true
         } catch {
-            formError = (error as? LocalizedError)?.errorDescription ?? "保存失败，请检查输入。"
+            formError = (error as? LocalizedError)?.errorDescription ?? L10n.tr("保存失败，请检查输入。")
             return false
         }
     }
@@ -152,7 +152,7 @@ final class ToolboxModel: ObservableObject {
             }
             loadError = nil
         } catch {
-            loadError = (error as? LocalizedError)?.errorDescription ?? "删除失败。"
+            loadError = (error as? LocalizedError)?.errorDescription ?? L10n.tr("删除失败。")
         }
     }
 
@@ -172,7 +172,7 @@ final class ToolboxModel: ObservableObject {
             loadError = nil
             return current
         } catch {
-            loadError = (error as? LocalizedError)?.errorDescription ?? "更新窗口尺寸失败。"
+            loadError = (error as? LocalizedError)?.errorDescription ?? L10n.tr("更新窗口尺寸失败。")
             return nil
         }
     }
@@ -266,25 +266,25 @@ struct ToolboxView: View {
             }
         }
         .onAppear { model.reload() }
-        .alert("删除工具？", isPresented: Binding(
+        .alert(L10n.tr("删除工具？"), isPresented: Binding(
             get: { pendingDeletion != nil },
             set: { if !$0 { pendingDeletion = nil } }
         ), presenting: pendingDeletion) { item in
-            Button("取消", role: .cancel) {}
-            Button("删除", role: .destructive) { model.delete(id: item.id) }
+            Button(L10n.tr("取消"), role: .cancel) {}
+            Button(L10n.tr("删除"), role: .destructive) { model.delete(id: item.id) }
         } message: { item in
-            Text("将从工具箱移除“\(item.name)”，此操作仅删除快捷入口，不影响目标服务。")
+            Text(L10n.fmt("将从工具箱移除“{0}”，此操作仅删除快捷入口，不影响目标服务。", item.name))
         }
     }
 
     private var header: some View {
         HStack(spacing: 10) {
             Button(action: onBack) {
-                Label("返回", systemImage: "chevron.left")
+                Label(L10n.tr("返回"), systemImage: "chevron.left")
                     .foregroundStyle(.secondary)
                     .font(.system(size: 11))
             }
-            Text("工具箱").font(.system(size: 13, weight: .semibold))
+            Text(L10n.tr("工具箱")).font(.system(size: 13, weight: .semibold))
             Spacer()
             Button {
                 if model.showingForm {
@@ -297,7 +297,7 @@ struct ToolboxView: View {
                     .frame(width: 20, height: 20)
                     .contentShape(Rectangle())
             }
-            .help(model.showingForm ? "取消" : "添加工具")
+            .help(model.showingForm ? L10n.tr("取消") : L10n.tr("添加工具"))
             Button {
                 model.openConfigFile()
             } label: {
@@ -305,21 +305,21 @@ struct ToolboxView: View {
                     .frame(width: 20, height: 20)
                     .contentShape(Rectangle())
             }
-            .help("打开 toolbox.json")
+            .help(L10n.tr("打开 toolbox.json"))
         }
         .buttonStyle(.plain)
     }
 
     private var builtInSection: some View {
         VStack(alignment: .leading, spacing: 6) {
-            sectionTitle("内置工具")
-            builtInCard("2FA 验证码", "本地钥匙串 TOTP · 与 LocalTOTP 互通",
+            sectionTitle(L10n.tr("内置工具"))
+            builtInCard(L10n.tr("2FA 验证码"), L10n.tr("本地钥匙串 TOTP · 与 LocalTOTP 互通"),
                         symbol: "key.fill", action: onOpenTOTP)
-            builtInCard("WorkBuddy 账号连接", "内置网页登录 · 自动续期账单会话",
+            builtInCard(L10n.tr("WorkBuddy 账号连接"), L10n.tr("内置网页登录 · 自动续期账单会话"),
                         symbol: "person.crop.circle.fill", action: onConnectWorkBuddy)
-            builtInCard("账号管理", "按渠道查看、更新余量与编辑别名",
+            builtInCard(L10n.tr("账号管理"), L10n.tr("按渠道查看、更新余量与编辑别名"),
                         symbol: "person.2.fill", action: { showingAccounts = true })
-            builtInCard("采集设置", "刷新周期 · 渠道超时与重试 · 热生效",
+            builtInCard(L10n.tr("采集设置"), L10n.tr("刷新周期 · 渠道超时与重试 · 热生效"),
                         symbol: "slider.horizontal.3", action: onOpenDaemonSettings)
         }
     }
@@ -376,14 +376,14 @@ struct ToolboxView: View {
                         .foregroundStyle(.orange)
                         .fixedSize(horizontal: false, vertical: true)
                     HStack {
-                        Button("重试读取") { model.reload() }
-                        Button("打开 toolbox.json") { model.openConfigFile() }
+                        Button(L10n.tr("重试读取")) { model.reload() }
+                        Button(L10n.tr("打开 toolbox.json")) { model.openConfigFile() }
                     }
                 }
                 .padding(10)
                 .background(Color.orange.opacity(0.10), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
             } else if model.tools.isEmpty && !model.showingForm {
-                Text("点击右上角 + 添加本地或网页小工具")
+                Text(L10n.tr("点击右上角 + 添加本地或网页小工具"))
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
                     .frame(maxWidth: .infinity, alignment: .leading)
@@ -461,7 +461,7 @@ struct ToolboxView: View {
                         .frame(width: 22, height: 22)
                         .contentShape(Rectangle())
                 }
-                .help("编辑")
+                .help(L10n.tr("编辑"))
 
                 Button {
                     pendingDeletion = tool
@@ -472,7 +472,7 @@ struct ToolboxView: View {
                         .frame(width: 22, height: 22)
                         .contentShape(Rectangle())
                 }
-                .help("删除")
+                .help(L10n.tr("删除"))
             }
             .buttonStyle(.plain)
         }
@@ -483,29 +483,29 @@ struct ToolboxView: View {
 
     private var toolForm: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Picker("类型", selection: $model.formRuntime) {
+            Picker(L10n.tr("类型"), selection: $model.formRuntime) {
                 ForEach(ToolRuntimeKind.allCases, id: \.self) { kind in Text(kind.label).tag(kind) }
             }
             .labelsHidden().pickerStyle(.segmented)
             .onChange(of: model.formRuntime) { model.formError = nil }
-            TextField("工具名称", text: $model.formName)
+            TextField(L10n.tr("工具名称"), text: $model.formName)
             iconEditor
             switch model.formRuntime {
             case .webURL:
-                TextField("链接（HTTPS 或本机 / 局域网 HTTP）", text: $model.formURL)
-                Toggle("允许其他地址使用明文 HTTP", isOn: $model.allowHTTP)
-                DisclosureGroup("服务启动（可选）") {
+                TextField(L10n.tr("链接（HTTPS 或本机 / 局域网 HTTP）"), text: $model.formURL)
+                Toggle(L10n.tr("允许其他地址使用明文 HTTP"), isOn: $model.allowHTTP)
+                DisclosureGroup(L10n.tr("服务启动（可选）")) {
                     VStack(alignment: .leading, spacing: 6) {
-                        TextField("健康检查 URL（默认检查工具链接）", text: $model.healthURL)
-                        TextField("启动命令和参数", text: $model.launch, axis: .vertical).lineLimit(1...3)
-                        Toggle("打开时自动拉起", isOn: $model.autoStart).disabled(model.launch.isEmpty)
+                        TextField(L10n.tr("健康检查 URL（默认检查工具链接）"), text: $model.healthURL)
+                        TextField(L10n.tr("启动命令和参数"), text: $model.launch, axis: .vertical).lineLimit(1...3)
+                        Toggle(L10n.tr("打开时自动拉起"), isOn: $model.autoStart).disabled(model.launch.isEmpty)
                         argumentHint
                     }
                 }
             case .webBundle:
                 HStack {
-                    TextField("本地目录或 HTML 文件路径", text: $model.bundlePath)
-                    Button("选择…") {
+                    TextField(L10n.tr("本地目录或 HTML 文件路径"), text: $model.bundlePath)
+                    Button(L10n.tr("选择…")) {
                         let panel = NSOpenPanel()
                         panel.canChooseFiles = true
                         panel.canChooseDirectories = true
@@ -516,15 +516,15 @@ struct ToolboxView: View {
                         }
                     }
                 }
-                TextField("目录入口（默认 index.html）", text: $model.entry)
-                Text("仅选择可信页面。单文件页面可读取所在目录的资源。").font(.caption).foregroundStyle(.secondary)
+                TextField(L10n.tr("目录入口（默认 index.html）"), text: $model.entry)
+                Text(L10n.tr("仅选择可信页面。单文件页面可读取所在目录的资源。")).font(.caption).foregroundStyle(.secondary)
             case .command:
-                TextField("执行命令和参数", text: $model.command, axis: .vertical).lineLimit(1...4)
+                TextField(L10n.tr("执行命令和参数"), text: $model.command, axis: .vertical).lineLimit(1...4)
                 argumentHint
-                TextField("工作目录（可选）", text: $model.cwd)
-                TextField("超时秒数（1–60，默认 10）", text: $model.timeout)
+                TextField(L10n.tr("工作目录（可选）"), text: $model.cwd)
+                TextField(L10n.tr("超时秒数（1–60，默认 10）"), text: $model.timeout)
             }
-            Picker("窗口尺寸", selection: $model.formSize) {
+            Picker(L10n.tr("窗口尺寸"), selection: $model.formSize) {
                 ForEach(WebToolSize.allCases, id: \.self) { size in
                     Text(size.pickerLabel).tag(size)
                 }
@@ -539,8 +539,8 @@ struct ToolboxView: View {
             }
             HStack {
                 Spacer()
-                Button("取消") { model.cancelForm() }
-                Button("保存") { _ = model.saveForm() }
+                Button(L10n.tr("取消")) { model.cancelForm() }
+                Button(L10n.tr("保存")) { _ = model.saveForm() }
                     .buttonStyle(.borderedProminent)
             }
         }
@@ -552,16 +552,16 @@ struct ToolboxView: View {
     private var iconEditor: some View {
         let current = ToolIconResolver.normalize(model.formIcon)
         return VStack(alignment: .leading, spacing: 5) {
-            sectionTitle("图标（可选）")
+            sectionTitle(L10n.tr("图标（可选）"))
             HStack(spacing: 5) {
                 ToolIconView(icon: current, runtime: model.formRuntime, size: 16)
                     .foregroundStyle(HUDPalette.refreshAccent)
-                TextField("SF Symbol（如 iphone）、Emoji 或图片路径", text: $model.formIcon)
+                TextField(L10n.tr("SF Symbol（如 iphone）、Emoji 或图片路径"), text: $model.formIcon)
                     .font(.system(size: 10))
                     .onChange(of: model.formIcon) { model.formError = nil }
                 Group {
-                    Button("选图…", action: chooseIcon)
-                    Button("重置") { model.formIcon = "" }.disabled(model.formIcon.isEmpty)
+                    Button(L10n.tr("选图…"), action: chooseIcon)
+                    Button(L10n.tr("重置")) { model.formIcon = "" }.disabled(model.formIcon.isEmpty)
                 }
                 .buttonStyle(.plain)
                 .font(.system(size: 11))
@@ -603,7 +603,7 @@ struct ToolboxView: View {
     }
 
     private var argumentHint: some View {
-        Text("仅运行可信命令。空格或换行分隔参数，含空格的路径请加引号。")
+        Text(L10n.tr("仅运行可信命令。空格或换行分隔参数，含空格的路径请加引号。"))
             .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
     }
 
@@ -634,7 +634,7 @@ struct ToolShell: View {
                     WebToolView(tool: tool, controller: controller, refresh: refresh, onBack: onBack, onResize: onResize)
                 }
             } else {
-                Text("找不到该工具，请返回工具箱。").frame(maxHeight: .infinity)
+                Text(L10n.tr("找不到该工具，请返回工具箱。")).frame(maxHeight: .infinity)
             }
         }
         .frame(width: windowSize.width, height: windowSize.height)
@@ -654,7 +654,7 @@ struct ToolShell: View {
     private var header: some View {
         HStack(spacing: 8) {
             Button(action: onBack) {
-                Label("返回", systemImage: "chevron.left")
+                Label(L10n.tr("返回"), systemImage: "chevron.left")
                     .foregroundStyle(.secondary)
                     .font(.system(size: 11))
             }
@@ -663,7 +663,7 @@ struct ToolShell: View {
             if let tool {
                 ToolIconView(icon: tool.icon, runtime: tool.runtime)
             }
-            Text(tool?.name ?? "工具")
+            Text(tool?.name ?? L10n.tr("工具"))
                 .font(.system(size: 13, weight: .semibold))
                 .lineLimit(1)
                 .truncationMode(.tail)
@@ -685,7 +685,8 @@ struct ToolShell: View {
                     .contentShape(Capsule())
                 }
                 .buttonStyle(.plain)
-                .help("切换窗口尺寸（当前 \(tool.size.label) \(Int(tool.size.width))×\(Int(tool.size.height))）")
+                .help(L10n.fmt("切换窗口尺寸（当前 {0} {1}×{2}）", tool.size.label,
+                               String(Int(tool.size.width)), String(Int(tool.size.height))))
 
                 Button {
                     refresh += 1
@@ -697,14 +698,14 @@ struct ToolShell: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .help("刷新")
+                .help(L10n.tr("刷新"))
 
                 if tool.runtime == .webURL {
                     Button { controller.openInBrowser(tool) } label: {
                         Image(systemName: "arrow.up.forward.app").frame(width: 20, height: 20)
                     }
                     .buttonStyle(.plain)
-                    .help("在默认浏览器打开")
+                    .help(L10n.tr("在默认浏览器打开"))
                 }
             }
         }

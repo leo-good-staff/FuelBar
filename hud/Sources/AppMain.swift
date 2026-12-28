@@ -18,6 +18,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var panel: NSPanel!
     private var hostingView: DraggableHostingView<HUDRootView>!
     private var statusItem: NSStatusItem?
+    private let prefs = MainActor.assumeIsolated { UIPreferencesStore() }
     private let loader = DataLoader()
     private let state = HUDState()
     private let toolboxModel = ToolboxModel()
@@ -41,6 +42,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(.accessory)
 
         installEditMenu()
+        loader.observePreferences(prefs)
+        prefs.$revision.dropFirst().sink { [weak self] _ in
+            self?.installEditMenu()
+        }.store(in: &cancellables)
+        NotificationCenter.default.publisher(for: NSMenu.didBeginTrackingNotification)
+            .sink { [weak self] _ in self?.prefs.checkForChanges() }
+            .store(in: &cancellables)
         state.onRefresh = { [weak self] in self?.loader.refreshNow() }
         state.onToggleAutoRefresh = { [weak self] in
             guard let self else { return }
@@ -108,7 +116,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             state: state,
             toolboxModel: toolboxModel,
             totpModel: totpModel,
-            daemonSettingsModel: daemonSettingsModel
+            daemonSettingsModel: daemonSettingsModel,
+            prefs: prefs
         )
         let hostingView = DraggableHostingView(rootView: rootView)
         self.hostingView = hostingView
@@ -199,6 +208,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    func applicationDidBecomeActive(_ notification: Notification) {
+        prefs.checkForChanges()
+    }
+
+    @MainActor func windowDidBecomeKey(_ notification: Notification) {
+        prefs.checkForChanges()
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         state.leaveOverview()
         loader.stop()
@@ -261,18 +278,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let main = NSMenu()
         let appMenu = NSMenu(title: "AIQuotaHUD")
         main.addItem(withTitle: appMenu.title, action: nil, keyEquivalent: "").submenu = appMenu
-        let edit = NSMenu(title: "编辑")
+        let edit = NSMenu(title: L10n.tr("编辑"))
         main.addItem(withTitle: edit.title, action: nil, keyEquivalent: "").submenu = edit
-        edit.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
+        edit.addItem(withTitle: L10n.tr("撤销"), action: Selector(("undo:")), keyEquivalent: "z")
         edit.addItem(.separator())
-        edit.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
-        edit.addItem(withTitle: "复制", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
-        edit.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
-        edit.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        edit.addItem(withTitle: L10n.tr("剪切"), action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        edit.addItem(withTitle: L10n.tr("复制"), action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        edit.addItem(withTitle: L10n.tr("粘贴"), action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        edit.addItem(withTitle: L10n.tr("全选"), action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
         NSApp.mainMenu = main
     }
 
-    private func setupStatusItem() {
+    @MainActor private func setupStatusItem() {
         let d = UserDefaults.standard
         if d.object(forKey: Self.preferredPosKey) == nil {
             if let legacy = d.object(forKey: Self.legacyPreferredPosKey) {
@@ -294,8 +311,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let status = Publishers.CombineLatest4(loader.$manualRefreshing, loader.$autoRefreshEnabled,
                                                loader.$aoAvailable.combineLatest(loader.$aoOnline).map { !$0 || $1 }, minimum)
         let progress = loader.$refreshDone.combineLatest(loader.$refreshTotal)
-        status.combineLatest(progress)
-            .map { status, progress in
+        status.combineLatest(progress, prefs.$revision)
+            .map { status, progress, _ in
                 StatusIconChoice(manualRefreshing: status.0, autoRefreshEnabled: status.1,
                                  aoOnline: status.2, minRemaining: status.3,
                                  refreshDone: progress.0, refreshTotal: progress.1)
@@ -314,7 +331,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             .store(in: &cancellables)
     }
 
-    @objc private func handleStatusItemClick(_ button: NSStatusBarButton) {
+    @MainActor @objc private func handleStatusItemClick(_ button: NSStatusBarButton) {
         let event = NSApp.currentEvent
         if event?.type == .rightMouseUp || event?.modifierFlags.contains(.control) == true {
             guard let statusItem else { return }
@@ -326,7 +343,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func makeStatusMenu() -> NSMenu {
+    @MainActor private func makeStatusMenu() -> NSMenu {
+        prefs.checkForChanges()
         let choice = StatusIconChoice(manualRefreshing: loader.manualRefreshing,
                                      autoRefreshEnabled: loader.autoRefreshEnabled,
                                      aoOnline: !loader.aoAvailable || loader.aoOnline,
@@ -347,29 +365,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             menu.addItem(item)
         }
 
-        add(panel.isVisible ? "隐藏余量窗口" : "显示余量窗口") { [weak self] in self?.toggleWindowVisibility() }
-        add(state.pinnedToDesktop ? "始终置顶" : "贴到桌面层", action: state.onTogglePin)
-        add(state.collapsed ? "展开卡片" : "折叠为胶囊", action: state.onToggleCollapse)
+        add(panel.isVisible ? L10n.tr("隐藏余量窗口") : L10n.tr("显示余量窗口")) { [weak self] in self?.toggleWindowVisibility() }
+        add(state.pinnedToDesktop ? L10n.tr("始终置顶") : L10n.tr("贴到桌面层"), action: state.onTogglePin)
+        add(state.collapsed ? L10n.tr("展开卡片") : L10n.tr("折叠为胶囊"), action: state.onToggleCollapse)
         menu.addItem(.separator())
         add(choice.refreshTitle, enabled: !loader.manualRefreshing, action: state.onRefresh)
-        add(loader.autoRefreshEnabled ? "暂停自动刷新" : "开启自动刷新",
+        add(loader.autoRefreshEnabled ? L10n.tr("暂停自动刷新") : L10n.tr("开启自动刷新"),
             enabled: !loader.togglingAutoRefresh, action: state.onToggleAutoRefresh)
-        add("在终端打开 TUI", action: state.onOpenTUI)
-        add("工具箱", action: state.onOpenToolbox)
-        add("2FA 验证码", action: state.onOpenTOTP)
-        add("采集设置…", action: state.onOpenDaemonSettings)
+        add(L10n.tr("在终端打开 TUI"), action: state.onOpenTUI)
+        add(L10n.tr("工具箱"), action: state.onOpenToolbox)
+        add(L10n.tr("2FA 验证码"), action: state.onOpenTOTP)
+        add(L10n.tr("采集设置…"), action: state.onOpenDaemonSettings)
+        let languages = NSMenu(title: L10n.tr("语言 / Language"))
+        languages.autoenablesItems = false
+        let options = [(code: "system", displayName: L10n.tr("跟随系统"))] + prefs.catalog.availableLanguages
+        for option in options {
+            let item = languages.addItem(withTitle: option.displayName, action: #selector(runStatusMenuAction(_:)),
+                                         keyEquivalent: "")
+            item.target = self
+            item.state = prefs.selection.caseInsensitiveCompare(option.code) == .orderedSame ? .on : .off
+            item.representedObject = { [weak self] in
+                guard let self else { return }
+                self.state.selectLanguage(option.code, prefs: self.prefs)
+                if self.state.languageError != nil && !self.panel.isVisible { self.snapBelowStatusItem() }
+            } as () -> Void
+        }
+        menu.addItem(withTitle: languages.title, action: nil, keyEquivalent: "").submenu = languages
         menu.addItem(.separator())
-        add("贴靠菜单栏下方", action: state.onSnapToMenuBar)
-        add("重置到左上角", action: state.onResetPosition)
-        add("连接 WorkBuddy", action: state.onConnectWorkBuddy)
-        add(HUDRestartTarget.daemon.title, enabled: !state.restartsInProgress.contains(.daemon),
+        add(L10n.tr("贴靠菜单栏下方"), action: state.onSnapToMenuBar)
+        add(L10n.tr("重置到左上角"), action: state.onResetPosition)
+        add(L10n.tr("连接 WorkBuddy"), action: state.onConnectWorkBuddy)
+        add(L10n.tr(HUDRestartTarget.daemon.title), enabled: !state.restartsInProgress.contains(.daemon),
             action: state.onRestartDaemon)
         if loader.aoAvailable {
-            add(HUDRestartTarget.bridge.title, enabled: !state.restartsInProgress.contains(.bridge),
+            add(L10n.tr(HUDRestartTarget.bridge.title), enabled: !state.restartsInProgress.contains(.bridge),
                 action: state.onRestartBridge)
         }
         menu.addItem(.separator())
-        add("退出 AIQuotaHUD", action: state.onQuit)
+        add(L10n.tr("退出 AIQuotaHUD"), action: state.onQuit)
         return menu
     }
 

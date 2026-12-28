@@ -80,8 +80,58 @@ struct AccountTests {
          "runtime_lock_basis":"observable_only","runtime_lock_verified":false,"buckets":{}}]}}
     """#
 
+    static func coreTranslations() throws {
+        let catalog = LocaleCatalog()
+        let cancelled = AccountOperationError.from(code: "login_cancelled", isAdd: true)
+        let layout = OverviewSession(defaults: UserDefaults(suiteName: UUID().uuidString)!)
+        layout.begin()
+        layout.startNaming(nil)
+        let token = layout.naming!.id
+        layout.updateName("未分组", token: token)
+        layout.submitName(token)
+        precondition(cancelled.localizedDescription == "已取消登录" && layout.notice == "「未分组」是保留名称")
+        L10n.install(catalog.snapshot(for: "en"))
+        defer { L10n.install(catalog.snapshot(for: "zh-Hans")) }
+        precondition(cancelled.localizedDescription == L10n.tr("已取消登录") &&
+                     layout.notice == "“Ungrouped” is reserved", "active errors should change language too")
+        let help = "仅切换小窗与首页展示哪个账号的余量，不改变 CLI 默认登录账号"
+        let source = try String(contentsOfFile: "Sources/AccountManagerView.swift", encoding: .utf8)
+        precondition(source.contains(#"selected ? L10n.tr("当前显示") : L10n.tr("设为显示")"#))
+        precondition(source.contains(".help(L10n.tr(\"\(help)\"))"))
+        precondition(L10n.tr("当前显示") == "Showing" && L10n.tr("设为显示") == "Show in HUD")
+        precondition(L10n.tr(help) == "Only changes which account's quota the HUD shows. The CLI default login is unchanged.")
+
+        let files = ["AppMain", "DataLoader", "HUDView", "Models", "CapsuleRings", "CapsuleHover",
+                     "OverviewCards", "OverviewLayout", "OverviewStore", "OverviewSession", "OverviewEditor",
+                     "AccountManagerView", "AccountViewStore"]
+        let data = try Data(contentsOf: LocaleCatalog.defaultBuiltin.appendingPathComponent("en.d/core.json"))
+        let core = try JSONSerialization.jsonObject(with: data) as! [String: Any]
+        let messages = core["messages"] as! [String: String]
+        let regex = try NSRegularExpression(pattern: #"\bL10n\.(?:tr|fmt)\s*\(\s*("(?:[^"\\]|\\.)*")"#)
+        // Stored alert and error keys are translated at display time. Include them as well.
+        let chinese = try NSRegularExpression(pattern: #""([^"\\\n]*[一-龥][^"\\\n]*)""#)
+        let wireLabels = ["月", "周", "日", "余", "免保护"]
+        var keys = Set<String>()
+        for file in files {
+            let text = try String(contentsOfFile: "Sources/\(file).swift", encoding: .utf8)
+            let code = text.components(separatedBy: "\n").map { $0.components(separatedBy: "//")[0] }.joined(separator: "\n")
+            for match in chinese.matches(in: code, range: NSRange(code.startIndex..., in: code)) {
+                let key = String(code[Range(match.range(at: 1), in: code)!])
+                if !wireLabels.contains(key) { keys.insert(key) }
+            }
+            for match in regex.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
+                let literal = Range(match.range(at: 1), in: text)!
+                let key = try JSONDecoder().decode(String.self, from: Data(text[literal].utf8))
+                keys.insert(key)
+            }
+        }
+        for key in keys { precondition(messages[key]?.isEmpty == false, "core.json missing \(key)") }
+        print("Core localization: \(keys.count) keys covered across \(files.count) files")
+    }
+
     static func main() async throws {
         NSApplication.shared.setActivationPolicy(.prohibited)
+        try coreTranslations()
         candidateAccountLabelRegressions()
         try routingReadableAccountLabelRegressions()
         try overviewLabels()
@@ -97,6 +147,7 @@ struct AccountTests {
         try Data(#"{"version":1,"account_key":"acc_b","updated_at":"2026-12-20T11:00:00Z"}"#.utf8).write(to: file)
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [AccountFixture.self]
+        try await languageDuringLogin(in: dir.appendingPathComponent("language"), session: URLSession(configuration: config))
         try await directoryUpdates(in: dir.appendingPathComponent("updates"), session: URLSession(configuration: config))
         try await routingPrewarmRegressions(in: dir.appendingPathComponent("routing-prewarm"),
                                             session: URLSession(configuration: config))
@@ -361,6 +412,134 @@ struct AccountTests {
             print("FAIL account menu labels", labels)
             exit(1)
         }
+    }
+
+    static func languageDuringLogin(in dir: URL, session: URLSession) async throws {
+        let files = FileManager.default
+        try files.createDirectory(at: dir, withIntermediateDirectories: true)
+        let tool = dir.appendingPathComponent("accounts")
+        let snapshot = dir.appendingPathComponent("quota-snapshot.json")
+        let started = dir.appendingPathComponent("started")
+        let cancelled = dir.appendingPathComponent("cancelled")
+        let script = #"""
+        #!/bin/sh
+        cd "$(dirname "$0")"
+        case "$1 $2" in
+          "accounts list")
+            echo '{"provider_id":"codex","quota_scope":"multi_isolated","manage_mode":"local_registry","isolation_verified":true,"supports_add_remove":true,"accounts":[{"account_key":"acc_a","is_default":true},{"account_key":"acc_b"}]}' ;;
+          "accounts login")
+            trap 'touch cancelled; exit 2' TERM
+            touch started
+            for i in $(seq 1 200); do sleep 0.05; done
+            exit 2 ;;
+          *) exit 2 ;;
+        esac
+        """#
+        try Data(script.utf8).write(to: tool)
+        try files.setAttributes([.posixPermissions: 0o700], ofItemAtPath: tool.path)
+        try Data(#"""
+        {"schema_version":2,"provider_registry":[{"id":"codex"}],"channels":[
+          {"id":"codex","detected":true,"account_key":"acc_a","accounts":[
+          {"account_key":"acc_a","is_default":true,"gauges":[{"period":"周","remaining_pct":74}]},
+          {"account_key":"acc_b","gauges":[{"period":"周","remaining_pct":26}]}]}]}
+        """#.utf8).write(to: snapshot)
+        let loader = DataLoader(quotaURL: snapshot, injectedSession: session, accountTool: tool.path)
+        let state = HUDState(defaults: UserDefaults(suiteName: UUID().uuidString)!)
+        state.collapsed = false
+        state.activePage = .toolbox
+        state.observeOverview(loader)
+        unsetenv("AI_QUOTA_LANG")
+        defer {
+            setenv("AI_QUOTA_LANG", "zh-Hans", 1)
+            L10n.install(LocaleCatalog().snapshot(for: "zh-Hans"))
+            loader.stop()
+        }
+        let prefs = UIPreferencesStore(home: dir, preferred: ["zh-Hans"])
+        loader.observePreferences(prefs)
+        let root = HUDRootView(loader: loader, state: state,
+            toolboxModel: ToolboxModel(store: ToolboxStore(fileURL: dir.appendingPathComponent("tools.json"))),
+            totpModel: TOTPModel(store: AccountStore()),
+            daemonSettingsModel: DaemonSettingsModel(
+                store: DaemonConfigStore(fileURL: dir.appendingPathComponent("daemon.json")), snapshotURL: nil),
+            prefs: prefs)
+        let host = NSHostingView(rootView: root.environment(\.accessibilityEnabled, true))
+        let panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
+                            backing: .buffered, defer: false)
+        panel.alphaValue = 0
+        panel.ignoresMouseEvents = true
+        panel.contentView = host
+        panel.setContentSize(host.fittingSize)
+        panel.orderFrontRegardless()
+        defer { loader.cancelBrowserLogin(); panel.orderOut(nil); panel.contentView = nil }
+        func settle() async throws {
+            try await Task.sleep(for: .milliseconds(120))
+            panel.setContentSize(host.fittingSize)
+            host.layoutSubtreeIfNeeded()
+            host.displayIfNeeded()
+        }
+        // SwiftUI scroll areas may omit lazy rows from accessibilityChildren.
+        // Hit-test the mounted controls by label, independent of row order and positioning.
+        func button(_ title: String) -> AnyObject? {
+            for y in stride(from: 4, to: Int(host.bounds.height), by: 6) {
+                for x in stride(from: 12, to: Int(host.bounds.width), by: 18) {
+                    let point = panel.convertPoint(toScreen: host.convert(NSPoint(x: x, y: y), to: nil))
+                    guard let node = host.accessibilityHitTest(point) as AnyObject?,
+                          node.accessibilityRole?() == .button,
+                          node.accessibilityLabel?()?.hasPrefix(title) == true else { continue }
+                    return node
+                }
+            }
+            return nil
+        }
+        func aliasField(_ view: NSView) -> NSTextField? {
+            if let field = view as? NSTextField, field.isEditable { return field }
+            return view.subviews.lazy.compactMap(aliasField).first
+        }
+        func press(_ title: String) async throws {
+            // Directory prewarming can finish before the lazy row appears or reload enables it.
+            for _ in 0..<20 {
+                if let control = button(title), control.isAccessibilityEnabled?() == true {
+                    precondition(control.accessibilityPerformPress?() == true, "could not press: \(title)")
+                    try await settle()
+                    return
+                }
+                try await settle()
+            }
+            preconditionFailure("button did not become available: \(title)")
+        }
+        loader.refresh()
+        try await settle()
+        try await press("账号管理")
+        try await press("+ 登录账号")
+        guard let input = aliasField(host) else { fatalError("missing alias field") }
+        input.stringValue = "Draft"
+        NotificationCenter.default.post(name: NSControl.textDidChangeNotification, object: input)
+        try await settle()
+        let revision = prefs.revision
+        state.selectLanguage("en", prefs: prefs)
+        try await settle()
+        precondition(prefs.revision > revision && loader.localeRevision == prefs.revision && state.activePage == .toolbox)
+        precondition(aliasField(host)?.stringValue == "Draft", "locale change discarded the draft")
+        precondition(button("Showing") != nil && button("Show in HUD") != nil)
+        precondition(button("Show in HUD")?.accessibilityHelp?() ==
+                     "Only changes which account's quota the HUD shows. The CLI default login is unchanged.")
+        try await press("Sign In via Browser")
+        for _ in 0..<20 where !files.fileExists(atPath: started.path) { try await settle() }
+        precondition(files.fileExists(atPath: started.path) && button("Cancel Sign-In") != nil)
+        try prefs.select("zh-Hans")
+        try await settle()
+        precondition(button("取消登录") != nil && !files.fileExists(atPath: cancelled.path))
+        try await press("取消登录")
+        for _ in 0..<20 where !files.fileExists(atPath: cancelled.path) { try await settle() }
+        precondition(files.fileExists(atPath: cancelled.path), "explicit cancel still terminates the login")
+        let failed = HUDState(defaults: UserDefaults(suiteName: UUID().uuidString)!)
+        try prefs.select("en")
+        let beforeFailure = prefs.revision
+        try Data("{".utf8).write(to: dir.appendingPathComponent("ui-preferences.json"))
+        failed.selectLanguage("zh-Hans", prefs: prefs)
+        precondition(failed.languageError == "Cannot parse ui-preferences.json. Fix or remove it and try again.")
+        precondition(prefs.selection == "en" && prefs.revision == beforeFailure)
+        print("Mounted toolbox preserved the draft and browser login during language changes")
     }
 
     static func accountPresentation(in dir: URL, session: URLSession) async throws {
@@ -725,11 +904,12 @@ struct AccountTests {
         check(empty.minRemaining == nil && empty.accountIssue != nil, "empty membership is not anonymous")
         let source = try String(contentsOfFile: "Sources/AccountManagerView.swift", encoding: .utf8)
         check(!source.contains("Orchestrator") && !source.contains("桌面托管"), "no desktop management requirement")
-        for text in ["切看不改变登录", "支持多账号隔离", "当前仅支持单账号", "本机默认单号", "当前单号",
+        for text in ["正在查看", "切看", "切看不改变登录", "支持多账号隔离", "当前仅支持单账号", "本机默认单号", "当前单号",
                      "当前使用中", "来源：", "Button(\"更新\")", "Button(\"重新读取\")", ".truncationMode(.middle)"] {
             check(!source.contains(text), "obsolete account presentation: \(text)")
         }
-        for text in ["隔离未证", "重新读取账号列表", "刷新余量", ".accessibilityLabel(\"更新\")", ".accessibilityLabel(\"重新读取\")"] {
+        for text in ["隔离未证", "重新读取账号列表", "刷新余量", "当前显示", "设为显示",
+                     #".accessibilityLabel(L10n.tr("更新"))"#, #".accessibilityLabel(L10n.tr("重新读取"))"#] {
             check(source.contains(text), "missing account presentation: \(text)")
         }
         return failures

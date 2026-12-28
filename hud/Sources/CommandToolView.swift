@@ -51,7 +51,7 @@ enum CommandRunner {
                 return URL(fileURLWithPath: String(dir)).appendingPathComponent(program)
             }
         guard let executable = candidates.first(where: { FileManager.default.isExecutableFile(atPath: $0.path) }) else {
-            throw ToolboxValidationError.invalid("找不到可执行程序，请检查路径和执行权限。")
+            throw ToolboxValidationError.invalid(L10n.tr("找不到可执行程序，请检查路径和执行权限。"))
         }
         job.executableURL = executable
         job.arguments = Array(argv.dropFirst())
@@ -93,14 +93,14 @@ enum CommandRunner {
         // Drain both pipes without waiting for EOF from a grandchild holding a descriptor.
         while true {
             try Task.checkCancellation()
-            if ContinuousClock.now >= deadline { throw ToolboxValidationError.invalid("命令执行超时，已停止。") }
+            if ContinuousClock.now >= deadline { throw ToolboxValidationError.invalid(L10n.tr("命令执行超时，已停止。")) }
             let ended = !job.isRunning
             var received = false
             for i in readers.indices {
                 let n = read(readers[i], &block, block.count)
                 if n > 0 {
                     guard buffers[0].count + buffers[1].count + n <= limit else {
-                        throw ToolboxValidationError.invalid("命令输出超过 256 KB，已停止。")
+                        throw ToolboxValidationError.invalid(L10n.tr("命令输出超过 256 KB，已停止。"))
                     }
                     buffers[i].append(contentsOf: block.prefix(n))
                     received = true
@@ -115,7 +115,7 @@ enum CommandRunner {
         }
         guard job.terminationStatus == 0 else {
             let summary = String(decoding: buffers[1].prefix(1024), as: UTF8.self)
-            throw ToolboxValidationError.invalid("命令执行失败（退出码 \(job.terminationStatus)）\n\(summary)")
+            throw ToolboxValidationError.invalid(L10n.fmt("命令执行失败（退出码 {0}）\n{1}", String(job.terminationStatus), summary))
         }
         return String(decoding: buffers[0], as: UTF8.self)
     }
@@ -139,7 +139,7 @@ struct CommandToolView: View {
                 if busy { ProgressView().controlSize(.small).frame(maxWidth: .infinity) }
                 if let error {
                     Text(error).foregroundStyle(.red).textSelection(.enabled)
-                    Button("重试") { reload() }
+                    Button(L10n.tr("重试")) { reload() }
                 } else if let card {
                     content(card)
                 }
@@ -160,10 +160,10 @@ struct CommandToolView: View {
         }
         .onChange(of: refresh) { reload() }
         .task(id: request) { await run() }
-        .alert("确认执行此操作？", isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } }),
+        .alert(L10n.tr("确认执行此操作？"), isPresented: Binding(get: { pending != nil }, set: { if !$0 { pending = nil } }),
                presenting: pending) { item in
-            Button("取消", role: .cancel) {}
-            Button("执行") { reload(item.cmd) }
+            Button(L10n.tr("取消"), role: .cancel) {}
+            Button(L10n.tr("执行")) { reload(item.cmd) }
         } message: { item in
             Text(item.label + "\n" + ToolArguments.display(item.cmd))
         }
@@ -199,7 +199,7 @@ struct CommandToolView: View {
                             Text(badge).font(.caption).padding(4).background(color(row.tone).opacity(0.12), in: Capsule())
                         }
                         if let value = row.copy {
-                            Button { copy(value) } label: { Image(systemName: "doc.on.doc") }.help("复制")
+                            Button { copy(value) } label: { Image(systemName: "doc.on.doc") }.help(L10n.tr("复制"))
                         }
                     }
                     if let value = row.progress { ProgressView(value: min(1, max(0, value))).tint(color(row.tone)) }
@@ -209,7 +209,7 @@ struct CommandToolView: View {
             .padding(12).background(.thinMaterial, in: RoundedRectangle(cornerRadius: 12))
         }
         if let text = card.text {
-            Text(verbatim: text.isEmpty ? "命令没有输出" : text)
+            Text(verbatim: text.isEmpty ? L10n.tr("命令没有输出") : text)
                 .font(.system(.body, design: .monospaced)).textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading).padding(10)
                 .background(.black.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
@@ -244,7 +244,7 @@ struct CommandToolView: View {
     private func copy(_ value: String) {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(value, forType: .string)
-        notify("已复制")
+        notify(L10n.tr("已复制"))
     }
 
     private func perform(_ item: CommandAction) {
@@ -253,7 +253,7 @@ struct CommandToolView: View {
         } else if let raw = item.openUrl {
             guard let valid = try? WebToolValidator.validateURL(raw, allowInsecureHTTP: true),
                   let url = URL(string: valid), NSWorkspace.shared.open(url) else {
-                notify("无法打开链接，仅支持 HTTP 或 HTTPS。")
+                notify(L10n.tr("无法打开链接，仅支持 HTTP 或 HTTPS。"))
                 return
             }
         } else if let cmd = item.cmd {
@@ -276,7 +276,7 @@ struct CommandToolView: View {
             do {
                 _ = try await CommandRunner.run(selected, cwd: tool.cwd, timeoutSec: tool.timeoutSec ?? 10)
                 guard !Task.isCancelled else { return }
-                notify("操作成功")
+                notify(L10n.tr("操作成功"))
             } catch {
                 guard !Task.isCancelled else { return }
                 notify(error.localizedDescription)

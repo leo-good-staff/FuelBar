@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "code": "it",
+  "display_name": "Italiano",
+  "match_prefixes": [
+    "zz",
+    "xx",
+    "xy"
+  ],
+  "fallback": "fr",
+  "messages": {
+    "覆盖": "Italian"
+  }
+}

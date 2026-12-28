@@ -267,6 +267,71 @@ struct ToolboxTests {
         check(smallResult.minX >= smallVF.minX + 8 && smallResult.maxX <= smallVF.maxX - 8,
               "respects non-zero secondary display origin")
 
+        do {
+            let catalog = LocaleCatalog()
+            defer { L10n.install(catalog.snapshot(for: "zh-Hans")) }
+            let toolbox = ToolboxModel()
+            toolbox.beginAdd()
+            toolbox.formName = "保存"
+            check(ToolIconResolver.presets.first?.title == "手机", "Chinese icon preset")
+            L10n.install(catalog.snapshot(for: "en"))
+            check(toolbox.customSectionTitle == "Add Tool" && toolbox.formName == "保存",
+                  "English form keeps the draft unchanged")
+            check(WebToolSize.compact.label == "Compact" && ToolRuntimeKind.command.label == "Command",
+                  "English size and runtime")
+            check(ToolIconResolver.presets.first?.title == "Phone", "icon presets update with the locale")
+            check(WorkBuddyLogin.prompt.contains("Sign in") && HUDRestartTarget.bridge.title == "Restart Background Bridge",
+                  "English login and restart prompts")
+            try checkSettingsTranslations()
+        } catch {
+            check(false, "settings translation scan: \(error)")
+        }
+
         print("TOOLBOX TESTS PASSED: \(passed)")
+    }
+
+    // This target doesn't link L10nTests. Check this shard in isolation, before merging catalogs.
+    static func checkSettingsTranslations() throws {
+        let names = ["DaemonSettingsView", "DaemonConfigStore", "PeriodColors", "ToolboxView",
+                     "ToolboxStore", "WebRuntime", "CommandToolView", "TOTPView", "QRImport",
+                     "AccountStore", "AOPoolEditorView", "WorkBuddyAuthView", "ServiceRestart"]
+        let url = LocaleCatalog.defaultBuiltin.appendingPathComponent("en.d/settings.json")
+        let entries = try JSONDecoder().decode(LocalePackMessages.self, from: Data(contentsOf: url)).messages
+        let calls = try NSRegularExpression(pattern: #"\bL10n\.(tr|fmt)\s*\(\s*("(?:[^"\\]|\\.)*")"#)
+        var keys = Set<String>()
+        var count = 0
+        for name in names {
+            let source = try String(contentsOfFile: "Sources/\(name).swift", encoding: .utf8)
+            let matches = calls.matches(in: source, range: NSRange(source.startIndex..., in: source))
+            for match in matches {
+                let literal = Range(match.range(at: 2), in: source)!
+                let key = try JSONDecoder().decode(String.self, from: Data(source[literal].utf8))
+                guard let text = entries[key], !text.isEmpty, let template = LocaleTemplate(key),
+                      LocaleTemplate(text)?.slots == template.slots else {
+                    fatalError("Missing or invalid settings translation in \(name): \(key)")
+                }
+                var depth = 0, arguments = 0
+                var quoted = false, escaped = false
+                for c in source[literal.upperBound...] {
+                    if escaped { escaped = false; continue }
+                    if quoted && c == "\\" { escaped = true; continue }
+                    if c == "\"" { quoted.toggle(); continue }
+                    if quoted { continue }
+                    if c == ")" && depth == 0 { break }
+                    if "([{".contains(c) { depth += 1 }
+                    if ")]}".contains(c) { depth -= 1 }
+                    if c == "," && depth == 0 { arguments += 1 }
+                }
+                precondition(template.slots == Set((0..<arguments).map(String.init)), "\(name): \(key) argument count")
+                keys.insert(key)
+                count += 1
+            }
+        }
+        precondition(!keys.isEmpty)
+        print("Settings translations: \(names.count) files, \(count) calls, \(keys.count) distinct keys, 100% covered")
+    }
+
+    private struct LocalePackMessages: Decodable {
+        let messages: [String: String]
     }
 }
