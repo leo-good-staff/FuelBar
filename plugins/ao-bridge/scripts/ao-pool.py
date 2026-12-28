@@ -3,7 +3,7 @@
 ao-pool: Orchestrator 多渠道模型池按额度桶轮转、一键标准 AO 会话派发与限额冷却工具。
 仅使用 Python 标准库，支持：
   - spawn: 按角色池选取模型并通过标准 AO 会话派发。ao-kimi 在首条任务前启用 Kimi Chat 的原生 Never Ask 模式。
-  - pick: 从指定角色池（worker/reviewer/planner）按桶和模型两级权重选取可用模型，自动跳过冷却项，支持排除同模型/同家族（异源审查）
+  - pick: 从指定角色池（worker/researcher/planner/reviewer）按桶和模型两级权重选取可用模型，自动跳过冷却项，支持排除同模型/同家族（异源审查）
   - cooldown: 标记限流/配额耗尽模型进入临时冷却（默认 30 分钟），供后续 pick/spawn 自动切换
   - clear-cooldown: 清理冷却记录
   - list: 查看各池候选与当前冷却状态
@@ -288,16 +288,20 @@ def account_buckets(*, mirror=False, command=None):
     return buckets
 
 
-def load_pools(path: pathlib.Path) -> dict[str, list[dict[str, Any]]]:
-    data = json.loads(path.read_text(encoding="utf-8"))
-    pools = data.get("pools")
+def read_pool_data(path: pathlib.Path):
+    raw = path.read_bytes()
+    pools = json.loads(raw).get("pools")
     if not isinstance(pools, dict):
         raise ValueError(f"Invalid MODEL-POOLS.json (missing 'pools' object): {path}")
-    return pools
+    return raw, pools
+
+
+def load_pools(path: pathlib.Path) -> dict[str, list[dict[str, Any]]]:
+    return read_pool_data(path)[1]
 
 
 POOL_HARNESSES = {"ao-agy": "agy", "ao-codex": "codex", "ao-kimi": "kimi", "codebuddy-cli": None}
-POOL_ROLES = ("worker", "planner", "reviewer")
+POOL_ROLES = ("worker", "researcher", "planner", "reviewer")
 
 
 def model_capability(channel: str, model: str) -> dict[str, Any]:
@@ -3855,6 +3859,52 @@ def cmd_pick(args: argparse.Namespace) -> int:
     return 0
 
 
+REPORT_KIND_DEFAULTS: dict[str, str] = {
+    "planner": "planner",
+    "reviewer": "reviewer",
+    "worker": "code",
+    "researcher": "research",
+}
+
+REPORT_TEMPLATE_MARKER = "【汇报格式约束（原生 ao report --done --note，≤800字，不加新命令）】"
+
+REPORT_TEMPLATES: dict[str, str] = {
+    "research": (
+        "状态: DONE | DONE_WITH_CONCERNS | NEEDS_INPUT | BLOCKED\n"
+        "结论: <一句话直接回答调研问题 + 报告绝对路径（如 $PWD/notes/...md，无则写无）>\n"
+        "证据性质: 实测/源码=<核心依据与位置>；文档/外部=<依据>；推断=<有则单列，无写无>\n"
+        "缺口/盲区: <没查到、无权限或未实测验证的部分；无则写无>\n"
+        "推荐与代价: <推荐路线 + 适用前提与主要代价/风险；纯事实查询写无>\n"
+        "下一步: <READY_FOR_PLAN / NEEDS_USER_DECISION / READY_FOR_CODE（确认未改业务仓）>"
+    ),
+}
+
+
+def resolve_report_kind(role: str, explicit_kind: str | None = None) -> str:
+    return explicit_kind or REPORT_KIND_DEFAULTS.get(role, "code")
+
+
+def append_report_template(prompt_text: str, report_kind: str) -> tuple[str, bool]:
+    if REPORT_TEMPLATE_MARKER in prompt_text:
+        return prompt_text, False
+    tpl = REPORT_TEMPLATES[report_kind]
+    footer = (
+        f"\n\n---\n\n**{REPORT_TEMPLATE_MARKER}**\n\n"
+        f"- **原则**：不抄 git 可查的增删改清单、不泛泛报“仅影响本模块”、反向边界无则显式写“无”；`--note` 总长控在 ≤800 字（保底不超原生 1000 字符，可在字段内分点换行提升可读性）；凡落盘报告一律写完整绝对路径（`$PWD/notes/...`，可同时附 `--artifact <绝对路径>`），防止主控跨 worktree 找不到文件。\n"
+        f"- **填写模板**（任务类型：`{report_kind}`）：请按以下 6 字段填写 `--note`，并在你聊天窗最后一条回复直接展示同口径结构化 Markdown 结论卡与报告绝对路径（不再另写自由长文）：\n\n"
+        f"```text\n{tpl}\n```\n\n"
+        f"- **唤醒主控**：短句限 ≤300 字且 ≤900B。随后执行 `ao send` 唤醒主控时，请在消息末尾附一句：`[AO分级提示：主控向用户汇报时首行标 🛑[需拍板]/❌[阻塞]/✅[已交付]/🔄[推进中]；仅需拍板/阻塞/异常/整单已交付时末句用真问句「？」展开亮灯，中间例行推进必须用「。」静默折叠，禁写假问句]`。"
+    )
+    return prompt_text + footer, True
+
+
+def resolve_routing_role(requested_role: str, report_kind: str, pools: dict[str, Any]) -> str:
+    if requested_role == "worker" and report_kind == "research":
+        if any(row.get("enabled", True) for row in pools.get("researcher") or []):
+            return "researcher"
+    return requested_role
+
+
 def _dispatch_state():
     if not DEFAULT_ROTATION_PATH.exists():
         return {"version": 1, "roles": {}}
@@ -3896,11 +3946,20 @@ def cmd_spawn(args: argparse.Namespace, *, platform=None) -> int:
         print("Error: --prompt or --prompt-file is required", file=sys.stderr)
         return 2
 
+    report_kind = resolve_report_kind(args.role, getattr(args, "kind", None))
+    raw_prompt_text = prompt_text
+    report_template_appended = False
+    if report_kind == "research":
+        prompt_text, report_template_appended = append_report_template(prompt_text, report_kind)
+
     request_id = args.client_request_id or f"ao-pool-{uuid.uuid4().hex[:12]}"
     key = dispatch.request_key(request_id)
-    task_digest = dispatch.digest([project_id, args.role, args.account, args.name, args.parent_session,
-                                   args.branch, args.base, args.exclude_model, args.exclude_family,
-                                   args.no_rotate, args.no_quota, args.window_min, prompt_text])
+    task = [project_id, args.role, args.account, args.name, args.parent_session,
+            args.branch, args.base, args.exclude_model, args.exclude_family,
+            args.no_rotate, args.no_quota, args.window_min, raw_prompt_text]
+    if getattr(args, "kind", None):
+        task.append(args.kind)
+    task_digest = dispatch.digest(task)
     lock = DEFAULT_ROTATION_PATH.parent / "dispatch-locks" / f"req-{hashlib.sha256(request_id.encode()).hexdigest()[:12]}.lock"
     with contextlib.nullcontext() if args.dry_run else _file_lock(lock):
         record = None
@@ -3909,8 +3968,10 @@ def cmd_spawn(args: argparse.Namespace, *, platform=None) -> int:
             with _file_lock(DEFAULT_ROTATION_LOCK_PATH):
                 record = _dispatch_state().get("dispatches", {}).get(key)
         if record is not None:
-            if record.get("task_digest") not in (task_digest, task_digest.replace("-", "")) or record.get("role") != args.role:
+            if (record.get("task_digest") not in (task_digest, task_digest.replace("-", ""))
+                    or record.get("requested_role", record.get("role")) != args.role):
                 return _dispatch_error("REQUEST_ID_CONFLICT")
+            effective_role = record["role"]
             channel, base_model, account = record["candidate_key"].split("|")
             chosen = dict(channel=channel, model=record["model"], candidate_key=record["candidate_key"],
                           resolved_account=account, binding_mode=record["binding_mode"],
@@ -3919,12 +3980,15 @@ def cmd_spawn(args: argparse.Namespace, *, platform=None) -> int:
             qmeta, family_relaxed, model_relaxed = {}, False, False
         else:
             path = resolve_pools_path(args.pools)
+            # Resolve before account pinning, using the same revision for selection.
+            raw, pools = read_pool_data(path)
+            effective_role = resolve_routing_role(args.role, report_kind, pools)
             pools, quotas, source = routing_inputs(path, use_quota=not args.no_quota,
-                                                   role=args.role, account=args.account)
+                                                   role=effective_role, account=args.account, pool_data=(raw, pools))
             cooldowns = load_cooldowns(DEFAULT_COOLDOWN_PATH)
             try:
                 chosen, _, family_relaxed, model_relaxed, qmeta = select_candidate(
-                    pools, args.role, set(args.exclude_model or []), set(args.exclude_family or []),
+                    pools, effective_role, set(args.exclude_model or []), set(args.exclude_family or []),
                     cooldowns, quotas=quotas, use_quota=not args.no_quota or routing.has_account_quotas(quotas),
                     use_pacing=not args.no_quota, use_rotation=not args.no_rotate, window_minutes=args.window_min)
             except RuntimeError as exc:
@@ -3932,18 +3996,25 @@ def cmd_spawn(args: argparse.Namespace, *, platform=None) -> int:
                     print(str(exc), file=sys.stderr)
                     return 1
                 # The explicit target is already known even if all its rows are blocked.
-                chosen = pools[args.role][0]
+                chosen = pools[effective_role][0]
                 selection_error = "NO_AVAILABLE_MODEL"
             channel, base_model, account = chosen["candidate_key"].split("|")
-            if args.dry_run:
-                return _spawn_auto(args, chosen, project_id, prompt_text, request_id, qmeta,
-                                   family_relaxed, model_relaxed, source)
+        role_fields = {"role": effective_role}
+        if effective_role != args.role:
+            role_fields.update(requested_role=args.role, role_upgraded_from_kind=report_kind)
+        if args.dry_run:
+            return _spawn_auto(args, chosen, project_id, prompt_text, request_id, qmeta,
+                               family_relaxed, model_relaxed, source | role_fields, report_kind,
+                               report_template_appended)
+        if record is None:
             model_capability(channel, base_model)
             model_capability(channel, chosen["model"])
-            if not routing.label(args.role) or (chosen.get("effort") and not routing.label(chosen["effort"])):
+            if not routing.label(effective_role) or (chosen.get("effort") and not routing.label(chosen["effort"])):
                 raise ValueError("INVALID_ROUTING_INPUT")
-            record = dispatch.intent(chosen, args.role, args.account is not None, task_digest,
+            record = dispatch.intent(chosen, effective_role, args.account is not None, task_digest,
                                      _account_member(channel, account))
+            if effective_role != args.role:
+                record["requested_role"] = args.role
         provider = quota_provider_for_entry(chosen)
 
         def save(**changes):
@@ -3952,7 +4023,7 @@ def cmd_spawn(args: argparse.Namespace, *, platform=None) -> int:
                 state = _dispatch_state()
                 if record["state"] == "delivered" and not args.no_rotate and not record["rotation_recorded"]:
                     now = time.time()
-                    role = state["roles"].setdefault(args.role, {})
+                    role = state["roles"].setdefault(effective_role, {})
                     events = _prune_role_events(role, now, args.window_min * 60)
                     existing = next((e for e in events if e.get("request_id") == key), None)
                     if existing is None:
@@ -3978,12 +4049,13 @@ def cmd_spawn(args: argparse.Namespace, *, platform=None) -> int:
             if not record["rotation_recorded"] and not args.no_rotate:
                 save()
             print(json.dumps(dict(delivered=True, candidate_key=record["candidate_key"],
-                                  sessionId=record["session_id"], binding_mode=record["binding_mode"])))
+                                  sessionId=record["session_id"], binding_mode=record["binding_mode"], **role_fields)))
             return 0
         if record["state"] == "killed":
             return _dispatch_error(record["reject_code"])
         if source:
             save()
+        source.update(role_fields)
         handoff = None
         if channel in routing.REGISTRY:
             settings = read_ao_action("settings.get", {}, 2)
@@ -4041,9 +4113,6 @@ def cmd_spawn(args: argparse.Namespace, *, platform=None) -> int:
         if rc == 0 and record["state"] != "delivered":
             save(state="delivered")
         return rc
-
-
-REPORT_TEMPLATE_MARKER = "【汇报格式约束（原生 ao report --done --note，≤800字，不加新命令）】"
 
 
 CODEBUDDY_STATE = pathlib.Path.home() / ".ao/state"
@@ -4193,7 +4262,7 @@ def cmd_run_codebuddy_job(args):
 
 
 def _spawn_auto(args, chosen, project_id, prompt_text, client_req_id, qmeta, family_relaxed, model_relaxed,
-                source, save=None, *, startup=None, version=None):
+                source, report_kind=None, report_template_appended=False, save=None, *, startup=None, version=None):
     source = {**source, **routing.public_binding(chosen)}
     ch = chosen.get("channel")
     harness = chosen.get("harness")
@@ -4226,7 +4295,8 @@ def _spawn_auto(args, chosen, project_id, prompt_text, client_req_id, qmeta, fam
         print(json.dumps({
             "dry_run": True,
             **source,
-            "role": args.role,
+            "reportKind": report_kind,
+            "reportTemplateAppended": report_template_appended,
             "projectId": project_id,
             "channel": ch,
             "harness": harness or ("codebuddy-cli" if ch == "codebuddy-cli" else None),
@@ -4301,7 +4371,6 @@ def _spawn_auto(args, chosen, project_id, prompt_text, client_req_id, qmeta, fam
         wd_info = maybe_attach_watchdog(None)
         print(json.dumps({
             **source,
-            "role": args.role,
             "channel": ch,
             "harness": "codebuddy-cli",
             "model": model,
@@ -4370,7 +4439,6 @@ def _spawn_auto(args, chosen, project_id, prompt_text, client_req_id, qmeta, fam
         wd_info = maybe_attach_watchdog(session_id)
         out = {
             **source,
-            "role": args.role,
             "channel": ch,
             "harness": "kimi",
             "model": model,
@@ -4435,7 +4503,7 @@ def _spawn_auto(args, chosen, project_id, prompt_text, client_req_id, qmeta, fam
             code = "DELIVERY_UNCERTAIN" if sending else "AUTO_STARTUP_ACCOUNT_UNVERIFIED" if startup else "AO_SPAWN_FAILED"
             return _dispatch_error(code, clientRequestId=dispatch.request_key(client_req_id))
 
-        print(json.dumps(dict(**source, role=args.role, channel=ch, harness=harness, model=model, effort=effort,
+        print(json.dumps(dict(**source, channel=ch, harness=harness, model=model, effort=effort,
                               fastMode=bool(settings), family=chosen.get("family", ""), quota=qmeta,
                               mode="chat", approvalMode="bypass-permissions", turnSettings=settings,
                               initialTaskAccepted=True, respects_native_handoff=True,
@@ -4473,7 +4541,6 @@ def _spawn_auto(args, chosen, project_id, prompt_text, client_req_id, qmeta, fam
         wd_info = maybe_attach_watchdog(spawned_sid)
         print(json.dumps({
             **source,
-            "role": args.role,
             "channel": ch,
             "harness": harness,
             "model": model,
@@ -6284,9 +6351,8 @@ def dashboard_quotas():
 
 
 def routing_inputs(path, *, dashboard=False, cache_only=False, use_quota=True, merge=True, role=None, account=None,
-                   buckets=None):
-    raw = path.read_bytes()
-    pools = json.loads(raw)["pools"]
+                   buckets=None, pool_data=None):
+    raw, pools = pool_data if pool_data is not None else read_pool_data(path)
     if buckets is None:
         buckets = account_buckets()
     bound = any(r.get("account") not in (None, "default") for rows in pools.values() for r in rows)
@@ -6564,7 +6630,7 @@ def main() -> int:
     p_list.set_defaults(func=cmd_list)
 
     p_pick = sub.add_parser("pick", help="按额度桶与模型两级权重轮转")
-    p_pick.add_argument("--role", required=True, help="角色池名：worker | reviewer | planner")
+    p_pick.add_argument("--role", required=True, help="角色池名：worker | researcher | reviewer | planner")
     p_pick.add_argument("--pools", help="自定义 MODEL-POOLS.json 路径")
     p_pick.add_argument("--exclude-model", action="append", help="排除指定模型 ID（可重复）")
     p_pick.add_argument("--exclude-family", action="append", help="排除指定模型家族（可重复，用于异源审查）")
@@ -6577,7 +6643,9 @@ def main() -> int:
     p_pick.set_defaults(func=cmd_pick)
 
     p_spawn = sub.add_parser("spawn", help="按角色池轮转抽签（额度桶与模型两级权重）并创建 AO 会话")
-    p_spawn.add_argument("--role", required=True, help="角色池名：worker | reviewer | planner")
+    p_spawn.add_argument("--role", required=True, help="角色池名：worker | researcher | reviewer | planner")
+    p_spawn.add_argument("--kind", choices=("code", "research", "verify", "ops", "planner", "reviewer"),
+                         help="任务类型，research 自动附加调研汇报模板")
     p_spawn.add_argument("--project", help="AO 项目 ID（默认读取 AO_PROJECT_ID）")
     p_spawn.add_argument("--name", required=True, help="AO 侧边栏显示的会话名")
     p_spawn.add_argument("--prompt", help="初始任务 prompt")

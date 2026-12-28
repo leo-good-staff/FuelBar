@@ -353,10 +353,11 @@ def snapshot():
                 if time.time() - (state.get("lastCheckAt") or 0) <= 45
                 else "stale"
             )
+    raw_roles = raw.get("roles", {})
     roles = {
-        name: _project_rotation_role(name, role, raw.get("window_minutes", 60), allowed)
-        for name, role in raw.get("roles", {}).items()
-        if name in ("worker", "planner", "reviewer")
+        name: _project_rotation_role(name, raw_roles[name], raw.get("window_minutes", 60), allowed)
+        for name in ("worker", "researcher", "planner", "reviewer")
+        if name in raw_roles
     }
     return {
         "version": 1,

@@ -73,7 +73,7 @@ CANDIDATE = closed({
 PREVIEW = closed({**COMMON, "step": {"type": "integer", "minimum": 1},
                   "tie_band_size": {"type": "integer", "minimum": 1}}, optional=["quota_account_key"])
 ROLE = closed({
-    "role": {"enum": ["worker", "planner", "reviewer"]}, "state": {"enum": ["ok", "all_blocked"]},
+    "role": {"enum": ["worker", "researcher", "planner", "reviewer"]}, "state": {"enum": ["ok", "all_blocked"]},
     "window_minutes": {"type": "number"}, "omitted_count": {"type": "integer", "minimum": 0},
     "candidates": {"type": "array", "items": CANDIDATE},
     "preview": {"type": "array", "items": PREVIEW, "maxItems": 3},
@@ -82,7 +82,8 @@ DASHBOARD_SCHEMA = closed({
     "version": {"const": 1}, "pools_path": {"type": "string"},
     "revision": {"type": "string"}, "pools_revision": {"type": "string"},
     "rotation": ROLE,
-    "rotation_roles": closed(dict.fromkeys(("worker", "planner", "reviewer"), ROLE), ["planner", "reviewer"]),
+    "rotation_roles": closed(dict.fromkeys(("worker", "researcher", "planner", "reviewer"), ROLE),
+                             ["researcher", "planner", "reviewer"]),
     "watchdog": closed({"state": {"enum": ["healthy", "stale", "stopped", "unknown"]}}),
     "codex": closed({"alignment": {"enum": ["aligned", "unverified", "drift", "unknown"]}}),
     "channels": {"const": []},
@@ -100,6 +101,17 @@ def check_dashboard(data):
         bad["rotation"]["candidates"][0]["pacing"][key] = value
         with pytest.raises(jsonschema.ValidationError):
             jsonschema.validate(bad, schema)
+
+
+def test_researcher_snapshot(monkeypatch):
+    monkeypatch.setenv("AI_QUOTA_POOLS", str(ROOT / "MODEL-POOLS.example.json"))
+    monkeypatch.setattr(bridge, "alignment", lambda: "unknown")
+    roles = dict(planner={}, reviewer={}, researcher={}, worker={}, other={})
+    monkeypatch.setattr(bridge, "pool", lambda *args: {"roles": roles} if args[0] == "rotation" else {})
+    data = bridge.snapshot()
+    jsonschema.validate(data, DASHBOARD_SCHEMA)
+    assert list(data["rotation_roles"]) == ["worker", "researcher", "planner", "reviewer"]
+    assert data["rotation_roles"]["researcher"]["role"] == "researcher"
 
 
 def test_http(monkeypatch, tmp_path):
