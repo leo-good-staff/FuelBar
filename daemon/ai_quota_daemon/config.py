@@ -4,8 +4,7 @@ Single source of truth: ``~/.config/ai-quota-hud/daemon-config.json`` (dir 0700,
 file 0600). Every writer takes the same ``daemon-config.json.lock`` flock and
 replaces the file atomically, so the three front-ends never clobber each other.
 
-Reads never raise: a missing file, a partially written document or a corrupt
-JSON payload all fall back to defaults so the daemon keeps polling. Writes are
+Missing files use defaults. Unreadable policies block collection. Writes are
 strict: out-of-range values are rejected and a corrupt file is never
 overwritten. Unknown keys are preserved on every write.
 """
@@ -14,7 +13,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
 import contextlib
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 import fcntl
 import json
 import os
@@ -23,10 +22,14 @@ import re
 from typing import Any
 
 from .base import ProviderPlugin
-from .credentials import atomic_write_bytes, ensure_private_dir, get_config_dir
+from .credentials import atomic_write_bytes, ensure_private_dir, get_config_dir, read_regular_file
 from .providers import builtin_plugins
+from .proxy_guard import (
+    DEFAULT_PORT, FORBIDDEN_PROXY_KEYS, RESERVED_PROXY_KEYS, ProviderProxyConfig, ProxyPolicy, valid_port,
+)
 
 CONFIG_FILENAME = "daemon-config.json"
+CONFIG_MAX_BYTES = 256 * 1024
 LOCK_FILENAME = "daemon-config.json.lock"
 SCHEMA_VERSION = 1
 
@@ -101,6 +104,7 @@ class DaemonConfig:
     provider_retries: dict[str, int]
     provider_lanes: dict[str, str]
     polling_lanes: tuple[PollingLane, ...] = DEFAULT_LANES
+    proxy: ProxyPolicy = field(default_factory=lambda: ProxyPolicy({}))
 
     @property
     def fast_interval_sec(self) -> float | None:
@@ -136,13 +140,15 @@ class DaemonConfig:
             "provider_timeouts": dict(self.provider_timeouts),
             "provider_retries": dict(self.provider_retries),
             "provider_lanes": dict(self.provider_lanes),
+            "proxy": {pid: asdict(v) for pid, v in self.proxy.providers.items()} if not self.proxy.unknown else None,
         }
 
     def fingerprint(self) -> tuple[Any, ...]:
         timeouts = tuple(sorted((self.provider_timeouts or {}).items()))
         retries = tuple(sorted((self.provider_retries or {}).items()))
         lanes = tuple(sorted((self.provider_lanes or {}).items()))
-        return (self.polling_lanes, timeouts, retries, lanes)
+        return (self.polling_lanes, timeouts, retries, lanes, self.proxy.unknown,
+                tuple(sorted(self.proxy.providers.items())))
 
 
 def _canonical_key(name: str) -> str:
@@ -249,16 +255,16 @@ def read_config_document(home: Path | None = None) -> dict[str, Any]:
     """
     path = config_path(home)
     try:
-        if not path.is_file():
-            return {}
-        raw = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeError) as exc:
-        raise CorruptConfigError(f"cannot read {path}: {exc}") from exc
+        raw = read_regular_file(path, CONFIG_MAX_BYTES).decode("utf-8")
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as exc:
+        raise CorruptConfigError(f"cannot read {path}") from exc
     if not raw.strip():
         raise CorruptConfigError(f"{path} is empty")
     try:
         data = json.loads(raw)
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         raise CorruptConfigError(f"{path} is not valid JSON: {exc}") from exc
     if not isinstance(data, dict):
         raise CorruptConfigError(f"{path} must contain a JSON object")
@@ -302,6 +308,92 @@ def _validated(field, value, ids):
     return lane
 
 
+def _parse_proxy(raw, aliases, *, patch=False):
+    """Classify whole canonical groups before choosing any effective route."""
+    groups = {}
+    unknown = not isinstance(raw, dict)
+    for key, entry in raw.items() if isinstance(raw, dict) else ():
+        k = key.strip().lower() if isinstance(key, str) else ""
+        if k in FORBIDDEN_PROXY_KEYS:
+            if patch:
+                raise DaemonConfigError("forbidden proxy key")
+            continue
+        if k in RESERVED_PROXY_KEYS or not VALID_PROVIDER_ID_RE.fullmatch(k):
+            unknown = True
+            continue
+        cid = aliases.get(k, k)
+        if isinstance(entry, ProviderProxyConfig) and patch:
+            entry = asdict(entry)
+        if not isinstance(entry, dict):
+            entry = {}
+        if any(not isinstance(name, str) for name in entry):
+            raise DaemonConfigError("invalid proxy field")
+        groups.setdefault(cid, {})[key] = {
+            n: v for n, v in entry.items() if n.strip().lower() not in FORBIDDEN_PROXY_KEYS
+        }
+
+    settings, repairs = {}, set()
+    for cid, group in groups.items():
+        states, ports, primary = set(), set(), set()
+        for key, entry in group.items():
+            enabled = entry.get("enabled")
+            port = entry.get("port", DEFAULT_PORT)
+            if type(enabled) is not bool or (enabled and not valid_port(port)):
+                states.add(None)
+                continue
+            states.add(enabled)
+            if not enabled and "port" not in entry:
+                continue  # Prefer any explicit disabled port over a missing one.
+            if valid_port(port):
+                ports.add(port)
+                if key.strip().lower() == cid and "port" in entry:
+                    primary.add(port)
+            else:
+                repairs.add(cid)
+        if states == {False}:
+            settings[cid] = ProviderProxyConfig(False, min(primary or ports, default=DEFAULT_PORT))
+            if len(ports) > 1:
+                repairs.add(cid)
+        elif states == {True} and len(ports) == 1:
+            settings[cid] = ProviderProxyConfig(True, next(iter(ports)))
+        else:
+            settings[cid] = ProviderProxyConfig(True, None)
+            repairs.add(cid)
+    if patch and (unknown or repairs):
+        raise DaemonConfigError("invalid proxy settings")
+    return ProxyPolicy(settings, unknown), groups, repairs
+
+
+def _merge_proxy(doc, aliases, *, patch=None, reset=False):
+    """Reconcile the latest on-disk entries while holding the shared config lock."""
+    raw = doc.get("proxy", {})
+    if not isinstance(raw, dict):
+        raise CorruptConfigError("proxy must be an object")
+    current, groups, repairs = _parse_proxy(raw, aliases)
+    changes, additions, _ = _parse_proxy({} if patch is None else patch, aliases, patch=True)
+    confirmed_ids = set(changes.providers)
+    if not reset:
+        repaired = {cid for cid, group in additions.items()
+                    if any("port" in entry for entry in group.values())}
+        if current.unknown or repairs - repaired:
+            raise DaemonConfigError("proxy settings need explicit repair or reset")
+    registered = set(aliases.values()) - FORBIDDEN_PROXY_KEYS - RESERVED_PROXY_KEYS
+    merged = {}
+    for cid in sorted(groups.keys() | confirmed_ids | (registered if reset else set())):
+        if cid not in registered and cid not in confirmed_ids:
+            if cid not in repairs:
+                merged.update(groups[cid])
+            continue
+        item = {}
+        for group in (groups.get(cid, {}), additions.get(cid, {})):
+            for key in sorted(group, key=lambda key: (key == cid, key)):
+                item.update(group[key])
+        setting = ProviderProxyConfig() if reset else changes.providers.get(cid, current.providers.get(cid))
+        merged[cid] = item | asdict(setting)
+    if merged or "proxy" in doc:
+        doc["proxy"] = merged
+
+
 def _effective(doc, plugins, aliases):
     rows = _read_lanes(doc)
     ids = {x.id for x in rows}
@@ -322,7 +414,7 @@ def _effective(doc, plugins, aliases):
                     values[pid] = _validated(field, raw[key], ids)
                 except DaemonConfigError:
                     continue
-    return DaemonConfig(timeouts, retries, lanes, rows)
+    return DaemonConfig(timeouts, retries, lanes, rows, _parse_proxy(doc.get("proxy", {}), aliases)[0])
 
 
 def load_daemon_config(
@@ -333,7 +425,7 @@ def load_daemon_config(
     try:
         doc = read_config_document(home)
     except DaemonConfigError:
-        return default_config(plugins)
+        return replace(default_config(plugins), proxy=ProxyPolicy({}, unknown=True))
     return _effective(doc, plugins, PROVIDER_ALIASES | provider_aliases(plugins or ()))
 
 
@@ -350,6 +442,8 @@ def _merge_document(doc, config, aliases, *, reset=False):
     for name in ("fast_interval_sec", "slow_interval_sec"):
         merged.pop(name, None)
     for field, value in config.to_dict().items():
+        if field == "proxy":
+            continue  # Explicit changes only, never replay a stale settings snapshot.
         if field == "polling_lanes":
             value = [rows.get(row["id"], {}) | row for row in value]
         elif field.startswith("provider_"):
@@ -366,6 +460,8 @@ def _merge_document(doc, config, aliases, *, reset=False):
 
 def _write_document(doc: dict[str, Any], home: Path | None) -> Path:
     payload = (json.dumps(doc, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    if len(payload) > CONFIG_MAX_BYTES:
+        raise DaemonConfigError("configuration exceeds 256 KiB")
     return atomic_write_bytes(config_path(home), payload, mode=0o600)
 
 
@@ -395,6 +491,10 @@ def migrate_legacy_daemon_config(home: Path | None = None) -> bool:
                 current = values.get(provider)
                 if type(current) in (int, float) and current == legacy:
                     values[provider] = defaults[provider]
+        try:
+            _merge_proxy(doc, PROVIDER_ALIASES)
+        except DaemonConfigError:
+            return False
         doc["defaults_migration_v"] = 2
         _write_document(doc, home)
         return True
@@ -416,12 +516,14 @@ def update_daemon_config(
     provider_timeouts: dict[str, float] | None = None,
     provider_retries: dict[str, int] | None = None,
     provider_lanes: dict[str, str] | None = None,
+    proxy: dict[str, dict[str, Any] | ProviderProxyConfig] | None = None,
     expected_lanes: tuple[PollingLane, ...] | None = None,
     plugins: Sequence[ProviderPlugin] | None = None,
 ) -> DaemonConfig:
     aliases = PROVIDER_ALIASES | provider_aliases(plugins or ())
     with config_lock(home):
         doc = read_config_document(home)
+        _merge_proxy(doc, aliases, patch=proxy)
         current = _effective(doc, plugins, aliases)
         if expected_lanes is not None and expected_lanes != current.polling_lanes:
             raise DaemonConfigError("polling lanes changed; reload settings")
@@ -452,8 +554,10 @@ def reset_daemon_config(
     with config_lock(home):
         doc = read_config_document(home)
         aliases = PROVIDER_ALIASES | provider_aliases(plugins or ())
-        _write_document(_merge_document(doc, defaults, aliases, reset=True), home)
-    return defaults
+        _merge_proxy(doc, aliases, reset=True)
+        merged = _merge_document(doc, defaults, aliases, reset=True)
+        _write_document(merged, home)
+    return _effective(merged, plugins, aliases)
 
 
 def parse_provider_assignment(raw: str, *, kind: str) -> tuple[str, Any]:

@@ -46,11 +46,14 @@ struct ChannelIconsTests {
             pixel(ChannelIcon(channelID: id, icons: store, isStale: stale,
                               defaultIcon: "M 0 0;L 16 0;L 16 16;L 0 16;Z"))
         }
-        for id in ["codex", gem, "antigravity", claude, "kimi", "alibabatokenplan", "minimax", "workbuddy"] {
+        for id in ["codex", gem, "antigravity", claude, "kimi", "alibabatokenplan", "minimax", "workbuddy", "claude-code"] {
             let color = center(id)
             check(color.saturationComponent > 0.2 && color.alphaComponent > 0.99, "colored vector \(id)")
             check(abs(center(id, stale: true).alphaComponent - 0.55) < 0.02, "stale vector \(id)")
         }
+        let native = CapsuleMark(channelID: "claude-code")
+        check(native != .other && native != CapsuleMark(channelID: claude), "distinct exported Claude Code vector")
+        check(center("claude-code") != center(claude), "Claude Code gradient differs from Antigravity Claude")
         for id in ["north", "south", "plugin"] {
             for stale in [false, true] {
                 let reference = pixel(Rectangle().fill(Color.primary.opacity(stale ? 0.55 : 0.82)))

@@ -38,10 +38,12 @@ def test_defaults_and_rows() -> None:
     assert settings.retries["codex"] == 0
 
     rows = tui.settings_rows()
-    assert len(rows) == 14
+    assert len(rows) == 23
     assert [r.lane_id for r in rows[:2]] == ["fast", "slow"]
-    assert sum(1 for r in rows if r.kind == "timeout") == 6
-    assert sum(1 for r in rows if r.kind == "retry") == 6
+    assert [r.kind for r in rows[2:]] == ["timeout"] * 7 + ["retry"] * 7 + ["proxy"] * 7
+    assert rows[16].provider == "codex" and rows[22].provider == "claude-code"
+    assert rows[22].range_text == "127.0.0.1:1–65535"
+    assert "127.0.0.1:7890" in tui.settings_row_value(settings, rows[22])
 
 
 def test_render_shows_all_values(hud_home: Path) -> None:
@@ -275,9 +277,253 @@ def test_controller_settings_reload_and_corrupt_protection(hud_home: Path, tmp_p
     assert path.read_text(encoding="utf-8") == "{broken"
 
     ctrl.handle_key("s")  # close
-    ctrl.handle_key("s")  # reopen reloads from disk and clears the error
-    assert ctrl.settings_error is None
+    ctrl.handle_key("s")  # reopening must still warn while the file is corrupt
+    assert ctrl.settings_error is not None
     assert ctrl.settings.polling_lanes["fast"]["interval_sec"] == 300.0
+
+
+@pytest.mark.parametrize("kind", ["symlink", "directory", "fifo", "oversize", "", "[]",
+                                  '{"proxy":null}', '{"proxy":[]}', '{"proxy":1}'])
+def test_w1_protects_original_on_save_and_reset(hud_home, kind):
+    path = tui.daemon_config_path()
+    path.parent.mkdir()
+    if kind == "symlink":
+        target = hud_home / "valid"
+        target.write_text('{"fast_interval_sec":120}')
+        path.symlink_to(target)
+    elif kind == "directory":
+        path.mkdir()
+    elif kind == "fifo":
+        os.mkfifo(path)
+    else:
+        path.write_text("{}" + " " * 262143 if kind == "oversize" else kind)
+    original = path.lstat()
+    content = path.read_bytes() if stat.S_ISREG(original.st_mode) else None
+    settings = tui.load_daemon_settings()
+    assert settings == tui.DaemonSettings()
+    for reset in (False, True):
+        with pytest.raises(tui.DaemonConfigError):
+            tui.save_daemon_settings(settings, reset=reset)
+        after = path.lstat()
+        assert (after.st_ino, after.st_mode, after.st_size) == (original.st_ino, original.st_mode, original.st_size)
+        if content is not None:
+            assert path.read_bytes() == content
+
+
+def test_proxy_explicit_ports_before_default(hud_home):
+    path = tui.daemon_config_path()
+    hud_home.mkdir()
+    path.write_text('{"proxy":{"antigravity":{"enabled":false},"agy":{"enabled":false,"port":8901},'
+                    '"agy-claude":{"enabled":false,"port":8900}}}')
+    settings = tui.load_daemon_settings()
+    assert settings.warning and settings.proxy["antigravity"] == tui.ProviderProxy(False, 8900)
+    path.write_text('{"proxy":{" ANTIGRAVITY ":{"enabled":false,"port":8901},"agy":{"enabled":false,"port":1}}}')
+    assert tui.load_daemon_settings().proxy["antigravity"] == tui.ProviderProxy(False, 8901)
+
+
+def test_proxy_write_size_limit(hud_home):
+    path = tui.daemon_config_path()
+    hud_home.mkdir()
+    original = json.dumps({"future": "x" * (262144 - len('{"future": ""}'))}).encode()
+    path.write_bytes(original)
+    settings = tui.load_daemon_settings()
+    assert settings.warning is None
+    with pytest.raises(tui.DaemonConfigError):
+        tui.save_daemon_settings(settings)
+    assert path.read_bytes() == original
+
+
+def test_proxy_alias_groups_and_extensions(hud_home):
+    path = tui.daemon_config_path()
+    hud_home.mkdir()
+    pairs = [(" AGY ", dict(enabled=True, port=7892, future=1, Auth="discard")),
+             ("agy-claude", dict(enabled=True, port=7892, extra=2)),
+             ("claude-code", dict(enabled=True)), (" HOST ", 1),
+             ("offline", dict(enabled=True, port=65535, mode="next", URL=1, socks=2))]
+    for entries in (pairs, reversed(pairs)):
+        path.write_text(json.dumps(dict(proxy=dict(entries))))
+        settings = tui.load_daemon_settings()
+        settings.polling_lanes["fast"]["interval_sec"] = 360
+        tui.save_daemon_settings(settings)
+        proxy = json.loads(path.read_bytes())["proxy"]
+        assert not {" AGY ", "agy-claude", " HOST "} & proxy.keys()
+        assert proxy["antigravity"] == dict(enabled=True, port=7892, future=1, extra=2)
+        assert proxy["claude-code"] == dict(enabled=True, port=7890)
+        assert proxy["offline"] == dict(enabled=True, port=65535, mode="next")
+        assert settings.proxy["antigravity"] == tui.ProviderProxy(True, 7892)
+        assert settings.proxy["claude-code"] == tui.ProviderProxy(True, 7890)
+        path.write_text(json.dumps(dict(proxy={"kimi": dict(enabled=True, port=1)})))
+        settings.proxy["claude-code"] = tui.ProviderProxy(True, 7894)
+        tui.save_daemon_settings(settings, confirmed_ids={"claude-code"})
+        latest = tui.load_daemon_settings()
+        assert latest.proxy["kimi"] == tui.ProviderProxy(True, 1)
+        assert latest.proxy["claude-code"] == tui.ProviderProxy(True, 7894)
+
+
+@pytest.mark.parametrize("bad", [" Enabled ", "port", "providers", "reset_radar", "bad id", "_a", "a" * 49])
+def test_proxy_w2_only_reset_preserves_valid_offline(hud_home, bad):
+    path = tui.daemon_config_path()
+    hud_home.mkdir()
+    path.write_text(json.dumps(dict(proxy={bad: {}, "codex": dict(enabled=True, port=8888),
+                                          "future": dict(enabled=False, extension=3), "broken": []})))
+    original = path.read_bytes()
+    settings = tui.load_daemon_settings()
+    with pytest.raises(tui.DaemonConfigError):
+        tui.save_daemon_settings(settings)
+    assert path.read_bytes() == original
+    ctrl = tui.TUIController(hud_home / "snap", "http://127.0.0.1:1", 2, False)
+    ctrl.open_settings()
+    assert ctrl.settings_error
+    ctrl.handle_key("r")
+    proxy = json.loads(path.read_bytes())["proxy"]
+    assert proxy.pop("future") == dict(enabled=False, extension=3)
+    assert set(proxy) == set(settings.timeouts)
+    assert all(v == dict(enabled=False, port=7890) for v in proxy.values())
+
+
+@pytest.mark.parametrize("other", [dict(enabled=False, port=7892), dict(enabled=True, port=7893),
+                                   dict(enabled=1), {}, [], None])
+def test_proxy_w3_alias_conflicts_require_confirmation_in_both_orders(hud_home, other):
+    path = tui.daemon_config_path()
+    hud_home.mkdir()
+    stale = tui.load_daemon_settings()
+    pairs = [("antigravity", dict(enabled=True, port=7892)), (" AGY-GEMINI ", other)]
+    for entries in (pairs, reversed(pairs)):
+        path.write_text(json.dumps(dict(proxy=dict(entries))))
+        original = path.read_bytes()
+        with pytest.raises(tui.DaemonConfigError):
+            tui.save_daemon_settings(stale)
+        assert path.read_bytes() == original
+        settings = tui.load_daemon_settings()
+        assert settings.warning
+        settings.proxy["antigravity"] = tui.ProviderProxy(True, 7891)
+        tui.save_daemon_settings(settings, confirmed_ids={"antigravity"})
+        saved = json.loads(path.read_bytes())["proxy"]
+        assert " AGY-GEMINI " not in saved and saved["antigravity"] == dict(enabled=True, port=7891)
+
+
+@pytest.mark.parametrize("port", [True, 7890.0, "7890", 0, 65536, None])
+def test_proxy_w3_strict_port_and_all_confirmed(hud_home, port):
+    path = tui.daemon_config_path()
+    hud_home.mkdir()
+    path.write_text(json.dumps(dict(proxy={"codex": dict(enabled=False, port=port),
+                                          "kimi": dict(enabled=True, port=port),
+                                          "agy": dict(enabled=False, port=1),
+                                          "antigravity": dict(enabled=False, port=7892)})))
+    settings = tui.load_daemon_settings()
+    with pytest.raises(tui.DaemonConfigError):
+        tui.save_daemon_settings(settings)
+    assert settings.proxy["codex"] == tui.ProviderProxy(False, 7890)
+    assert settings.proxy["antigravity"] == tui.ProviderProxy(False, 7892)
+    settings.proxy["kimi"] = tui.ProviderProxy(True, 7890)
+    with pytest.raises(tui.DaemonConfigError):
+        tui.save_daemon_settings(settings, confirmed_ids={"codex", "kimi"})
+    tui.save_daemon_settings(settings, confirmed_ids={"codex", "kimi", "antigravity"})
+    saved = json.loads(path.read_bytes())["proxy"]
+    assert saved["codex"] == dict(enabled=False, port=7890) and type(saved["codex"]["port"]) is int
+    assert saved["kimi"] == dict(enabled=True, port=7890) and "agy" not in saved
+    settings.proxy["kimi"] = tui.ProviderProxy(True, port)
+    with pytest.raises(tui.DaemonConfigError):
+        tui.save_daemon_settings(settings, confirmed_ids={"kimi"})
+    tui.save_daemon_settings(settings, reset=True)
+    assert tui.load_daemon_settings().proxy["kimi"] == tui.ProviderProxy(False, 7890)
+
+
+def test_proxy_refuses_forbidden_write_targets(hud_home):
+    for key in ("host", " URL ", "socks", "AUTH", "port", "bad id"):
+        settings = tui.DaemonSettings()
+        settings.proxy[key] = tui.ProviderProxy(True, 1)
+        with pytest.raises(tui.DaemonConfigError):
+            tui.save_daemon_settings(settings, confirmed_ids={key})
+    assert not tui.daemon_config_path().exists()
+
+
+def test_system_proxy_parser():
+    http = "  HTTPEnable : 1\n HTTPProxy : localhost\n HTTPPort : 1\n"
+    https = "HTTPSEnable : 1\nHTTPSProxy : 127.0.0.1\nHTTPSPort : 65535"
+    assert tui.parse_system_proxy_port(http + https) == 65535
+    assert tui.parse_system_proxy_port(http + https.replace("65535", "65536")) == 1
+    for bad in ("0", "-1", "65536", "7890.0", "true", "７８９０", "+7890", "7890xyz"):
+        assert tui.parse_system_proxy_port(https.replace("65535", bad)) is None
+    for bad in (http.replace("localhost", "proxy.example"), http.replace("localhost", "::1"),
+                http.replace("Enable : 1", "Enable : 0"), http.replace("HTTP", "SOCKS"),
+                "ProxyAutoConfigEnable : 1\nProxyAutoConfigURLString : http://localhost:7892"):
+        assert tui.parse_system_proxy_port(bad) is None
+
+
+def test_proxy_draft_confirmation_and_discard(hud_home, monkeypatch):
+    import subprocess
+
+    ctrl = tui.TUIController(hud_home / "snap", "http://127.0.0.1:1", 2, False)
+    ctrl.open_settings()
+    path = tui.daemon_config_path()
+    calls = []
+
+    def probe(args, **kwargs):
+        calls.append((args, kwargs["timeout"]))
+        return subprocess.CompletedProcess(args, 0, "HTTPEnable : 1\nHTTPProxy : localhost\nHTTPPort : 7892")
+
+    monkeypatch.setattr(subprocess, "run", probe)
+    ctrl.handle_key("p")
+    assert not calls and ctrl.settings_status and not path.exists()
+    ctrl.handle_key("UP")
+    ctrl.handle_key("p")
+    assert calls == [(["/usr/sbin/scutil", "--proxy"], 2)]
+    assert ctrl.port_draft == ("claude-code", "7892") and not path.exists()
+    assert ctrl.settings.proxy["claude-code"] == tui.ProviderProxy()
+    screen = render_to_str(ctrl.snapshot_renderable(108))
+    assert "127.0.0.1:7892" in screen
+    assert "[Enter] 确认" in screen and "[p] 读取系统代理" in screen
+    ctrl.handle_key("ENTER")
+    assert ctrl.port_draft is None
+    assert tui.load_daemon_settings().proxy["claude-code"] == tui.ProviderProxy(False, 7892)
+    previous = path.read_bytes()
+    for key in ("0", "\r", "\x7f", "6", "5", "5", "3", "6", "\n"):
+        ctrl.handle_key(key)
+    assert ctrl.settings_error and path.read_bytes() == previous
+    for key in ("\b", "BACKSPACE", "UP", "DOWN"):
+        ctrl.handle_key(key)
+    assert ctrl.port_draft is None and path.read_bytes() == previous
+    for action, expected in [("l", (True, 7892)), ("+", (True, 7893)), ("-", (True, 7892)), (" ", (False, 7892))]:
+        ctrl.handle_key("9")
+        ctrl.handle_key(action)
+        assert ctrl.port_draft is None
+        assert tui.load_daemon_settings().proxy["claude-code"] == tui.ProviderProxy(*expected)
+    for key in ("1", "0", "\b", "2", "\n"):
+        ctrl.handle_key(key)
+    assert tui.load_daemon_settings().proxy["claude-code"] == tui.ProviderProxy(False, 12)
+    ctrl.handle_key("p")
+    ctrl.handle_key("s")
+    assert ctrl.port_draft is None and tui.load_daemon_settings().proxy["claude-code"].port == 12
+    ctrl.open_settings()
+    ctrl.handle_key("UP")
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 1, ""))
+    previous = path.read_bytes()
+    ctrl.handle_key("p")
+    assert ctrl.settings_status and ctrl.port_draft is None and path.read_bytes() == previous
+
+
+def test_proxy_w3_same_value_enter_and_multiple_repairs(hud_home):
+    hud_home.mkdir()
+    path = tui.daemon_config_path()
+    path.write_text('{"proxy":{"codex":{"enabled":false,"port":"7890"},"agy":null}}')
+    original = path.read_bytes()
+    ctrl = tui.TUIController(hud_home / "snap", "http://127.0.0.1:1", 2, False)
+    ctrl.open_settings()
+    assert ctrl.settings_error and "codex" in ctrl.settings_error
+    ctrl.handle_key("+")
+    assert path.read_bytes() == original
+    ctrl.settings_row = 16
+    for key in (*"7890", "\r"):
+        ctrl.handle_key(key)
+    assert ctrl.settings_error and "antigravity" in ctrl.settings_error and path.read_bytes() == original
+    for key in ("DOWN", *"7891", "ENTER"):
+        ctrl.handle_key(key)
+    assert not ctrl.settings_error and not ctrl.confirmed_ids and ctrl.port_draft is None
+    saved = json.loads(path.read_bytes())
+    assert saved["proxy"]["codex"] == dict(enabled=False, port=7890)
+    assert saved["proxy"]["antigravity"] == dict(enabled=True, port=7891) and "agy" not in saved["proxy"]
+    assert saved["fast_interval_sec"] == 300
 
 
 def test_dynamic_seventh_provider_and_lane_toggle(hud_home: Path, tmp_path: Path) -> None:

@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from pathlib import Path
 import subprocess
 from typing import Any
 
 from ..base import MONTH, WEEK, FIVE_HOURS, Channel, ChannelResult, ProviderPlugin
 from ..credentials import find_executable, sanitize_error_text
+from ..proxy_guard import ProxyBlockedError, ProxyRoute, cli_env
 from ..schema import CreditsInfo, GaugeWindow, clamp_pct, to_utc_iso
 
 BAILIAN_CONSOLE_USAGE_API = "zeldaHttp.apikeyMgr./tokenplan/personal/api/v2/usage"
@@ -103,7 +105,7 @@ class BailianProvider(ProviderPlugin):
     def detect(self, home: Path) -> bool:
         return find_executable("bl", home, env_var="BL_BIN") is not None
 
-    def fetch(self, home: Path, timeout: float) -> list[ChannelResult]:
+    def fetch(self, home: Path, timeout: float, *, proxy_route: ProxyRoute | None = None) -> list[ChannelResult]:
         bl_bin = find_executable("bl", home, env_var="BL_BIN")
         if bl_bin is None:
             return [ChannelResult.not_configured("alibabatokenplan")]
@@ -124,6 +126,7 @@ class BailianProvider(ProviderPlugin):
                         "json",
                         "--quiet",
                     ],
+                    env=cli_env(os.environ, proxy_route) if proxy_route and proxy_route.enabled else None,
                     capture_output=True,
                     text=True,
                     timeout=timeout,
@@ -138,6 +141,8 @@ class BailianProvider(ProviderPlugin):
                             return [ChannelResult.ok("alibabatokenplan", gauges, credits=credits)]
             except subprocess.TimeoutExpired:
                 pass
+            except ProxyBlockedError:
+                raise
             except Exception:
                 pass
 
@@ -145,6 +150,7 @@ class BailianProvider(ProviderPlugin):
             try:
                 cp2 = subprocess.run(
                     [str(bl_bin), "usage", "token-plan", "--output", "json"],
+                    env=cli_env(os.environ, proxy_route) if proxy_route and proxy_route.enabled else None,
                     capture_output=True,
                     text=True,
                     timeout=timeout,
@@ -170,6 +176,8 @@ class BailianProvider(ProviderPlugin):
             if bad or not gauges:
                 return [ChannelResult.failure("alibabatokenplan", "error", "parse", detected=True)]
             return [ChannelResult.ok("alibabatokenplan", gauges, credits=_parse_credits(d))]
+        except ProxyBlockedError:
+            raise
         except Exception as exc:
             return [
                 ChannelResult.failure(

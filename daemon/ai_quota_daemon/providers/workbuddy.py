@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import http.client
 import json
 import math
 from pathlib import Path
@@ -15,6 +16,7 @@ from typing import Any
 
 from ..base import MONTH, Channel, ChannelResult, ProviderPlugin
 from ..credentials import resolve_workbuddy_session, sanitize_error_text
+from ..proxy_guard import ProxyBlockedError, ProxyRoute, request_via_tunnel
 from ..schema import CreditsInfo, GaugeWindow, clamp_pct, parse_iso_or_epoch, utc_iso
 
 WORKBUDDY_BILLING_URL = "https://www.workbuddy.cn/billing/meter/get-user-resource-summary"
@@ -102,7 +104,7 @@ def _fetch_package_reset_ts(
     headers: dict[str, str],
     pkg_codes: list[str],
     sub_code: str,
-    timeout: float,
+    timeout: float, *, proxy_route: ProxyRoute | None = None,
 ) -> float | None:
     if not pkg_codes:
         return None
@@ -116,8 +118,16 @@ def _fetch_package_reset_ts(
     ):
         try:
             req = urllib.request.Request(url, data=payload, headers=headers, method="POST")
-            with urllib.request.urlopen(req, timeout=req_timeout) as resp:
+            with request_via_tunnel(req, proxy_route, timeout=req_timeout) as resp:
                 body = json.load(resp)
+        except ProxyBlockedError:
+            raise
+        except urllib.error.HTTPError:
+            continue  # The optional endpoint answered. Try the other package type.
+        except (OSError, http.client.HTTPException):
+            if proxy_route and proxy_route.enabled:
+                raise
+            continue
         except Exception:
             continue
         if not isinstance(body, dict) or body.get("code") != 0:
@@ -164,7 +174,7 @@ class WorkBuddyProvider(ProviderPlugin):
         cookie, bearer, _ua, _label = resolve_workbuddy_session(home)
         return bool(cookie or bearer)
 
-    def fetch(self, home: Path, timeout: float) -> list[ChannelResult]:
+    def fetch(self, home: Path, timeout: float, *, proxy_route: ProxyRoute | None = None) -> list[ChannelResult]:
         try:
             cookie, bearer, ua, _label = resolve_workbuddy_session(home)
             if not cookie and not bearer:
@@ -186,7 +196,7 @@ class WorkBuddyProvider(ProviderPlugin):
                 headers=headers,
                 method="POST",
             )
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with request_via_tunnel(req, proxy_route, timeout=timeout) as resp:
                 body = json.load(resp)
 
             if not isinstance(body, dict):
@@ -234,7 +244,7 @@ class WorkBuddyProvider(ProviderPlugin):
                 return [ChannelResult.failure("workbuddy", "error", "parse", detected=True)]
 
             if not reset_candidates and pkg_codes:
-                pkg_reset = _fetch_package_reset_ts(headers, pkg_codes, sub_code, timeout)
+                pkg_reset = _fetch_package_reset_ts(headers, pkg_codes, sub_code, timeout, proxy_route=proxy_route)
                 if pkg_reset is not None:
                     reset_candidates.append(pkg_reset)
 
@@ -261,6 +271,8 @@ class WorkBuddyProvider(ProviderPlugin):
             return [ChannelResult.failure("workbuddy", "error", "network", detected=True)]
         except (ValueError, TypeError):
             return [ChannelResult.failure("workbuddy", "error", "parse", detected=True)]
+        except ProxyBlockedError:
+            raise
         except Exception as exc:
             return [
                 ChannelResult.failure(

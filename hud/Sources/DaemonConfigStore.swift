@@ -56,6 +56,134 @@ struct PollingLane: Identifiable, Equatable {
     }
 }
 
+struct ProviderProxySetting: Equatable {
+    var enabled = false
+    var port = 7890
+    static let portRange = 1...65535
+
+    static func parsePort(_ text: String) -> Int? {
+        guard text.utf8.allSatisfy({ (48...57).contains($0) }),
+              let port = Int(text), portRange.contains(port) else { return nil }
+        return port
+    }
+}
+
+private struct ProxyDocument {
+    private static let forbidden: Set<String> = ["host", "url", "socks", "auth"]
+    private static let reserved: Set<String> = ["enabled", "port", "providers", "reset_radar"]
+    private var groups: [String: [String: [String: Any]]] = [:]
+    private var needsReset = false
+    private var repairs: Set<String> = []
+    private(set) var values: [String: ProviderProxySetting] = [:]
+
+    private static func normalized(_ raw: String) -> String {
+        raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
+    static func providerID(_ raw: String, registry: [DaemonProviderMeta]) -> String? {
+        let key = normalized(raw)
+        guard !forbidden.contains(key), !reserved.contains(key) else { return nil }
+        return DaemonProvider.canonical(key, registry: registry)
+    }
+
+    private static func port(_ raw: Any?) -> Int? {
+        guard let n = raw as? NSNumber, CFGetTypeID(n) == CFNumberGetTypeID(), !CFNumberIsFloatType(n),
+              (1...65535).contains(n.doubleValue) else { return nil }
+        return n.intValue
+    }
+
+    init(_ document: [String: Any], registry: [DaemonProviderMeta]) {
+        for (key, entry) in document["proxy"] as? [String: Any] ?? [:] {
+            if Self.forbidden.contains(Self.normalized(key)) { continue }
+            guard let id = Self.providerID(key, registry: registry) else {
+                needsReset = true
+                continue
+            }
+            let row = entry as? [String: Any] ?? [:]
+            groups[id, default: [:]][key] = row.filter { !Self.forbidden.contains(Self.normalized($0.key)) }
+        }
+        for (id, group) in groups {
+            var switches = Set<Bool>()
+            var ports = Set<Int>()
+            var primary: Set<Int> = []
+            for (key, row) in group {
+                if let flag = row["enabled"] as? NSNumber, CFGetTypeID(flag) == CFBooleanGetTypeID() {
+                    switches.insert(flag.boolValue)
+                } else {
+                    repairs.insert(id)
+                    switches.insert(true)
+                }
+                if let raw = row["port"] {
+                    if let port = Self.port(raw) {
+                        ports.insert(port)
+                        if Self.normalized(key) == id { primary.insert(port) }
+                    } else {
+                        repairs.insert(id)
+                    }
+                }
+            }
+            let port = primary.min() ?? ports.min() ?? 7890
+            let enabled = switches.contains(true)
+            if enabled && group.values.contains(where: { $0["port"] == nil }) { ports.insert(7890) }
+            if switches.count != 1 || ports.count > 1 { repairs.insert(id) }
+            values[id] = ProviderProxySetting(enabled: enabled, port: port)
+        }
+    }
+
+    func warning(confirmed: Set<String> = []) -> String? {
+        if needsReset { return L10n.tr("代理配置含无效渠道，请恢复默认值") }
+        let pending = repairs.subtracting(confirmed)
+        return pending.isEmpty ? nil : L10n.fmt("请确认这些渠道的代理设置或恢复默认值：{0}",
+                                                pending.sorted().joined(separator: ", "))
+    }
+
+    func merged(_ settings: DaemonSettings, baseline: DaemonSettings, registry: [DaemonProviderMeta],
+                confirmed: Set<String>, reset: Bool) throws -> [String: Any] {
+        let invalid = DaemonConfigError.invalid(L10n.tr("无效的代理渠道"))
+        func target(_ raw: String) throws -> String {
+            guard let id = Self.providerID(raw, registry: registry) else { throw invalid }
+            return id
+        }
+        let registered = Set(registry.map(\.id))
+        var edits: [String: ProviderProxySetting] = [:]
+        if !reset || !confirmed.isEmpty {
+            let ids = Set(try confirmed.map(target))
+            if !reset, let problem = warning(confirmed: ids) { throw DaemonConfigError.invalid(problem) }
+            for (raw, value) in settings.proxy {
+                let id = try target(raw)
+                // A reset discards the old draft, but not explicit edits made after it.
+                if reset && !ids.contains(id) { continue }
+                guard ProviderProxySetting.portRange.contains(value.port) else {
+                    throw DaemonConfigError.invalid(L10n.tr("请检查代理开关和端口（1–65535）"))
+                }
+                if ids.contains(id) || value != baseline.proxy[id] {
+                    if let previous = edits[id], previous != value { throw invalid }
+                    edits[id] = value
+                }
+            }
+            guard ids.isSubset(of: edits.keys) else { throw invalid }
+        }
+        let writing = reset ? registered : registered.union(edits.keys)
+        var result: [String: Any] = [:]
+        for (id, group) in groups where !writing.contains(id) && !repairs.contains(id) {
+            for (raw, row) in group { result[raw] = row }
+        }
+        for id in writing {
+            _ = try target(id)
+            let group = groups[id] ?? [:]
+            var row = group[id] ?? [:]
+            for key in group.keys.sorted(by: >) where key != id {
+                row.merge(group[key] ?? [:]) { first, _ in first }
+            }
+            let value = edits[id] ?? (reset ? nil : values[id]) ?? ProviderProxySetting()
+            row["enabled"] = value.enabled
+            row["port"] = value.port
+            result[id] = row
+        }
+        return result
+    }
+}
+
 struct DaemonSettings: Equatable {
     static let schemaVersion = 1
     static let intervalRange: ClosedRange<Double> = 60...7200
@@ -78,6 +206,8 @@ struct DaemonSettings: Equatable {
     var timeouts: [String: Double] = DaemonSettings.defaultTimeouts
     var retries: [String: Int] = DaemonSettings.defaultRetries
     var providerLanes: [String: String] = DaemonSettings.defaultLanes
+    var proxy: [String: ProviderProxySetting] = [:]
+    var proxyWarning: String?
 
     static var defaults: DaemonSettings { defaults() }
 
@@ -94,7 +224,8 @@ struct DaemonSettings: Equatable {
         return DaemonSettings(
             timeouts: timeouts,
             retries: retries,
-            providerLanes: lanes
+            providerLanes: lanes,
+            proxy: lanes.mapValues { _ in ProviderProxySetting() }
         )
     }
 
@@ -180,6 +311,44 @@ final class DaemonConfigStore {
     static let fileName = "daemon-config.json"
     static let lockFileName = "daemon-config.json.lock"
     static let snapshotFileName = "quota-snapshot.json"
+    private static let byteLimit = 256 * 1024
+
+    static func parseSystemProxyPort(_ output: String) -> Int? {
+        var fields: [String: String] = [:]
+        for line in output.split(whereSeparator: \.isNewline) {
+            guard let split = line.firstIndex(of: ":") else { continue }
+            let key = line[..<split].trimmingCharacters(in: .whitespaces)
+            fields[key] = line[line.index(after: split)...].trimmingCharacters(in: .whitespaces)
+        }
+        for scheme in ["HTTPS", "HTTP"] {
+            guard fields[scheme + "Enable"] == "1", let host = fields[scheme + "Proxy"],
+                  host == "127.0.0.1" || host == "localhost",
+                  let port = ProviderProxySetting.parsePort(fields[scheme + "Port"] ?? "") else { continue }
+            return port
+        }
+        return nil
+    }
+
+    static func detectSystemProxyPort() -> Int? {
+        let process = Process()
+        let output = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/usr/sbin/scutil")
+        process.arguments = ["--proxy"]
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
+        let finished = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in finished.signal() }
+        do { try process.run() } catch { return nil }
+        guard finished.wait(timeout: .now() + 2) == .success else {
+            if process.isRunning { process.terminate() }
+            return nil
+        }
+        guard process.terminationStatus == 0,
+              let data = try? output.fileHandleForReading.readToEnd(),
+              let text = String(data: data, encoding: .utf8) else { return nil }
+        return parseSystemProxyPort(text)
+    }
 
     static var defaultURL: URL {
         FileManager.default.homeDirectoryForCurrentUser
@@ -227,12 +396,16 @@ final class DaemonConfigStore {
         registry: [DaemonProviderMeta] = DaemonProviderMeta.builtInDefaults,
         baseline: DaemonSettings? = nil,
         reassignments: [String: String] = [:],
-        reset: Bool = false
+        reset: Bool = false,
+        confirmedProxyProviders: Set<String> = []
     ) throws -> DaemonSettings {
         try withLock {
             var document = try readDocument()
-            let latest = Self.settings(from: document, registry: registry)
+            let proxy = ProxyDocument(document, registry: registry)
+            let latest = Self.settings(from: document, registry: registry, proxy: proxy)
             let base = baseline ?? .defaults(for: registry)
+            document["proxy"] = try proxy.merged(settings, baseline: base, registry: registry,
+                                                  confirmed: confirmedProxyProviders, reset: reset)
             let conflict = DaemonConfigError.invalid(L10n.tr("采集通道已变化，请重新打开设置后确认。"))
             var result = reset ? settings : latest
             if !reset {
@@ -293,6 +466,9 @@ final class DaemonConfigStore {
             try merge("provider_retries", result.retries)
             try merge("provider_lanes", result.providerLanes)
             let data = try JSONSerialization.data(withJSONObject: document, options: [.prettyPrinted, .sortedKeys])
+            guard data.count <= Self.byteLimit else {
+                throw DaemonConfigError.invalid(L10n.tr("采集配置须为不超过 256 KiB 的普通文件"))
+            }
             try writeAtomically(data)
             return Self.settings(from: document, registry: registry)
         }
@@ -306,18 +482,19 @@ final class DaemonConfigStore {
     // MARK: - Internals
 
     private func readDocument() throws -> [String: Any] {
-        guard FileManager.default.fileExists(atPath: fileURL.path) else { return [:] }
-        let data: Data
-        do {
-            data = try Data(contentsOf: fileURL)
-        } catch {
-            throw DaemonConfigError.corrupt(path: fileURL.path)
-        }
-        guard !data.isEmpty,
+        let corrupt = DaemonConfigError.corrupt(path: fileURL.path)
+        let fd = open(fileURL.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        if fd < 0 && errno == ENOENT { return [:] }
+        guard fd >= 0 else { throw corrupt }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? handle.close() }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+              info.st_size > 0, info.st_size <= Self.byteLimit,
+              let data = try? handle.read(upToCount: Self.byteLimit + 1), data.count == info.st_size,
               let object = try? JSONSerialization.jsonObject(with: data),
-              let document = object as? [String: Any] else {
-            throw DaemonConfigError.corrupt(path: fileURL.path)
-        }
+              let document = object as? [String: Any],
+              (document["proxy"] ?? [:]) is [String: Any] else { throw corrupt }
         return document
     }
 
@@ -336,9 +513,13 @@ final class DaemonConfigStore {
 
     private static func settings(
         from document: [String: Any],
-        registry: [DaemonProviderMeta]
+        registry: [DaemonProviderMeta],
+        proxy: ProxyDocument? = nil
     ) -> DaemonSettings {
         var settings = DaemonSettings.defaults(for: registry)
+        let policy = proxy ?? ProxyDocument(document, registry: registry)
+        settings.proxy.merge(policy.values) { _, value in value }
+        settings.proxyWarning = policy.warning()
         let rows = readRows(document)
         if rows.isEmpty {
             for (index, lane) in settings.pollingLanes.enumerated() {

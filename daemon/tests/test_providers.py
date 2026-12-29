@@ -843,3 +843,70 @@ def test_kimi_shared_month_uses_only_its_own_reset(kimi_refresh, alias):
     assert read(limit_month_total={"used_ratio": 1, alias: old}) == [(0, None)]
     assert read(limit_month_total={"used_ratio": "0_1", "reset_time": old}) == []
     assert read(limit_month_total={"used_ratio": 0, "reset_time": new, alias: old}) == [(100, new)]
+
+
+@pytest.mark.parametrize("failure", ["blocked", "refused"])
+def test_protected_http_providers_never_retry_outside_tunnel(tmp_path, monkeypatch, failure):
+    from ai_quota_daemon import proxy_guard as guard
+
+    auth = tmp_path / ".codex" / "auth.json"
+    auth.parent.mkdir()
+    auth.write_text(json.dumps({"access_token": "sample"}))
+    cred = tmp_path / ".kimi" / "credentials" / "kimi-code.json"
+    cred.parent.mkdir(parents=True)
+    cred.write_text(json.dumps({"access_token": "sample", "refresh_token": "demo"}))
+    monkeypatch.setenv("MINIMAX_CODING_API_KEY", "sample")
+    monkeypatch.setenv("WORKBUDDY_COOKIE", "sample=demo")
+    monkeypatch.setattr("urllib.request.urlopen", lambda *a, **kw: pytest.fail("direct request"))
+    route = guard.ProxyRoute(True, 7892)
+    seen = []
+
+    class Endpoint:
+        def open(self, req, timeout):
+            seen.append(req.full_url)
+            if len(seen) == 1 and provider.provider_id == "kimi":
+                raise urllib.error.HTTPError(req.full_url, 401, "relogin", {}, None)
+            if len(seen) == 1 and provider.provider_id == "workbuddy":
+                return _FakeHTTPResp({"code": 0, "data": {"Packages": [{"CapacityUnit": "Credits",
+                    "CycleTotalCapacity": 100, "CycleRemainCapacity": 50, "PackageCode": "plan"}]}})
+            if failure == "refused":
+                raise urllib.error.URLError("tunnel refused")
+            raise guard.ProxyBlockedError()
+
+    def opener(actual, **kwargs):
+        assert actual == route
+        return Endpoint()
+
+    monkeypatch.setattr(guard, "tunnel_opener", opener)
+    for provider, count in [(CodexProvider(), 1), (MiniMaxProvider(), 1), (WorkBuddyProvider(), 2), (KimiProvider(), 2)]:
+        seen.clear()
+        if failure == "blocked":
+            with pytest.raises(guard.ProxyBlockedError):
+                provider.fetch(tmp_path, 2, proxy_route=route)
+        else:
+            result = provider.fetch(tmp_path, 2, proxy_route=route)[0]
+            assert (result.status, result.error_code) == ("error", "network")
+        assert len(seen) == count
+
+
+@pytest.mark.parametrize("provider,bin_var", [(AntigravityProvider(), "AGY_BIN"), (BailianProvider(), "BL_BIN")])
+def test_proxy_rechecks_before_cli_fallback(provider, bin_var, tmp_path, monkeypatch):
+    from ai_quota_daemon import proxy_guard as guard
+
+    exe = tmp_path / "stub"
+    exe.write_text("#!/bin/sh\necho 'unknown subcommand: usage' >&2\nexit 2\n")
+    exe.chmod(0o700)
+    monkeypatch.setenv(bin_var, str(exe))
+    probes, launches = [], []
+    popen = subprocess.Popen
+
+    def record(cmd, **kwargs):
+        launches.append(kwargs["env"])
+        return popen(cmd, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", record)
+    monkeypatch.setattr(guard, "probe", lambda p: probes.append(p) or len(probes) == 1)
+    with pytest.raises(guard.ProxyBlockedError):
+        provider.fetch(tmp_path, 3, proxy_route=guard.ProxyRoute(True, 7894))
+    assert probes == [7894, 7894] and len(launches) == 1
+    assert launches[0]["https_proxy"] == "http://127.0.0.1:7894"

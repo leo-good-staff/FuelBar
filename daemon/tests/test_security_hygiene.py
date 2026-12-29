@@ -84,7 +84,7 @@ RAW_HOME = {str(tmp_path)!r}
 TEMP_AO = {str((tmp_path / ".ao").resolve())!r}
 TEMP_CODEX = {str((tmp_path / ".codex").resolve())!r}
 TEMP_CONFIG = {str((tmp_path / ".config").resolve())!r}
-BLOCKED_BASENAMES = {{"auth.json", "kimi-code.json", "workbuddy-session.json", "minimax.json", "running.json", "MODEL-POOLS.json", "local-registry.json", "registry.json"}}
+BLOCKED_BASENAMES = {{".credentials.json", "auth.json", "kimi-code.json", "workbuddy-session.json", "minimax.json", "running.json", "MODEL-POOLS.json", "local-registry.json", "registry.json"}}
 violations = []
 BLOCKED_EVENTS = (
     "socket.connect",

@@ -284,6 +284,14 @@
     "固定 {0}": "Pinned {0}",
     "固定 无效账号": "Pinned invalid account",
     "该来源无此账号，请重新选择": "Account not found for this source. Select another account.",
-    "来源已更改，请重新选择账号": "Source changed. Select the account again."
+    "来源已更改，请重新选择账号": "Source changed. Select the account again.",
+    "待激活": "Ready",
+    "已重置": "Reset",
+    "🔥 24h冲刺": "🔥 24h Surge",
+    "🔥 24h冲刺 ↑{0}": "🔥 24h Surge ↑{0}",
+    "🔥24h ↑升档": "🔥24h ↑Max",
+    "🔥24h 满配": "🔥24h Max",
+    "官方重置预告：{0}": "Official reset in {0}",
+    "重置卡截止：{0}": "Banked reset expires in {0}"
   }
 }

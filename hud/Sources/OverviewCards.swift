@@ -128,7 +128,8 @@ struct OverviewCard: View {
                                        pairedAccount: paired.map { loader.overviewAccount(for: $0.channel) },
                                        onCycle: editing ? nil : { step in
                                            if canNavigate { loader.cycleAccount(channels: members.map(\.id), step: step) }
-                                       }, localeRevision: loader.localeRevision)
+                                       }, localeRevision: loader.localeRevision,
+                                       radarNow: loader.radarNow)
             Group {
                 if channel.id == "workbuddy" && reading.alert?.code == "relogin" {
                     if editing { content.allowsHitTesting(false) }

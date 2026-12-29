@@ -56,7 +56,7 @@ struct DaemonConfigTests {
         check(defaults.retries["codex"] == 1, "default codex retries")
         check(defaults.providerLanes["antigravity"] == "slow", "default antigravity lane slow")
         check(defaults.providerLanes["codex"] == "fast", "default codex lane fast")
-        check(DaemonProviderMeta.builtInDefaults.count == 6, "six built-in providers")
+        check(DaemonProviderMeta.builtInDefaults.count == 7, "seven built-in providers")
         check(DaemonProvider.canonical("agy") == "antigravity", "agy alias")
         check(DaemonProvider.canonical("bailian") == "alibabatokenplan", "bailian alias")
         check(DaemonProvider.canonical("codebuddy") == "workbuddy", "codebuddy alias")
@@ -193,6 +193,205 @@ struct DaemonConfigTests {
         var emptyThrew = false
         do { _ = try empty.load() } catch { emptyThrew = true }
         check(emptyThrew, "empty file treated as corrupt")
+
+        let unsafe = store("unsafe")
+        for raw in [#"{"proxy":null}"#, #"{"proxy":[]}"#, #"{"proxy":1}"#, "[]",
+                    "{}" + String(repeating: " ", count: 262143)] {
+            write(raw, to: unsafe)
+            check((try? unsafe.load()) == nil && (try? unsafe.save(defaults)) == nil &&
+                  (try? unsafe.reset()) == nil, "W1 load/save/reset refused")
+            check((try? Data(contentsOf: unsafe.fileURL)) == Data(raw.utf8), "W1 preserves original bytes")
+        }
+        let fm = FileManager.default
+        for kind in ["link", "directory", "fifo"] {
+            try! fm.removeItem(at: unsafe.fileURL)
+            switch kind {
+            case "link": try! fm.createSymbolicLink(at: unsafe.fileURL, withDestinationURL: saved.fileURL)
+            case "directory": try! fm.createDirectory(at: unsafe.fileURL, withIntermediateDirectories: false)
+            default: check(mkfifo(unsafe.fileURL.path, 0o600) == 0, "FIFO fixture")
+            }
+            let attributes = try! fm.attributesOfItem(atPath: unsafe.fileURL.path)
+            check((try? unsafe.load()) == nil && (try? unsafe.save(defaults)) == nil &&
+                  (try? unsafe.reset()) == nil, "W1 refuses \(kind)")
+            let after = try! fm.attributesOfItem(atPath: unsafe.fileURL.path)
+            check(after[.systemFileNumber] as? NSNumber == attributes[.systemFileNumber] as? NSNumber,
+                  "W1 preserves \(kind)")
+        }
+
+        let proxyStore = store("proxy")
+        func proxies() -> [String: Any] { document(proxyStore)["proxy"] as? [String: Any] ?? [:] }
+        let proxyModel = DaemonSettingsModel(store: proxyStore, snapshotURL: nil)
+        let good = #""antigravity":{"enabled":true,"port":7892,"future":1," AUTH ":1}"#
+        let alias = #"" AGY ":{"enabled":true,"port":7892,"extra":2}"#
+        for pair in [good + "," + alias, alias + "," + good] {
+            write("""
+            {"proxy":{\(pair),"claude-code":{"enabled":true}," HOST ":1,
+              "offline":{"enabled":true,"port":65535,"ext":3,"url":1,"SOCKS":1}}}
+            """, to: proxyStore)
+            proxyModel.reload()
+            proxyModel.setMinutes("fast", 6)
+            check(proxyModel.save(), "valid aliases save")
+            let proxy = proxies()
+            let agy = proxy["antigravity"] as? NSDictionary
+            check(proxy[" AGY "] == nil && proxy[" HOST "] == nil &&
+                  agy?.isEqual(to: ["enabled": true, "port": 7892, "future": 1, "extra": 2]) == true,
+                  "canonicalize, purge forbidden fields and retain extensions")
+            check((proxy["claude-code"] as? NSDictionary)?.isEqual(to: ["enabled": true, "port": 7890]) == true,
+                  "default enabled port")
+            check((proxy["offline"] as? NSDictionary)?.isEqual(to: ["enabled": true, "port": 65535, "ext": 3]) == true,
+                  "offline extensions preserved")
+        }
+        for key in [" Enabled ", "port", "providers", "reset_radar", "bad id", "_a", String(repeating: "a", count: 49)] {
+            let raw = """
+            {"proxy":{"\(key)":{},"codex":{"enabled":true,"port":1},"future":{"enabled":false,"ext":3},"broken":[]}}
+            """
+            write(raw, to: proxyStore)
+            proxyModel.reload()
+            check(proxyModel.loadError == nil && !proxyModel.save(), "W2 only reset can repair")
+            check((try? Data(contentsOf: proxyStore.fileURL)) == Data(raw.utf8), "W2 preserves original")
+            proxyModel.restoreDefaults()
+            check(proxyModel.save(), "W2 reset available")
+            let proxy = proxies()
+            check(proxy.count == 8 && proxy["broken"] == nil && proxy[key] == nil &&
+                  (proxy["future"] as? NSDictionary)?.isEqual(to: ["enabled": false, "ext": 3]) == true &&
+                  (proxy["codex"] as? NSDictionary)?.isEqual(to: ["enabled": false, "port": 7890]) == true,
+                  "reset keeps only healthy offline entries and registered defaults")
+        }
+        for bad in [#"{"enabled":true,"port":7893}"#, #"{"enabled":false,"port":7892}"#,
+                    #"{"enabled":1}"#, "{}", "null", "[]"] {
+            let other = #"" AGY-GEMINI ":"# + bad
+            for pair in [good + "," + other, other + "," + good] {
+                write(#"{"proxy":{\#(pair)}}"#, to: proxyStore)
+                check((try? proxyStore.save(defaults)) == nil, "W3 refuses stale unrelated write")
+                check((try? proxyStore.reset()) != nil && proxies()[" AGY-GEMINI "] == nil, "W3 reset folds aliases")
+            }
+        }
+        for port in ["true", "7890.0", #""7890""#, "0", "65536", "null"] {
+            for enabled in ["true", "false"] {
+                write(#"{"proxy":{"codex":{"enabled":\#(enabled),"port":\#(port)}}}"#, to: proxyStore)
+                check((try? proxyStore.save(defaults)) == nil, "W3 refuses invalid port \(port)")
+            }
+        }
+
+        write("""
+        {"proxy":{"codex":{"enabled":false,"port":"7890"},"agy":{"enabled":false,"port":1},
+          "antigravity":{"enabled":false,"port":7892},"claude-code":{"enabled":true,"port":7893}}}
+        """, to: proxyStore)
+        var draft = try! proxyStore.load()
+        check(draft.proxy["codex"] == ProviderProxySetting() &&
+              draft.proxy["antigravity"] == ProviderProxySetting(enabled: false, port: 7892),
+              "disabled invalid port fallback and canonical port priority")
+        check((try? proxyStore.save(draft, confirmedProxyProviders: ["codex"])) == nil, "all W3 IDs required")
+        check((try? proxyStore.save(draft, confirmedProxyProviders: ["codex", "antigravity"])) != nil,
+              "explicit same-value confirmation repairs disabled proxies")
+        check(proxies()["agy"] == nil && (proxies()["codex"] as? [String: Any])?["port"] as? Int == 7890,
+              "same-value repair persisted")
+        let before = try! proxyStore.load()
+        write(#"{"proxy":{"kimi":{"enabled":true,"port":1}}}"#, to: proxyStore)
+        draft = before
+        draft.proxy["claude-code"] = ProviderProxySetting(enabled: true, port: 7894)
+        let proxyMerged = try! proxyStore.save(draft, baseline: before, confirmedProxyProviders: ["claude-code"])
+        check(proxyMerged.proxy["kimi"] == ProviderProxySetting(enabled: true, port: 1) &&
+              proxyMerged.proxy["claude-code"] == ProviderProxySetting(enabled: true, port: 7894), "keep latest neighbor")
+        for key in ["host", " URL ", "socks", "AUTH", "port", "bad id"] {
+            check((try? proxyStore.save(defaults, confirmedProxyProviders: [key])) == nil, "invalid proxy target")
+        }
+        rejects({ $0.proxy["codex"] = ProviderProxySetting(enabled: false, port: 0) }, "zero proxy port")
+        rejects({ $0.proxy["codex"] = ProviderProxySetting(enabled: true, port: 65536) }, "large proxy port")
+
+        let http = "  HTTPEnable : 1\n HTTPProxy : localhost\n HTTPPort : 1\n"
+        let https = "HTTPSEnable : 1\nHTTPSProxy : 127.0.0.1\nHTTPSPort : 65535"
+        let parsePort = DaemonConfigStore.parseSystemProxyPort
+        check(parsePort(http + https) == 65535, "prefer local HTTPS")
+        check(parsePort(http + https.replacingOccurrences(of: "65535", with: "65536")) == 1, "HTTP fallback")
+        for bad in ["0", "-1", "65536", "7890.0", "true", "７８９０", "+7890", "7890xyz"] {
+            check(parsePort(https.replacingOccurrences(of: "65535", with: bad)) == nil, "invalid system port")
+        }
+        for bad in [http.replacingOccurrences(of: "localhost", with: "proxy.example"),
+                    http.replacingOccurrences(of: "localhost", with: "::1"),
+                    http.replacingOccurrences(of: "Enable : 1", with: "Enable : 0"),
+                    http.replacingOccurrences(of: "HTTP", with: "SOCKS"),
+                    "ProxyAutoConfigEnable : 1\nProxyAutoConfigURLString : http://localhost:7892"] {
+            check(parsePort(bad) == nil, "reject remote, disabled, SOCKS or PAC")
+        }
+        write(#"{"proxy":{"codex":{"enabled":false,"port":"7890"}}}"#, to: proxyStore)
+        proxyModel.reload()
+        check(proxyModel.proxyWarning != nil && proxyModel.loadError == nil, "recoverable warning")
+        proxyModel.setProxyPort("codex", to: "7890")
+        check(proxyModel.save() && proxyModel.proxyWarning == nil, "same port confirmed in model")
+        proxyModel.setProxyEnabled("claude-code", to: true)
+        proxyModel.setProxyPort("claude-code", to: "7890.0")
+        check(!proxyModel.save(), "no floating point draft")
+        proxyModel.setProxyPort("claude-code", to: "7893")
+        check(proxyModel.save(), "individual provider enabled")
+        let savedProxyBytes = try! Data(contentsOf: proxyStore.fileURL)
+        proxyModel.readSystemProxy { nil }
+        check(proxyModel.proxyPorts["claude-code"] == "7893", "failed probe leaves draft unchanged")
+        proxyModel.readSystemProxy { 7892 }
+        check(proxyModel.proxyPorts["codex"] == "7892" && proxyModel.proxyPorts["claude-code"] == "7892" &&
+              (try? Data(contentsOf: proxyStore.fileURL)) == savedProxyBytes, "system proxy only fills drafts")
+        check(proxyModel.save(), "save detected ports")
+        let detected = try! proxyStore.load()
+        check(detected.proxy["codex"] == ProviderProxySetting(enabled: false, port: 7892) &&
+              detected.proxy["claude-code"] == ProviderProxySetting(enabled: true, port: 7892),
+              "fill keeps each independent switch")
+        proxyModel.restoreDefaults()
+        check((try? proxyStore.load()) == detected && proxyModel.save() &&
+              (try? proxyStore.load())?.proxy == defaults.proxy, "reset proxies only on save")
+
+        for needsRepair in [false, true] {
+            let invalid = needsRepair ? #""port":1,"broken":[],"# : ""
+            write("""
+            {"proxy":{\(invalid)"codex":{"enabled":true,"port":7892},"kimi":{"enabled":true,"port":7893},
+              "future":{"enabled":false,"ext":3}}}
+            """, to: proxyStore)
+            proxyModel.reload()
+            check((proxyModel.proxyWarning != nil) == needsRepair, "reset fixture warning")
+            proxyModel.setProxyPort("kimi", to: "8888")
+            proxyModel.restoreDefaults()
+            proxyModel.setProxyEnabled("codex", to: true)
+            if needsRepair { proxyModel.setProxyPort("codex", to: "7892") }
+            proxyModel.setMinutes("fast", 9)
+            check(proxyModel.save(), "save explicit proxy edits after reset")
+            let saved = proxies()
+            let port = needsRepair ? 7892 : 7890
+            check((saved["codex"] as? NSDictionary)?.isEqual(to: ["enabled": true, "port": port]) == true &&
+                  proxyModel.proxyEnabled["codex"] == true && proxyModel.proxyPorts["codex"] == String(port),
+                  "post-reset proxy edits persist on disk and in the HUD")
+            check(defaults.proxy.keys.filter { $0 != "codex" }.allSatisfy {
+                (saved[$0] as? NSDictionary)?.isEqual(to: ["enabled": false, "port": 7890]) == true
+            }, "reset discards older edits and resets all other registered proxies")
+            check(saved["port"] == nil && saved["broken"] == nil && proxyModel.proxyWarning == nil &&
+                  (saved["future"] as? NSDictionary)?.isEqual(to: ["enabled": false, "ext": 3]) == true &&
+                  number(document(proxyStore)["fast_interval_sec"]) == 540,
+                  "post-reset edits keep W2/W3 cleanup, healthy offline entries and lane edits")
+        }
+
+        var resetDraft = defaults
+        resetDraft.proxy["codex"] = ProviderProxySetting(port: 8900)
+        resetDraft.proxy["kimi"] = ProviderProxySetting(enabled: true, port: 8888)
+        let resetResult = try! proxyStore.save(resetDraft, reset: true, confirmedProxyProviders: ["codex"])
+        check(resetResult.proxy["codex"] == ProviderProxySetting(port: 8900) &&
+              resetResult.proxy["kimi"] == ProviderProxySetting(),
+              "only confirmed edits override reset even with a full proxy draft")
+
+        write("""
+        {"proxy":{"antigravity":{"enabled":false},"agy":{"enabled":false,"port":8901},
+          "agy-claude":{"enabled":false,"port":8900}}}
+        """, to: proxyStore)
+        let disabledAliases = try! proxyStore.load()
+        check(disabledAliases.proxyWarning != nil &&
+              disabledAliases.proxy["antigravity"] == ProviderProxySetting(enabled: false, port: 8900),
+              "prefer smallest explicit alias port to implicit default")
+        write(#"{"proxy":{" ANTIGRAVITY ":{"enabled":false,"port":8901},"agy":{"enabled":false,"port":1}}}"#,
+              to: proxyStore)
+        check((try? proxyStore.load())?.proxy["antigravity"] == ProviderProxySetting(enabled: false, port: 8901),
+              "normalized canonical key before aliases")
+        let fullFile = #"{"future":"\#(String(repeating: "x", count: 262144 - 13))"}"#
+        write(fullFile, to: proxyStore)
+        check(fullFile.utf8.count == 262144 && (try? proxyStore.load()) != nil, "exactly 256 KiB readable")
+        check((try? proxyStore.save(defaults)) == nil &&
+              (try? Data(contentsOf: proxyStore.fileURL)) == Data(fullFile.utf8), "never write unreadable file")
 
         let race = store("race")
         let deleting = DaemonSettingsModel(store: race, snapshotURL: nil)

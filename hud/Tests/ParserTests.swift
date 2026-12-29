@@ -154,6 +154,8 @@ private let sampleAO = """
 
 func runParserTests() -> Int32 {
     testStandaloneQuota()
+    testResetRadar()
+    testResetRadarR1()
     let snap = WidgetSnapshotParser.parse(dict(sampleWidget), now: fixedNow)
 
     // MARK: widget snapshot — full 7-channel happy path from usageRows
@@ -747,21 +749,21 @@ func runParserTests() -> Int32 {
 
     check(RefreshStreamParser.channelIDs(forProvider: "antigravity") == ["agy-gemini", "agy-claude"],
           "antigravity maps to both agy cards")
-    for one in ["codex", "alibabatokenplan", "minimax", "kimi", "workbuddy"] {
+    for one in ["codex", "alibabatokenplan", "minimax", "kimi", "workbuddy", "claude-code"] {
         check(RefreshStreamParser.channelIDs(forProvider: one) == [one], "\(one) maps 1:1")
     }
     check(RefreshStreamParser.channelIDs(forProvider: "unknown").isEmpty, "unknown provider maps to nothing")
     check(Set(RefreshStreamParser.allChannelIDs) == [
-        "codex", "agy-gemini", "agy-claude", "kimi", "alibabatokenplan", "minimax", "workbuddy",
-    ], "all 7 channel ids derived from the 6 providers")
-    check(RefreshStreamParser.allProviders.count == 6, "6 providers are refreshed concurrently")
+        "codex", "agy-gemini", "agy-claude", "kimi", "alibabatokenplan", "minimax", "workbuddy", "claude-code",
+    ], "all 8 channel ids derived from the 7 providers")
+    check(RefreshStreamParser.allProviders.count == 7, "7 providers are refreshed concurrently")
 
     let pendingAfterAgy = RefreshStreamParser.pendingChannelIDs(
         fromProviders: ["minimax", "kimi", "workbuddy"])
     check(pendingAfterAgy == ["minimax", "kimi", "workbuddy"],
           "finished antigravity clears both agy cards")
     let pendingAll = RefreshStreamParser.pendingChannelIDs(fromProviders: RefreshStreamParser.allProviders)
-    check(pendingAll.count == 7, "all providers pending means 7 waiting cards")
+    check(pendingAll.count == 8, "all providers pending means 8 waiting cards")
     check(RefreshStreamParser.pendingChannelIDs(fromProviders: []).isEmpty, "no pending means no waiting cards")
 
     // MARK: - 顶栏进度文字
@@ -1465,6 +1467,405 @@ private func testPacingConfigVersionCompatibility() {
     }
 }
 
+// MARK: - Reset radar, live countdown and expired surge masking
+
+private func testResetRadar() {
+    // formatCountdown: <= 6 ASCII characters, identical to ai_quota_tui.format_countdown.
+    check(ParserUtil.formatCountdown(0) == nil && ParserUtil.formatCountdown(-5) == nil
+          && ParserUtil.formatCountdown(.nan) == nil, "countdown rejects non-positive seconds")
+    check(ParserUtil.formatCountdown(0.5) == "<1m" && ParserUtil.formatCountdown(59.9) == "<1m", "countdown under a minute")
+    check(ParserUtil.formatCountdown(60) == "1m" && ParserUtil.formatCountdown(2520) == "42m"
+          && ParserUtil.formatCountdown(3599) == "59m", "countdown minutes")
+    check(ParserUtil.formatCountdown(3600) == "1h00m" && ParserUtil.formatCountdown(51720) == "14h22m"
+          && ParserUtil.formatCountdown(86399) == "23h59m", "countdown hours")
+    check(ParserUtil.formatCountdown(86400) == "1d00h" && ParserUtil.formatCountdown(225360) == "2d14h",
+          "countdown days")
+    check(ParserUtil.formatCountdown(86400 * 100) == nil, "countdown beyond 99 days falls back")
+    for seconds in [0.5, 59, 60, 3599, 3600, 86399, 86400, 225360] {
+        if let text = ParserUtil.formatCountdown(seconds) {
+            check(text.count <= 6 && text.allSatisfy(\.isASCII), "countdown \(text) fits six columns")
+        }
+    }
+
+    // effectiveReset keeps the baseline text unless a valid radar supplies a future target.
+    let week = GaugeDatum(period: "周", remaining: 63, resetText: "12-30", resetStyle: .normal, periodID: "week")
+    check(week.effectiveReset(now: fixedNow) == ("12-30", .normal), "gauge without radar keeps baseline")
+    var live = week
+    live.radarTargetAt = fixedNow.addingTimeInterval(432000)
+    live.radarGeneratedAt = fixedNow.addingTimeInterval(-60)
+    live.radarExpiresAt = fixedNow.addingTimeInterval(600)
+    check(live.effectiveReset(now: fixedNow) == ("5d00h", .normal), "weekly countdown beyond 24h stays normal")
+    live.radarTargetAt = fixedNow.addingTimeInterval(3600)
+    check(live.effectiveReset(now: fixedNow) == ("1h00m", .hourly), "weekly countdown within 24h is highlighted")
+    check(live.effectiveReset(now: fixedNow.addingTimeInterval(601)).text == "12-30",
+          "expired radar falls back to baseline")
+    live.radarTargetAt = fixedNow.addingTimeInterval(-1)
+    check(live.effectiveReset(now: fixedNow).text == "12-30", "passed target falls back to baseline")
+    live.radarTargetAt = fixedNow.addingTimeInterval(3600)
+    live.radarGeneratedAt = fixedNow.addingTimeInterval(1)
+    check(live.effectiveReset(now: fixedNow).text == "12-30", "future generated_at disables the radar")
+    var idle = GaugeDatum(period: "5h", remaining: 100, resetText: "满额", resetStyle: .muted, periodID: "5h")
+    idle.idle5hReady = true
+    check(idle.effectiveReset(now: fixedNow) == ("满额", .muted), "idle flag without radar keeps 满额")
+    idle.radarGeneratedAt = fixedNow
+    idle.radarExpiresAt = fixedNow.addingTimeInterval(600)
+    check(idle.effectiveReset(now: fixedNow) == (L10n.tr("待激活"), .muted), "idle 5h reads 待激活")
+
+    // Sidecar contract: schema, lifetime window, single O_NOFOLLOW handle capped at 256 KiB.
+    let fm = FileManager.default
+    let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: dir) }
+    let url = dir.appendingPathComponent("reset-radar.json")
+    let weekTarget = fixedNow.addingTimeInterval(72000), dayTarget = fixedNow.addingTimeInterval(21600)
+    let noticeTarget = fixedNow.addingTimeInterval(43200)
+    var radarRoot: [String: Any] = [
+        "schema_version": 1, "generated_at": iso(fixedNow.addingTimeInterval(-60)),
+        "expires_at": iso(fixedNow.addingTimeInterval(600)),
+        "channels": [
+            "codex": [
+                "official_event": ["event_id": "openai:advance_notice:2099-01-01", "kind": "advance_notice",
+                                   "target_at": iso(noticeTarget), "occurred_at": NSNull()],
+                "accounts": [
+                    "acc_0123456789ab": ["gauges": ["week": iso(weekTarget), "day": iso(dayTarget)],
+                                         "just_reset_until": NSNull(), "idle_5h_ready": false],
+                    "default": ["gauges": ["week": iso(fixedNow.addingTimeInterval(864000))]]
+                ]
+            ] as [String: Any]
+        ] as [String: Any],
+        "ao_surge": [
+            "providers": ["codex": ["target_at": iso(noticeTarget), "kind": "advance_notice"]],
+            "quota_buckets": ["codex::acc_0123456789ab": ["weekly": iso(weekTarget), "monthly": NSNull()]]
+        ] as [String: Any]
+    ]
+    let radar = ResetRadarSnapshot.parse(radarRoot, now: fixedNow)
+    // Surge masking needs a sidecar that still carries a live target for every surging candidate.
+    var surgeRoot = radarRoot
+    surgeRoot["ao_surge"] = [
+        "providers": ["codex": ["target_at": iso(noticeTarget), "kind": "advance_notice"],
+                      "kimi-code": ["target_at": iso(fixedNow.addingTimeInterval(72000)), "kind": "advance_notice"]],
+        "quota_buckets": ["codex::acc_0123456789ab": ["weekly": iso(weekTarget), "monthly": NSNull()],
+                          "bailian::default": ["weekly": iso(fixedNow.addingTimeInterval(72000)), "monthly": NSNull()]]
+    ] as [String: Any]
+    let surgeRadar = ResetRadarSnapshot.parse(surgeRoot, now: fixedNow)
+    check(surgeRadar != nil, "surge radar fixture parses")
+    check(radar != nil && radar?.isValid(at: fixedNow) == true
+          && radar?.isValid(at: fixedNow.addingTimeInterval(600)) == false, "radar parses and honours its window")
+    check(radar?.target(for: "codex", periodID: "week", accountKey: "acc_0123456789ab") == weekTarget,
+          "radar keeps per-account gauge targets")
+    check(radar?.channels["codex"]?.officialEvent?.kind == "advance_notice"
+          && radar?.channels["codex"]?.officialEvent?.targetAt == noticeTarget, "radar parses the official event")
+    check(radar?.targets(provider: "codex", accountKey: "acc_0123456789ab") == [noticeTarget, weekTarget].sorted(),
+          "radar targets combine provider notice and same-account bucket")
+    check(radar?.targets(provider: "codex", accountKey: "default") == [noticeTarget],
+          "radar provider notice applies to any account of the provider")
+    check(radar?.targets(provider: "kimi-code", accountKey: "default") == [], "radar has no targets for other providers")
+    var wrongSchema = radarRoot
+    wrongSchema["schema_version"] = 2
+    check(ResetRadarSnapshot.parse(wrongSchema, now: fixedNow) == nil, "radar rejects other schema versions")
+    var tooLong = radarRoot
+    tooLong["expires_at"] = iso(fixedNow.addingTimeInterval(7200))
+    check(ResetRadarSnapshot.parse(tooLong, now: fixedNow) == nil, "radar rejects a lifetime beyond 7200s")
+    var future = radarRoot
+    future["generated_at"] = iso(fixedNow.addingTimeInterval(1))
+    check(ResetRadarSnapshot.parse(future, now: fixedNow) == nil, "radar rejects a future generated_at")
+    let radarData = try! JSONSerialization.data(withJSONObject: radarRoot)
+    try! radarData.write(to: url)
+    check(ResetRadarSnapshot.load(from: url, now: fixedNow) != nil, "radar loads from disk")
+    let padded = radarData + Data(repeating: 32, count: ResetRadarSnapshot.byteLimit - radarData.count)
+    try! padded.write(to: url)
+    check(ResetRadarSnapshot.load(from: url, now: fixedNow) != nil, "radar accepts exactly 256 KiB")
+    try! (padded + Data([32])).write(to: url)
+    check(ResetRadarSnapshot.load(from: url, now: fixedNow) == nil, "radar rejects 256 KiB + 1")
+    let link = dir.appendingPathComponent("link.json")
+    try! fm.createSymbolicLink(at: link, withDestinationURL: url)
+    check(ResetRadarSnapshot.load(from: link, now: fixedNow) == nil, "radar refuses symlinks")
+    try! fm.removeItem(at: link)
+
+    // applyingRadar overlays the sidecar onto the projected widget without touching baseline text.
+    func card(_ id: String, _ gauges: [GaugeDatum]) -> ChannelQuota {
+        ChannelQuota(id: id, name: id, gauges: gauges, subText: nil, detailTooltip: nil, isStale: false)
+    }
+    let anonymous = WidgetSnapshot(generatedAt: fixedNow, channels: [card("codex", [week])])
+    let projected = anonymous.applyingRadar(radar, now: fixedNow).channels[0]
+    check(projected.gauges[0].resetText == "12-30" && projected.gauges[0].resetStyle == .normal,
+          "radar keeps the baseline reset text")
+    check(projected.gauges[0].effectiveReset(now: fixedNow).text == "10d00h"
+          && projected.radarEvent?.targetAt == noticeTarget, "anonymous account reads the default radar entry")
+    check(projected.radarSign(now: fixedNow, narrow: false)?.text == "⚡ 12h00m", "card sign shows the notice countdown")
+    check(projected.radarSign(now: fixedNow, narrow: true)?.text == "⚡", "narrow card sign collapses to the bolt")
+    check(projected.radarSign(now: fixedNow.addingTimeInterval(601), narrow: false) == nil, "expired radar hides the card sign")
+    let reading = card("codex", [week, GaugeDatum(period: "日", remaining: 50, resetText: "01-01",
+                                                  resetStyle: .normal, periodID: "day")])
+    func account(_ key: String, default isDefault: Bool) -> QuotaAccount {
+        QuotaAccount(id: key, name: AccountName(key, alias: nil, organization: nil), claimDigest: nil,
+                     identityVerified: true, isDefault: isDefault, reading: reading, removed: false, updatedAt: nil, round: nil)
+    }
+    var multi = reading
+    multi.accounts = [account("acc_0123456789ab", default: true), account("acc_fedcba987654", default: false)]
+    multi.selectedKey = "acc_0123456789ab"
+    let paired = WidgetSnapshot(generatedAt: fixedNow, channels: [multi]).applyingRadar(radar, now: fixedNow).channels[0]
+    let pairedWeek = paired.gauges.first { $0.periodID == "week" }!, pairedDay = paired.gauges.first { $0.periodID == "day" }!
+    check(pairedWeek.radarTargetAt == weekTarget && pairedDay.radarTargetAt == dayTarget,
+          "paired account maps its own radar entry")
+    check(pairedWeek.effectiveReset(now: fixedNow) == ("20h00m", .hourly)
+          && pairedDay.effectiveReset(now: fixedNow) == ("6h00m", .normal), "paired gauges render live countdowns")
+    check(paired.accounts.first { $0.id == "acc_fedcba987654" }?.reading.gauges[0].radarTargetAt == nil,
+          "account rows without a radar entry keep the baseline")
+    let stripped = WidgetSnapshot(generatedAt: fixedNow, channels: [paired]).applyingRadar(nil, now: fixedNow).channels[0]
+    check(stripped.gauges.allSatisfy { $0.radarTargetAt == nil } && stripped.radarEvent == nil
+          && stripped.gauges[0].resetText == "12-30", "removing the radar restores the baseline")
+    var resetRoot = radarRoot
+    resetRoot["channels"] = ["codex": ["accounts": ["default": ["just_reset_until": iso(fixedNow.addingTimeInterval(60)),
+                                                                "idle_5h_ready": true]]]] as [String: Any]
+    let recent = ResetRadarSnapshot.parse(resetRoot, now: fixedNow)
+    let recentlyReset = anonymous.applyingRadar(recent, now: fixedNow).channels[0]
+    check(recentlyReset.radarSign(now: fixedNow, narrow: false)?.text == L10n.tr("已重置"),
+          "recent reset outranks the official notice")
+
+    // Bridge surge fields, candidate_key matching, radar boundary and masking.
+    let surgeCandidates: [[String: Any]] = [
+        ["model": "bailian/deepseek-v4.1-flash", "provider": "bailian", "quota_account_key": "default",
+         "candidate_key": "ao-kimi|bailian/deepseek-v4.1-flash|default", "score": 3, "eligible": true,
+         "pacing": ["state": "surplus", "surge_24h": true, "surge_eta_sec": 36000, "boost_preview": "bailian/glm-5.4"]],
+        ["model": "kimi-code/k3.1-pro", "provider": "kimi-code", "quota_account_key": "default",
+         "candidate_key": "ao-kimi|kimi-code/k3.1-pro|default", "score": 2, "eligible": true,
+         "pacing": ["state": "surplus", "surge_24h": true, "surge_eta_sec": 86400, "boost_preview": "MAX"]],
+        ["model": "codex/sol", "provider": "codex", "candidate_key": "ao-codex|codex/sol|default", "score": 1,
+         "eligible": true, "pacing": ["state": "surplus_urgent", "surplus_pct": 10, "boost_preview": "astra"]]
+    ]
+    let surgePreview: [[String: Any]] = [
+        ["model": "bailian/deepseek-v4.1-flash", "candidate_key": "ao-kimi|bailian/deepseek-v4.1-flash|default", "quota_pct": 75],
+        ["model": "codex/sol", "candidate_key": "ao-codex|codex/sol|default", "quota_pct": 83.5],
+        ["model": "kimi-code/k3.1-pro", "candidate_key": "ao-kimi|kimi-code/k3.1-pro|default", "quota_pct": 60]
+    ]
+    let reviewer: [String: Any] = [
+        "candidates": [["model": "bailian/qwen4-max", "provider": "bailian", "quota_account_key": "default",
+                        "candidate_key": "ao-kimi|bailian/qwen4-max|default", "eligible": true,
+                        "pacing": ["state": "surplus", "surge_24h": true, "surge_eta_sec": 36000, "boost_preview": "qwen4-max"]]],
+        "preview": [["model": "bailian/qwen4-max", "candidate_key": "ao-kimi|bailian/qwen4-max|default", "quota_pct": 70]]
+    ]
+    let surgeSnapshot = AOSnapshotParser.parse(dict("""
+    {"radar_next_boundary_ts": "\(iso(fixedNow.addingTimeInterval(3600)))",
+     "rotation": {"candidates": \(String(data: try! JSONSerialization.data(withJSONObject: surgeCandidates), encoding: .utf8)!),
+                  "preview": \(String(data: try! JSONSerialization.data(withJSONObject: surgePreview), encoding: .utf8)!)},
+     "rotation_roles": {"worker": {"candidates": \(String(data: try! JSONSerialization.data(withJSONObject: surgeCandidates), encoding: .utf8)!),
+                                    "preview": \(String(data: try! JSONSerialization.data(withJSONObject: surgePreview), encoding: .utf8)!)},
+                        "reviewer": \(String(data: try! JSONSerialization.data(withJSONObject: reviewer), encoding: .utf8)!)}}
+    """), now: fixedNow)
+    check(surgeSnapshot.candidates[0].pacing?.surge24h == true && surgeSnapshot.candidates[0].pacing?.surgeEtaSec == 36000
+          && surgeSnapshot.candidates[2].pacing?.surge24h == false, "surge fields parse only when present")
+    check(surgeSnapshot.aoFetchedAt == fixedNow && surgeSnapshot.radarNextBoundaryTs == fixedNow.addingTimeInterval(3600),
+          "snapshot records fetch time and radar boundary")
+    check(surgeSnapshot.previewKeys.count == 3 && surgeSnapshot.nextBoostPreview == "bailian/glm-5.4"
+          && surgeSnapshot.nextModel == "deepseek-v4.1-flash", "preview keeps candidate keys for masking")
+    check(surgeSnapshot.pool(for: "reviewer")?.candidates[0].pacing?.surge24h == true, "role pools parse surge fields")
+    check(surgeSnapshot.hasSurge, "snapshot reports surge presence")
+    let surgeBadges = surgeSnapshot.candidates.map { PacingBadgeFormatter.badge(for: $0) }
+    check(surgeBadges[0].label == L10n.fmt("🔥 24h冲刺 ↑{0}", "bailian/glm-5.4") && surgeBadges[0].category == .boost,
+          "surge badge shows the upgraded target")
+    check(surgeBadges[1].label == L10n.tr("🔥 24h冲刺") && surgeBadges[1].category == .boost, "MAX surge badge has no arrow")
+    check(surgeBadges[2].label == "+10% ↑astra", "non-surge badge unchanged")
+    let untouched = surgeSnapshot.maskingExpiredSurge(now: fixedNow, radar: surgeRadar)
+    check(untouched == surgeSnapshot, "fresh surge candidates stay visible")
+    var lateRoot = surgeRoot
+    lateRoot["generated_at"] = iso(fixedNow.addingTimeInterval(35000))
+    lateRoot["expires_at"] = iso(fixedNow.addingTimeInterval(36001 + 600))
+    let lateRadar = ResetRadarSnapshot.parse(lateRoot, now: fixedNow.addingTimeInterval(36001))
+    check(lateRadar != nil, "radar re-issued later stays valid")
+    let masked = surgeSnapshot.maskingExpiredSurge(now: fixedNow.addingTimeInterval(36001), radar: lateRadar)
+    check(masked.candidates[0].pacing?.surge24h == false && masked.candidates[0].pacing?.boostPreview == nil
+          && masked.candidates[0].pacing?.surgeEtaSec == nil, "elapsed surge candidate is masked")
+    check(masked.candidates[1].pacing?.surge24h == true && masked.candidates[2].pacing?.boostPreview == "astra",
+          "surge within its eta and non-surge candidates survive")
+    check(masked.previewModels == [L10n.tr("刷新中…"), "sol", "k3.1-pro"]
+          && masked.nextModel == L10n.tr("刷新中…") && masked.nextBoostPreview == nil,
+          "masked preview entries read 刷新中…")
+    check(masked.pool(for: "worker")?.candidates[0].pacing?.surge24h == false
+          && masked.pool(for: "reviewer")?.candidates[0].pacing?.surge24h == false
+          && masked.pool(for: "reviewer")?.previewModels == [L10n.tr("刷新中…")], "role pools mask candidates and previews")
+    check(PacingBadgeFormatter.badge(for: masked.candidates[0]).label == "↑" + L10n.tr("升档"),
+          "masked badge falls back to baseline")
+    let noRadar = surgeSnapshot.maskingExpiredSurge(now: fixedNow, radar: nil)
+    check(noRadar.candidates.allSatisfy { $0.pacing?.surge24h != true } && !noRadar.hasSurge
+          && noRadar.previewModels == [L10n.tr("刷新中…"), "sol", L10n.tr("刷新中…")],
+          "missing radar masks every surge candidate")
+    var passedRoot = surgeRoot
+    passedRoot["ao_surge"] = ["providers": ["codex": ["target_at": iso(noticeTarget)],
+                                             "kimi-code": ["target_at": iso(fixedNow.addingTimeInterval(-1))]],
+                              "quota_buckets": ["codex::acc_0123456789ab": ["weekly": iso(weekTarget)],
+                                                "bailian::default": ["weekly": iso(fixedNow.addingTimeInterval(72000))]]] as [String: Any]
+    let passed = ResetRadarSnapshot.parse(passedRoot, now: fixedNow)
+    let passedMask = surgeSnapshot.maskingExpiredSurge(now: fixedNow, radar: passed)
+    check(passedMask.candidates[0].pacing?.surge24h == true && passedMask.candidates[1].pacing?.surge24h == false,
+          "a radar target at or before now masks the matching provider")
+
+    // First-preview matching: candidate_key first, then a unique same-provider model match.
+    let ambiguous = AOSnapshotParser.parse(dict("""
+    {"rotation": {"candidates": [
+        {"model": "dup", "provider": "a", "pacing": {"state": "surplus", "boost_preview": "one"}},
+        {"model": "dup", "provider": "b", "pacing": {"state": "surplus", "boost_preview": "two"}}],
+      "preview": [{"model": "dup", "quota_pct": 50}]}}
+    """))
+    check(ambiguous.nextBoostPreview == nil, "ambiguous preview without provider or key does not borrow a candidate")
+    let byProvider = AOSnapshotParser.parse(dict("""
+    {"rotation": {"candidates": [
+        {"model": "dup", "provider": "a", "pacing": {"state": "surplus", "boost_preview": "one"}},
+        {"model": "dup", "provider": "b", "pacing": {"state": "surplus", "boost_preview": "two"}}],
+      "preview": [{"model": "dup", "provider": "b", "quota_pct": 50}]}}
+    """))
+    check(byProvider.nextBoostPreview == "two", "provider-unique preview matches its own candidate")
+    let byKey = AOSnapshotParser.parse(dict("""
+    {"rotation": {"candidates": [
+        {"model": "dup", "provider": "a", "candidate_key": "a|dup|acc_1", "pacing": {"state": "surplus", "boost_preview": "one"}},
+        {"model": "dup", "provider": "a", "candidate_key": "a|dup|acc_2", "pacing": {"state": "surplus", "boost_preview": "two"}}],
+      "preview": [{"model": "dup", "provider": "a", "candidate_key": "a|dup|acc_2", "quota_pct": 50}]}}
+    """))
+    check(byKey.nextBoostPreview == "two", "candidate_key wins over provider matching")
+}
+
+// MARK: - Reset radar boundary & regression tests: local radar boundary, late-window replies, keyless previews, sidecar safety
+
+private func radarDoc(_ now: Date, weekly: Date? = nil, monthly: Date? = nil,
+                      provider: String = "bailian", account: String = "default") -> [String: Any] {
+    var bucket: [String: Any] = [:]
+    if let weekly { bucket["weekly"] = iso(weekly) }
+    if let monthly { bucket["monthly"] = iso(monthly) }
+    return ["schema_version": 1, "generated_at": iso(now.addingTimeInterval(-60)),
+            "expires_at": iso(now.addingTimeInterval(600)), "channels": [:],
+            "ao_surge": ["quota_buckets": ["\(provider)::\(account)": bucket]]] as [String: Any]
+}
+
+private func surgeDoc(_ eta: Int, keyed: Bool = true, weekly: String = "周") -> [String: Any] {
+    let key = "ao-kimi|bailian/deepseek-v4.1-flash|default"
+    let candidate: [String: Any] = [
+        "model": "bailian/deepseek-v4.1-flash", "provider": "bailian", "quota_account_key": "default",
+        "score": 3, "eligible": true, "pacing": ["state": "surplus", "surge_24h": true,
+                                                 "surge_eta_sec": eta, "boost_preview": "bailian/glm-5.4"]
+    ]
+    let preview: [String: Any] = ["model": "bailian/glm-5.4", "provider": "bailian", "quota_pct": 75]
+    var candidateRow = candidate, previewRow = preview
+    if keyed {
+        candidateRow["candidate_key"] = key
+        previewRow["candidate_key"] = key
+    }
+    let role: [String: Any] = ["candidates": [candidateRow], "preview": [previewRow]]
+    return ["rotation": role, "rotation_roles": ["reviewer": role]]
+}
+
+private func testResetRadarR1() {
+    let fm = FileManager.default
+    let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: dir) }
+
+    // R1-P1-4: schema_version must be a real integer, never a JSON boolean or a float.
+    for bad in ["true", "1.0", "2"] as [String] {
+        let raw = """
+        {"schema_version": \(bad), "generated_at": "\(iso(fixedNow.addingTimeInterval(-60)))",
+         "expires_at": "\(iso(fixedNow.addingTimeInterval(600)))", "channels": {}, "ao_surge": {}}
+        """
+        let root = (try! JSONSerialization.jsonObject(with: Data(raw.utf8))) as! [String: Any]
+        check(ResetRadarSnapshot.parse(root, now: fixedNow) == nil, "radar rejects schema_version \(bad)")
+    }
+    check(ResetRadarSnapshot.parse(radarDoc(fixedNow, weekly: fixedNow.addingTimeInterval(3600)), now: fixedNow) != nil,
+          "radar accepts an integer schema_version")
+
+    // R1-P1-3: a FIFO without a writer is rejected immediately instead of blocking open().
+    let fifo = dir.appendingPathComponent("fifo.json")
+    check(mkfifo(fifo.path, 0o600) == 0, "create sidecar FIFO fixture")
+    let started = Date()
+    check(ResetRadarSnapshot.load(from: fifo, now: fixedNow) == nil && Date().timeIntervalSince(started) < 1,
+          "sidecar FIFO rejected without blocking")
+
+    // R1-P0-2: next boundary comes from the local sidecar (expiry, target passing, 24h entry).
+    let far = fixedNow.addingTimeInterval(86401)
+    let entryRadar = ResetRadarSnapshot.parse(radarDoc(fixedNow, weekly: far), now: fixedNow)!
+    check(entryRadar.nextBoundary(after: fixedNow) == fixedNow.addingTimeInterval(1),
+          "target 86401s away enters its window in 1s")
+    check(entryRadar.nextBoundary(after: fixedNow.addingTimeInterval(2)) == fixedNow.addingTimeInterval(600),
+          "once inside the window the sidecar expiry is the next boundary")
+    let near = ResetRadarSnapshot.parse(radarDoc(fixedNow, weekly: fixedNow.addingTimeInterval(300)), now: fixedNow)!
+    check(near.nextBoundary(after: fixedNow) == fixedNow.addingTimeInterval(300), "a target inside the window passes itself")
+
+    // R1-P0-3: an early window masks the old reply but never the freshly pulled late window.
+    let twoWindows = ResetRadarSnapshot.parse(
+        radarDoc(fixedNow, weekly: fixedNow.addingTimeInterval(3), monthly: fixedNow.addingTimeInterval(8)), now: fixedNow)!
+    let early = AOSnapshotParser.parse(surgeDoc(3), now: fixedNow)
+    check(early.candidates[0].pacing?.surge24h == true && early.nextBoostPreview == "bailian/glm-5.4", "keyed early-window reply parses")
+    check(early.maskingExpiredSurge(now: fixedNow.addingTimeInterval(2.9), radar: twoWindows) == early,
+          "early window stays visible before its target")
+    let masked = early.maskingExpiredSurge(now: fixedNow.addingTimeInterval(3.1), radar: twoWindows)
+    check(masked.candidates[0].pacing?.surge24h == false && masked.nextBoostPreview == nil
+          && masked.previewModels.first == L10n.tr("刷新中…")
+          && masked.pool(for: "reviewer")?.candidates.first?.pacing?.surge24h == false,
+          "early window masks the stale reply across card and role pool")
+    let late = AOSnapshotParser.parse(surgeDoc(5), now: fixedNow.addingTimeInterval(3.5))
+    let fresh = late.maskingExpiredSurge(now: fixedNow.addingTimeInterval(3.5), radar: twoWindows)
+    check(fresh.candidates[0].pacing?.surge24h == true && fresh.nextBoostPreview == "bailian/glm-5.4"
+          && fresh.previewModels.first == "glm-5.4", "freshly pulled late window is shown, not masked")
+    check(early.maskingExpiredSurge(now: fixedNow.addingTimeInterval(3.6), radar: twoWindows).candidates[0].pacing?.surge24h == false,
+          "the old early-window reply never revives")
+    let closed = late.maskingExpiredSurge(now: fixedNow.addingTimeInterval(8.1), radar: twoWindows)
+    check(closed.candidates[0].pacing?.surge24h == false && closed.nextBoostPreview == nil,
+          "late window is masked once its target passed")
+
+    // R1-P1-1: keyless previews associate only inside the same provider (own model or surge target).
+    let keyless = AOSnapshotParser.parse(surgeDoc(3600, keyed: false), now: fixedNow)
+    check(keyless.nextBoostPreview == "bailian/glm-5.4" && keyless.previewModels.first == "glm-5.4",
+          "keyless preview binds the unique same-provider surge target")
+    let keylessRadar = ResetRadarSnapshot.parse(radarDoc(fixedNow, weekly: fixedNow.addingTimeInterval(72000)), now: fixedNow)!
+    check(keyless.maskingExpiredSurge(now: fixedNow, radar: keylessRadar) == keyless, "valid keyless surge stays visible")
+    let keylessGone = keyless.maskingExpiredSurge(now: fixedNow, radar: nil)
+    check(keylessGone.nextModel == L10n.tr("刷新中…") && keylessGone.nextBoostPreview == nil
+          && keylessGone.previewModels.first == L10n.tr("刷新中…")
+          && keylessGone.pool(for: "reviewer")?.previewModels.first == L10n.tr("刷新中…"),
+          "keyless preview is masked together with its candidate")
+    let cross = AOSnapshotParser.parse(dict("""
+    {"rotation": {"candidates": [
+        {"model": "dup", "provider": "alpha", "eligible": true,
+         "pacing": {"state": "surplus", "boost_preview": "dup-max", "surge_24h": true, "surge_eta_sec": 3600}},
+        {"model": "dup", "provider": "beta", "eligible": true}],
+      "preview": [{"model": "dup", "provider": "beta"}, {"model": "dup-max", "provider": "alpha"},
+                  {"model": "dup", "provider": "alpha"}]}}
+    """))
+    let crossMasked = cross.maskingExpiredSurge(now: fixedNow, radar: nil)
+    check(crossMasked.previewModels == ["dup", L10n.tr("刷新中…"), L10n.tr("刷新中…")],
+          "same bare model on another provider is never masked")
+    let ambiguous = AOSnapshotParser.parse(dict("""
+    {"rotation": {"candidates": [
+        {"model": "dup", "provider": "alpha", "eligible": true,
+         "pacing": {"state": "surplus", "boost_preview": "dup-max", "surge_24h": true, "surge_eta_sec": 3600}},
+        {"model": "dup", "provider": "alpha", "eligible": true}],
+      "preview": [{"model": "dup", "provider": "alpha"}]}}
+    """))
+    check(ambiguous.maskingExpiredSurge(now: fixedNow, radar: nil).previewModels == ["dup"],
+          "ambiguous keyless preview borrows no candidate")
+    check(ambiguous.nextBoostPreview == nil, "ambiguous keyless preview has no boost preview")
+
+    // R1-P1-2: official recent_reset within 6h reads 已重置; narrow headers collapse every sign to the bolt.
+    var channel = ChannelQuota(id: "codex", name: "Codex", gauges: [GaugeDatum(period: "周", remaining: 63, resetText: "12-30", resetStyle: .normal)],
+                               subText: nil, detailTooltip: nil, isStale: false)
+    channel.radarGeneratedAt = fixedNow
+    channel.radarExpiresAt = fixedNow.addingTimeInterval(600)
+    channel.radarEvent = RadarOfficialEvent(eventID: "openai:global:2099-01-01", kind: "recent_reset",
+                                            targetAt: nil, occurredAt: fixedNow.addingTimeInterval(-300))
+    check(channel.radarSign(now: fixedNow, narrow: false)?.text == L10n.tr("已重置"), "recent official reset reads 已重置")
+    check(channel.radarSign(now: fixedNow, narrow: true)?.text == "⚡", "narrow header collapses 已重置 to the bolt")
+    func recent(_ occurred: Date) -> RadarOfficialEvent {
+        RadarOfficialEvent(eventID: "openai:global:2099-01-01", kind: "recent_reset", targetAt: nil, occurredAt: occurred)
+    }
+    channel.radarEvent = recent(fixedNow.addingTimeInterval(-21600))
+    check(channel.radarSign(now: fixedNow, narrow: false)?.text == L10n.tr("已重置"), "six hours after the reset still reads 已重置")
+    channel.radarEvent = recent(fixedNow.addingTimeInterval(-21601))
+    check(channel.radarSign(now: fixedNow, narrow: false) == nil, "older than six hours hides the reset sign")
+    channel.radarEvent = recent(fixedNow.addingTimeInterval(60))
+    check(channel.radarSign(now: fixedNow, narrow: false) == nil, "a future occurred_at hides the reset sign")
+    channel.radarEvent = nil
+    channel.justResetUntil = fixedNow.addingTimeInterval(60)
+    check(channel.radarSign(now: fixedNow, narrow: true)?.text == "⚡", "narrow header collapses just_reset to the bolt")
+}
+
 private func testStandaloneQuota() {
     if let path = ProcessInfo.processInfo.environment["PLUGIN_SNAPSHOT"] {
         let raw = try! String(contentsOfFile: path, encoding: .utf8)
@@ -1483,6 +1884,21 @@ private func testStandaloneQuota() {
      {"id":"kimi","detected":true,"status":"stale","error_code":"timeout"},
      {"id":"codex","detected":true,"status":"error"}]}
     """)
+    let agyClaude = dict("""
+    {"id":"agy-claude","provider":"antigravity","name":"Claude","detected":true,"status":"ok",
+     "gauges":[{"period":"周","remaining_pct":31}]}
+    """)
+    var nativeClaude = dict("""
+    {"id":"claude-code","provider":"claude-code","name":"Claude Code","detected":true,
+     "status":"auth_required","gauges":[{"period":"周","remaining_pct":85}]}
+    """)
+    let cards = QuotaSnapshotV2Parser.parse(["channels": [agyClaude, nativeClaude]]).channels
+    check(cards.map(\.id) == ["agy-claude", "claude-code"] && cards.map(\.minRemaining) == [31, 85],
+          "Claude cards retain independent quotas")
+    check(cards.first?.alert == nil && cards.last?.alert?.badge == "需重登", "only native Claude requires login")
+    nativeClaude["detected"] = false
+    check(QuotaSnapshotV2Parser.parse(["channels": [agyClaude, nativeClaude]]).channels.map(\.id) == ["agy-claude"],
+          "undetected native Claude stays hidden")
     let damaged = QuotaSnapshotV2Parser.parse(dict("""
     {"provider_registry":[false,{"id":"orbit","channel_ids":["north","codex"],"default_retries":1e99,
       "aliases":["agy"],"channels":[{"id":"north","name":"Same","periods":[{"id":"month","label":"Xh"}]},

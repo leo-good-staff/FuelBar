@@ -962,6 +962,20 @@ def test_role_pools_parsing_rendering_and_key_cycling(tmp_path: Path):
     assert ctrl.selected_role == "reviewer"
 
 
+def test_v2_native_claude_is_separate_from_antigravity():
+    assert tui.DEFAULT_DAEMON_REGISTRY[-1].id == "claude-code"
+    agy = {"id": "agy-claude", "provider": "antigravity", "name": "Claude", "detected": True,
+           "status": "ok", "gauges": [{"period": "周", "remaining_pct": 31}]}
+    native = {"id": "claude-code", "provider": "claude-code", "name": "Claude Code", "detected": True,
+              "status": "auth_required", "gauges": [{"period": "周", "remaining_pct": 85}]}
+    payload = {"schema_version": 2, "channels": [agy, native]}
+    cards = tui.parse_v2(payload, FIXED_NOW).channels
+    assert [(c.id, c.name, c.gauges[0].remaining, c.badge) for c in cards] == [
+        ("agy-claude", "Claude", 31, None), ("claude-code", "Claude Code", 85, "需重登")]
+    native["detected"] = False
+    assert tui.parse_v2(payload, FIXED_NOW).channels == cards[:1]
+
+
 def test_v2_preference_and_offline_render(tmp_path):
     path = tmp_path / "quota-snapshot.json"
     legacy = tmp_path / "legacy.json"
@@ -3631,10 +3645,960 @@ def test_settings_github_shortcut(tmp_path, monkeypatch, language, hint, opened,
     out = render_to_str(ctrl.snapshot_renderable(108))
     assert f"[G] {hint}" in out and "[g]" in out and "…" not in out and not urls
     assert ctrl.handle_key("G") and ctrl.settings_open and ctrl.settings_row == 1
-    assert urls == ["https://github.com/leo-good-staff/mac-ai-quota-widget"]
+    assert urls == ["https://github.com/leo-good-staff/FuelBar"]
     assert opened in render_to_str(ctrl.snapshot_renderable(108))
     monkeypatch.setattr(webbrowser, "open", lambda url: False)
     assert ctrl.handle_key("G")
     out = render_to_str(ctrl.snapshot_renderable(108))
     assert failed in out and hint in out
     assert all(cell_len(line) <= 108 for line in out.splitlines())
+
+
+# ---------------------------------------------------------------------------
+# Reset radar countdown, expired surge masking, 108-col Tab 1
+# ---------------------------------------------------------------------------
+
+def _iso(dt: datetime) -> str:
+    return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _radar_root(now: datetime = FIXED_NOW) -> dict:
+    week = _iso(now + timedelta(hours=20))
+    notice = _iso(now + timedelta(hours=12))
+    return {
+        "schema_version": 1,
+        "generated_at": _iso(now - timedelta(minutes=1)),
+        "expires_at": _iso(now + timedelta(minutes=10)),
+        "external_status": "ok",
+        "channels": {
+            "codex": {
+                "official_event": {"event_id": "openai:advance_notice:2026-12-07", "kind": "advance_notice",
+                                   "target_at": notice, "occurred_at": None},
+                "accounts": {
+                    "acc_0123456789ab": {"gauges": {"week": week, "day": _iso(now + timedelta(hours=6))},
+                                         "just_reset_until": None, "idle_5h_ready": False},
+                    "default": {"gauges": {"week": _iso(now + timedelta(days=10))}},
+                },
+            },
+            "agy-claude": {
+                "official_event": {"event_id": "google:banked:2026-12-07", "kind": "banked_deadline",
+                                   "target_at": _iso(now + timedelta(hours=14)), "occurred_at": None},
+                "accounts": {"default": {"gauges": {"week": _iso(now + timedelta(days=4, hours=18))},
+                                         "just_reset_until": None, "idle_5h_ready": True}},
+            },
+            "alibabatokenplan": {
+                "official_event": None,
+                "accounts": {"default": {"gauges": {"month": _iso(now + timedelta(hours=10))},
+                                         "just_reset_until": None, "idle_5h_ready": False}},
+            },
+        },
+        "ao_surge": {
+            "providers": {"codex": {"target_at": notice, "kind": "advance_notice"}},
+            "quota_buckets": {"codex::acc_0123456789ab": {"weekly": week, "monthly": None}},
+        },
+    }
+
+
+def _radar_widget_payload(now: datetime = FIXED_NOW) -> dict:
+    def gauge(period, period_id, pct, hours=None, days=0):
+        row = dict(period=period, period_id=period_id, remaining_pct=pct)
+        if hours is not None or days:
+            row["resets_at"] = _iso(now + timedelta(hours=hours or 0, days=days))
+        return row
+
+    codex_accounts = [
+        dict(account_key="acc_0123456789ab", alias="Primary", is_default=True, identity_verified=True, status="ok",
+             gauges=[gauge("周", "week", 80, days=5), gauge("日", "day", 60, hours=30)]),
+        dict(account_key="acc_fedcba987654", alias="Team", is_default=False, identity_verified=True, status="ok",
+             gauges=[gauge("周", "week", 85, days=5)]),
+    ]
+    return {
+        "schema_version": 2,
+        "generated_at": _iso(now),
+        "channels": [
+            dict(id="codex", name="Codex", detected=True, provider="codex", accounts=codex_accounts,
+                 account_key="acc_0123456789ab", gauges=codex_accounts[0]["gauges"]),
+            dict(id="agy-claude", name="Claude", detected=True,
+                 gauges=[gauge("周", "week", 70, days=4, hours=18), gauge("5h", "5h", 100)]),
+            dict(id="alibabatokenplan", name="百炼", detected=True, credits={"remaining": 1, "total": 2},
+                 gauges=[gauge("月", "month", 75, hours=9)]),
+        ],
+        "auto_refresh": {"enabled": True},
+    }
+
+
+def _surge_ao_payload(now: datetime = FIXED_NOW) -> dict:
+    candidates = [
+        dict(model="bailian/deepseek-v4.1-flash", provider="bailian", weight=1.0, used=0, active=0, score=3.0,
+             quota_pct=75.0, quota_state="measured", eligible=True, routing_effect="normal", skip_reason=None,
+             candidate_key="ao-kimi|bailian/deepseek-v4.1-flash|default", resolved_account="default",
+             quota_account_key="default", channel="ao-kimi",
+             pacing=dict(state="surplus", score_delta=0.5, boost_preview="bailian/glm-5.4",
+                         surge_24h=True, surge_eta_sec=36000)),
+        dict(model="kimi-code/k3.1-pro", provider="kimi-code", weight=2.0, used=0, active=0, score=2.0,
+             quota_pct=60.0, quota_state="measured", eligible=True, routing_effect="normal", skip_reason=None,
+             candidate_key="ao-kimi|kimi-code/k3.1-pro|default", resolved_account="default",
+             quota_account_key="default", channel="ao-kimi",
+             pacing=dict(state="surplus", boost_preview="MAX", surge_24h=True, surge_eta_sec=86400)),
+        dict(model="gemini-helium-xhigh", provider="agy-gemini", weight=3.0, used=1, active=0, score=1.0,
+             quota_pct=83.5, quota_state="measured", eligible=True, routing_effect="normal", skip_reason=None,
+             candidate_key="ao-agy|gemini-helium-xhigh|default", channel="ao-agy",
+             pacing=dict(state="surplus_urgent", surplus_pct=10.0, boost_preview="xhigh")),
+        dict(model="gpt-6.3-astra", provider="codex", weight=3.0, used=1, active=0, score=1.0,
+             quota_pct=50.0, quota_state="measured", eligible=True, routing_effect="normal", skip_reason=None,
+             candidate_key="ao-codex|gpt-6.3-astra|default", channel="ao-codex", pacing=None),
+    ]
+    preview = [
+        dict(step=1, model="bailian/glm-5.4", provider="bailian", quota_pct=75.0, quota_state="measured",
+             candidate_key="ao-kimi|bailian/deepseek-v4.1-flash|default", resolved_account="default"),
+        dict(step=2, model="gemini-helium-xhigh", provider="agy-gemini", quota_pct=83.5, quota_state="measured",
+             candidate_key="ao-agy|gemini-helium-xhigh|default"),
+        dict(step=3, model="kimi-code/k3.1-pro", provider="kimi-code", quota_pct=60.0, quota_state="measured",
+             candidate_key="ao-kimi|kimi-code/k3.1-pro|default"),
+    ]
+    return {
+        "generated_at": _iso(now),
+        "radar_next_boundary_ts": _iso(now + timedelta(hours=1)),
+        "watchdog": {"state": "healthy"},
+        "rotation": {"role": "worker", "state": "ok", "candidates": candidates, "preview": preview},
+        "rotation_roles": {
+            "worker": {"role": "worker", "state": "ok", "candidates": candidates, "preview": preview},
+            "reviewer": {"role": "reviewer", "state": "ok", "candidates": [candidates[0]], "preview": preview[:1]},
+        },
+        "auto_refresh": {"enabled": True},
+    }
+
+
+def test_cr013_format_countdown_matches_hud():
+    assert tui.format_countdown(0) is None and tui.format_countdown(-3) is None
+    assert tui.format_countdown(float("nan")) is None
+    assert tui.format_countdown(0.5) == "<1m" and tui.format_countdown(59.9) == "<1m"
+    assert (tui.format_countdown(60), tui.format_countdown(2520), tui.format_countdown(3599)) == ("1m", "42m", "59m")
+    assert (tui.format_countdown(3600), tui.format_countdown(51720), tui.format_countdown(86399)) == ("1h00m", "14h22m", "23h59m")
+    assert (tui.format_countdown(86400), tui.format_countdown(225360)) == ("1d00h", "2d14h")
+    assert tui.format_countdown(86400 * 100) is None
+    for seconds in (0.5, 59, 60, 3599, 3600, 86399, 86400, 225360):
+        text = tui.format_countdown(seconds)
+        assert text is not None and len(text) <= 6 and text.isascii(), text
+
+
+def test_cr013_radar_sidecar_contract(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    root = _radar_root()
+    radar = tui.parse_reset_radar(root, now=FIXED_NOW)
+    assert radar is not None and radar.valid_at(FIXED_NOW) and not radar.valid_at(FIXED_NOW + timedelta(minutes=10))
+    assert radar.target("codex", "week", "acc_0123456789ab") == FIXED_NOW + timedelta(hours=20)
+    assert radar.target("codex", "week", None) == FIXED_NOW + timedelta(days=10)
+    assert radar.targets("codex", "acc_0123456789ab") == sorted([
+        FIXED_NOW + timedelta(hours=12), FIXED_NOW + timedelta(hours=20)])
+    assert radar.targets("codex", None) == [FIXED_NOW + timedelta(hours=12)]
+    assert radar.targets("kimi-code", "default") == []
+    assert radar.channels["agy-claude"].accounts["default"].idle_5h_ready
+    assert radar.channels["codex"].official_event.kind == "advance_notice"
+    for mutate in (
+        lambda r: r.update(schema_version=2),
+        lambda r: r.update(generated_at=_iso(FIXED_NOW + timedelta(seconds=1))),
+        lambda r: r.update(expires_at=_iso(FIXED_NOW + timedelta(seconds=7200))),
+        lambda r: r.update(expires_at=_iso(FIXED_NOW - timedelta(seconds=1))),
+    ):
+        broken = _radar_root()
+        mutate(broken)
+        assert tui.parse_reset_radar(broken, now=FIXED_NOW) is None
+
+    path = tmp_path / "reset-radar.json"
+    payload = json.dumps(root).encode()
+    path.write_bytes(payload)
+    assert tui.read_reset_radar(path, now=FIXED_NOW) is not None
+    path.write_bytes(payload + b" " * (tui.RADAR_BYTE_LIMIT - len(payload)))
+    assert tui.read_reset_radar(path, now=FIXED_NOW) is not None
+    path.write_bytes(payload + b" " * (tui.RADAR_BYTE_LIMIT - len(payload) + 1))
+    assert tui.read_reset_radar(path, now=FIXED_NOW) is None
+    link = tmp_path / "link.json"
+    link.symlink_to(path)
+    assert tui.read_reset_radar(link, now=FIXED_NOW) is None
+    assert tui.read_reset_radar(tmp_path / "absent.json", now=FIXED_NOW) is None
+    monkeypatch.setattr(tui, "i18n", tui.LocaleCatalog())
+    monkeypatch.setenv("AI_QUOTA_RESET_RADAR_FILE", str(tmp_path / "absent.json"))
+    assert tui.reset_radar_path() == tmp_path / "absent.json"
+    monkeypatch.delenv("AI_QUOTA_RESET_RADAR_FILE")
+    monkeypatch.setenv("AI_QUOTA_HOME", str(tmp_path))
+    assert tui.reset_radar_path() == tmp_path / "reset-radar.json"
+    assert tui.reset_radar_signature(tmp_path / "absent.json") is None
+    assert tui.reset_radar_signature(path) is not None
+
+
+def test_cr013_live_countdown_overlay_and_fallback(dashboard_en):
+    from rich.cells import cell_len
+
+    widget = tui.parse_v2(_radar_widget_payload(), FIXED_NOW)
+    radar = tui.parse_reset_radar(_radar_root(), now=FIXED_NOW)
+    live = tui.apply_reset_radar(widget, radar, FIXED_NOW)
+    by_id = {c.id: c for c in live.channels}
+    codex_week, codex_day = by_id["codex"].gauges
+    assert (codex_week.reset_text, codex_week.reset_style) == (
+        tui.local_dt(FIXED_NOW + timedelta(days=5)).strftime("%m-%d"), "normal")
+    assert codex_week.reset_at == FIXED_NOW + timedelta(days=5)
+    assert tui.effective_reset(codex_week, FIXED_NOW) == ("20h00m", "hourly")
+    assert tui.effective_reset(codex_day, FIXED_NOW) == ("6h00m", "normal")
+    agy_week, agy_5h = by_id["agy-claude"].gauges
+    assert tui.effective_reset(agy_week, FIXED_NOW) == ("4d18h", "normal")
+    assert tui.effective_reset(agy_5h, FIXED_NOW) == ("Ready" if dashboard_en else "待激活", "muted")
+    assert tui.effective_reset(by_id["alibabatokenplan"].gauges[0], FIXED_NOW) == ("10h00m", "hourly")
+    assert tui.effective_reset(agy_5h, FIXED_NOW + timedelta(minutes=10)) == (agy_5h.reset_text, "muted")
+    assert tui.effective_reset(codex_week, FIXED_NOW + timedelta(hours=21)) == (codex_week.reset_text, "normal")
+    plain = tui.apply_reset_radar(widget, None, FIXED_NOW)
+    assert all(tui.effective_reset(g, FIXED_NOW) == (g.reset_text, g.reset_style)
+               for c in plain.channels for g in c.gauges)
+    assert all(g.radar_target_at is None for c in plain.channels for g in c.gauges)
+    assert tui.channel_radar_sign(by_id["codex"], FIXED_NOW, narrow=False) == (
+        "⚡ 12h00m", tui._tf("官方重置预告：{0}", "12h00m"))
+    assert tui.channel_radar_sign(by_id["codex"], FIXED_NOW, narrow=True)[0] == "⚡"
+    assert tui.channel_radar_sign(by_id["agy-claude"], FIXED_NOW, narrow=False) == (
+        "⚡ 14h00m", tui._tf("重置卡截止：{0}", "14h00m"))
+    assert tui.channel_radar_sign(by_id["alibabatokenplan"], FIXED_NOW, narrow=False) is None
+    assert tui.channel_radar_sign(by_id["codex"], FIXED_NOW + timedelta(minutes=11), narrow=False) is None
+    member = next(a for a in by_id["codex"].accounts if a.key == "acc_fedcba987654")
+    assert all(g.radar_target_at is None for g in member.gauges)
+
+    cards = render_to_str(tui.build_cards_grid(live, tui.AOSnapshot(False), 108, now=FIXED_NOW), width=108)
+    for text in ("20h00m", "6h00m", "4d18h", "10h00m", "⚡ 12h00m"):
+        assert text in cards, cards
+    assert "…" not in cards and max(map(cell_len, cards.splitlines())) <= 108
+    baseline = render_to_str(tui.build_cards_grid(plain, tui.AOSnapshot(False), 108, now=FIXED_NOW), width=108)
+    assert "20h00m" not in baseline and "⚡" not in baseline
+
+
+@pytest.mark.parametrize("language", ["zh-Hans", "en"])
+@pytest.mark.parametrize("with_account", [False, True])
+def test_cr013_tab1_surge_compact_table_108_columns(tmp_path, monkeypatch, language, with_account):
+    from rich.cells import cell_len
+
+    monkeypatch.setenv("AI_QUOTA_LANG", language)
+    monkeypatch.setenv("AI_QUOTA_HOME", str(tmp_path))
+    monkeypatch.setattr(tui, "i18n", tui.LocaleCatalog())
+    english = language == "en"
+    payload = _surge_ao_payload()
+    if with_account:
+        for row in payload["rotation"]["candidates"]:
+            row.update(account_alias="Studio", resolved_account="acc_1", binding_mode="strict")
+        payload["rotation_roles"]["worker"]["candidates"] = payload["rotation"]["candidates"]
+    ao = tui.parse_ao_snapshot(payload)
+    assert ao.candidates[0].pacing.surge_24h and ao.candidates[0].pacing.surge_eta_sec == 36000
+    assert ao.candidates[2].pacing.surge_24h is False and ao.candidates[3].pacing is None
+    assert ao.radar_next_boundary_ts == FIXED_NOW + timedelta(hours=1)
+    assert ao.ao_fetched_at is not None
+    assert ao.preview[0].surge_24h and not ao.preview[1].surge_24h and ao.preview[2].surge_24h
+    pace = [tui._translate_candidate_pacing(c.pacing) for c in ao.candidates]
+    assert pace[0][0] == ("🔥24h ↑Max" if english else "🔥24h ↑升档")
+    assert pace[1][0] == ("🔥24h Max" if english else "🔥24h 满配")
+    assert "24h" not in pace[2][0] and "xhigh" in pace[2][0]
+    for label, style in pace[:2]:
+        assert cell_len(label) <= 11 and style != "bright_black"
+    assert tui._preview_label(ao.preview[0])[0].startswith("bailian/glm-5.4")
+    assert tui._preview_label(ao.preview[1])[0].startswith("gemini-helium-xhigh")
+
+    tab1 = tui._build_tab1_content(ao, "worker")
+    assert tab1.renderables[2].padding[1] == 0
+    out = render_to_str(tab1, width=108)
+    for name in ("gpt-6.3-astra", "bailian/deepseek-v4.1-flash", "gemini-helium-xhigh"):
+        line = next(line for line in out.splitlines() if name in line)
+        assert "…" not in line and cell_len(line) <= 108, line
+    assert ("Next up:" if english else "顺序预览:") in out and "bailian/glm-5.4" in out
+    if english:
+        assert not re.search("[一-龥…]", out)
+    assert ("🔥24h ↑Max" if english else "🔥24h ↑升档") in out
+    assert ("🔥24h Max" if english else "🔥24h 满配") in out
+    quiet = tui.parse_ao_snapshot({"rotation": {"candidates": [dict(model="plain", provider="codex", eligible=True)],
+                                                  "preview": []}})
+    assert tui._build_tab1_content(quiet).renderables[2].padding[1] == 1
+    accounts = tui.parse_ao_snapshot({"rotation": {"candidates": [
+        dict(model="plain", provider="codex", eligible=True, account_alias="Studio", resolved_account="acc_1")]}})
+    assert tui._build_tab1_content(accounts).renderables[2].padding[1] == 0
+
+
+def test_cr013_mask_expired_ao_surge_and_refreshing_preview(dashboard_en):
+    ao = replace(tui.parse_ao_snapshot(_surge_ao_payload()), ao_fetched_at=FIXED_NOW)
+    radar = tui.parse_reset_radar(_surge_radar_root(), now=FIXED_NOW)
+    assert tui.mask_expired_ao_surge(ao, FIXED_NOW, radar=radar) == ao
+    late_now = FIXED_NOW + timedelta(seconds=36001)
+    late_radar = tui.parse_reset_radar(_surge_radar_root(late_now), now=late_now)
+    assert late_radar is not None
+    masked = tui.mask_expired_ao_surge(ao, late_now, radar=late_radar)
+    first, second, third = masked.candidates[:3]
+    assert first.pacing.surge_24h is False and first.pacing.boost_preview is None and first.pacing.surge_eta_sec is None
+    assert second.pacing.surge_24h is True and third.pacing == ao.candidates[2].pacing
+    refreshing = "Refreshing…" if dashboard_en else "刷新中…"
+    assert masked.preview[0].masked and tui._preview_label(masked.preview[0])[0] == refreshing
+    assert not masked.preview[1].masked and tui._preview_label(masked.preview[1])[0] == "gemini-helium-xhigh"
+    assert masked.next_model == refreshing and masked.next_model_remaining == 75.0
+    worker = masked.rotation_roles["worker"]
+    assert worker.candidates[0].pacing.surge_24h is False and worker.preview[0].masked
+    reviewer = masked.rotation_roles["reviewer"]
+    assert reviewer.candidates[0].pacing.surge_24h is False and reviewer.preview[0].masked
+    assert "24h" not in tui._translate_candidate_pacing(first.pacing)[0]
+    gone = tui.mask_expired_ao_surge(ao, FIXED_NOW, radar=None)
+    assert all(c.pacing.surge_24h is False for c in gone.candidates if c.pacing)
+    assert [p.masked for p in gone.preview] == [True, False, True]
+    passed_root = _surge_radar_root()
+    passed_root["ao_surge"]["providers"]["kimi-code"] = {"target_at": _iso(FIXED_NOW - timedelta(seconds=1))}
+    passed = tui.mask_expired_ao_surge(ao, FIXED_NOW, radar=tui.parse_reset_radar(passed_root, now=FIXED_NOW))
+    assert passed.candidates[0].pacing.surge_24h is True and passed.candidates[1].pacing.surge_24h is False
+    expired_radar = tui.mask_expired_ao_surge(ao, FIXED_NOW + timedelta(minutes=11), radar=radar)
+    assert all(c.pacing.surge_24h is False for c in expired_radar.candidates if c.pacing)
+    fresh = render_to_str(tui._build_tab1_content(ao, "worker"), width=108)
+    assert "🔥24h" in fresh and refreshing not in fresh
+    stale = render_to_str(tui._build_tab1_content(masked, "worker"), width=108)
+    assert "🔥24h ↑" not in stale and refreshing in stale
+    assert tui.mask_expired_ao_surge(ao, FIXED_NOW, radar=radar).preview[0].masked is False
+
+
+def test_cr013_controller_radar_tick_masks_and_bypasses_interval(tmp_path, monkeypatch):
+    monkeypatch.setenv("AI_QUOTA_HOME", str(tmp_path))
+    monkeypatch.setattr(tui, "i18n", tui.LocaleCatalog())
+    monkeypatch.setattr(tui, "datetime", _Clock)  # surge (eta 5s) is still live when the controller starts
+    start = datetime.now(timezone.utc)
+    payload = _surge_ao_payload(start)
+    for pool in payload["rotation_roles"].values():  # shares row dicts with rotation.candidates
+        for row in pool["candidates"]:
+            if row.get("pacing"):
+                row["pacing"]["surge_eta_sec"] = 5
+    surge_ao = replace(tui.parse_ao_snapshot(payload), ao_fetched_at=start,
+                       radar_next_boundary_ts=start + timedelta(hours=1))
+    calls = []
+
+    def fake_load(*args, **kwargs):
+        calls.append(1)
+        return tui.parse_v2(_radar_widget_payload(start), start), surge_ao
+
+    monkeypatch.setattr(tui, "load_all_data", fake_load)
+    _Clock.current = start
+    radar_file = tmp_path / "reset-radar.json"
+    radar_file.write_text(json.dumps(_surge_radar_root(start)))  # sidecar with live targets at startup
+    ctrl = tui.TUIController(tmp_path / "stub", "http://127.0.0.1:1", 30, False)
+    ctrl.auto_refresh_enabled = False
+    assert ctrl.ao.candidates[0].pacing.surge_24h
+    _Clock.current = start + timedelta(seconds=6)  # the cached surge (eta 5s) is now past its eta
+    radar_file.write_text(json.dumps(_radar_root(datetime.now(timezone.utc))))
+    ctrl.radar_tick()
+    assert ctrl.radar is not None and ctrl.take_ao_refresh_request() is True
+    assert ctrl.take_ao_refresh_request() is False
+    out = render_to_str(ctrl.snapshot_renderable(108), width=108)
+    assert "待激活" in out
+    assert "🔥24h ↑" not in out and "刷新中…" in out
+    # The cached surge (eta 5s) was masked in memory by the tick, without waiting for the 30s interval.
+    assert ctrl.ao.candidates[0].pacing.surge_24h is False
+    ctrl.radar_tick()
+    assert ctrl.take_ao_refresh_request() is False
+    radar_file.unlink()
+    ctrl.radar_tick()
+    assert ctrl.radar is None and ctrl.take_ao_refresh_request() is True
+    assert "待激活" not in render_to_str(ctrl.snapshot_renderable(108), width=108)
+    ctrl.ao = replace(ctrl.ao, radar_next_boundary_ts=datetime.now(timezone.utc) - timedelta(seconds=1))
+    ctrl.radar_tick()
+    assert ctrl.take_ao_refresh_request() is True
+    ctrl.radar_tick()
+    assert ctrl.take_ao_refresh_request() is False
+    assert len(calls) == 1  # radar ticks never re-fetch locally; the poller owns the bridge call
+    _Clock.current = None
+
+
+# ---------------------------------------------------------------------------
+# Reset radar boundary & re-pull tests
+# ---------------------------------------------------------------------------
+
+def _surge_radar_root(now: datetime = FIXED_NOW) -> dict:
+    """Radar that carries surge targets for every surging candidate in _surge_ao_payload."""
+    root = _radar_root(now)
+    root["ao_surge"]["quota_buckets"]["bailian::default"] = {"weekly": _iso(now + timedelta(hours=20)), "monthly": None}
+    root["ao_surge"]["providers"]["kimi-code"] = {"target_at": _iso(now + timedelta(hours=20)), "kind": "advance_notice"}
+    return root
+
+
+def _keyless_surge_payload() -> dict:
+    payload = _surge_ao_payload()
+    for row in payload["rotation"]["candidates"]:
+        row.pop("candidate_key", None)
+    for entry in payload["rotation"]["preview"]:
+        entry.pop("candidate_key", None)
+    payload["rotation_roles"]["worker"] = dict(payload["rotation"])
+    payload["rotation_roles"]["reviewer"]["preview"] = payload["rotation_roles"]["reviewer"]["preview"]
+    for entry in payload["rotation_roles"]["reviewer"]["preview"]:
+        entry.pop("candidate_key", None)
+    return payload
+
+
+def test_cr013_r1_p0_2_local_radar_boundary_drives_silent_entry_window(tmp_path, monkeypatch):
+    monkeypatch.setenv("AI_QUOTA_HOME", str(tmp_path))
+    monkeypatch.setattr(tui, "i18n", tui.LocaleCatalog())
+    start = datetime.now(timezone.utc).replace(microsecond=0)  # sidecar instants are whole seconds
+    root = _radar_root(start)
+    root["ao_surge"]["quota_buckets"]["bailian::default"] = {
+        "weekly": _iso(start + timedelta(seconds=86401)), "monthly": None}
+    payload = _surge_ao_payload(start)
+    payload.pop("radar_next_boundary_ts")  # real 13B bridge responses carry no top-level boundary field
+    for row in payload["rotation"]["candidates"]:
+        if row.get("pacing"):
+            row["pacing"].pop("surge_24h", None)
+            row["pacing"].pop("surge_eta_sec", None)
+    calls = []
+
+    def fake_load(*args, **kwargs):
+        calls.append(1)
+        return tui.parse_v2(_radar_widget_payload(start), start), tui.parse_ao_snapshot(payload)
+
+    monkeypatch.setattr(tui, "load_all_data", fake_load)
+    ctrl = tui.TUIController(tmp_path / "stub", "http://127.0.0.1:1", 30, False)
+    ctrl.auto_refresh_enabled = False
+    assert ctrl.ao.radar_next_boundary_ts is None
+    (tmp_path / "reset-radar.json").write_text(json.dumps(root))
+    ctrl.radar_tick(now=start + timedelta(seconds=0.9))
+    assert ctrl.take_ao_refresh_request() is True  # sidecar added
+    boundary = ctrl.radar.next_boundary(ctrl.radar_mark)
+    assert boundary == start + timedelta(seconds=1), boundary  # target enters the 24h window at +1s
+    ctrl.radar_tick(now=start + timedelta(seconds=0.95))
+    assert ctrl.take_ao_refresh_request() is False
+    ctrl.radar_tick(now=start + timedelta(seconds=1.0))
+    assert ctrl.take_ao_refresh_request() is True  # 86401s -> 86400s without any file change
+    ctrl.radar_tick(now=start + timedelta(seconds=2.0))
+    assert ctrl.take_ao_refresh_request() is False
+    assert ctrl.radar_mark == start + timedelta(seconds=1.0)
+    assert len(calls) == 1
+    assert ctrl.radar.next_boundary(start) == start + timedelta(seconds=1)
+    assert ctrl.radar.next_boundary(start + timedelta(seconds=1)) == start + timedelta(seconds=600)
+
+
+def test_cr013_r1_p0_3_early_window_expiry_vs_late_window_response():
+    radar_root = _radar_root()
+    radar_root["ao_surge"]["quota_buckets"]["bailian::default"] = {
+        "weekly": _iso(FIXED_NOW + timedelta(seconds=3)), "monthly": _iso(FIXED_NOW + timedelta(seconds=8))}
+    base = tui.parse_ao_snapshot(_surge_ao_payload())
+    early = replace(base, ao_fetched_at=FIXED_NOW, candidates=[
+        replace(base.candidates[0], pacing=replace(base.candidates[0].pacing, surge_eta_sec=3)),
+        *base.candidates[1:]])
+    live = lambda now: tui.parse_reset_radar(radar_root, now=now)
+    before = tui.mask_expired_ao_surge(early, FIXED_NOW + timedelta(seconds=2.9), radar=live(FIXED_NOW + timedelta(seconds=2.9)))
+    assert before.candidates[0].pacing.surge_24h is True and not before.preview[0].masked
+    masked = tui.mask_expired_ao_surge(early, FIXED_NOW + timedelta(seconds=3.1), radar=live(FIXED_NOW + timedelta(seconds=3.1)))
+    assert masked.candidates[0].pacing.surge_24h is False and masked.preview[0].masked
+    late = replace(early, ao_fetched_at=FIXED_NOW + timedelta(seconds=3.5), candidates=[
+        replace(base.candidates[0], pacing=replace(base.candidates[0].pacing, surge_eta_sec=5)),
+        *base.candidates[1:]])
+    fresh = tui.mask_expired_ao_surge(late, FIXED_NOW + timedelta(seconds=3.5), radar=live(FIXED_NOW + timedelta(seconds=3.5)))
+    assert fresh.candidates[0].pacing.surge_24h is True and not fresh.preview[0].masked
+    assert tui._translate_candidate_pacing(fresh.candidates[0].pacing)[0].endswith("升档")
+    again = tui.mask_expired_ao_surge(late, FIXED_NOW + timedelta(seconds=8.1), radar=live(FIXED_NOW + timedelta(seconds=8.1)))
+    assert again.candidates[0].pacing.surge_24h is False and again.preview[0].masked
+    stale_reply = tui.mask_expired_ao_surge(early, FIXED_NOW + timedelta(seconds=3.6), radar=live(FIXED_NOW + timedelta(seconds=3.6)))
+    assert stale_reply.candidates[0].pacing.surge_24h is False  # the old early-window reply never revives
+
+
+def test_cr013_r1_p1_1_keyless_preview_matches_within_provider_only():
+    ao = tui.parse_ao_snapshot(_keyless_surge_payload())
+    assert ao.preview[0].surge_24h and ao.preview[2].surge_24h and not ao.preview[1].surge_24h
+    assert tui._preview_label(ao.preview[0])[0] == "bailian/glm-5.4"
+    gone = tui.mask_expired_ao_surge(ao, FIXED_NOW, radar=None)
+    assert gone.preview[0].masked and gone.preview[2].masked and not gone.preview[1].masked
+    assert gone.next_model == "刷新中…" and gone.next_model_remaining == 75.0
+    assert gone.rotation_roles["worker"].preview[0].masked and gone.rotation_roles["reviewer"].preview[0].masked
+    assert gone.candidates[0].pacing.surge_24h is False and gone.candidates[1].pacing.surge_24h is False
+    fresh = tui.mask_expired_ao_surge(ao, FIXED_NOW, radar=tui.parse_reset_radar(_surge_radar_root(), now=FIXED_NOW))
+    assert not fresh.preview[0].masked and fresh.candidates[0].pacing.surge_24h is True
+    # Same bare model name on two providers: only the surging provider's preview is affected.
+    rows = [dict(model="dup", provider="alpha", eligible=True, quota_state="measured", quota_pct=50,
+                 pacing=dict(state="surplus", boost_preview="dup-max", surge_24h=True, surge_eta_sec=3600)),
+            dict(model="dup", provider="beta", eligible=True, quota_state="measured", quota_pct=50)]
+    preview = [{"model": "dup", "provider": "beta", "quota_pct": 50}, {"model": "dup-max", "provider": "alpha", "quota_pct": 50}]
+    cross = tui.parse_ao_snapshot({"rotation": {"candidates": rows, "preview": preview}})
+    assert [e.surge_24h for e in cross.preview] == [False, True]
+    masked = tui.mask_expired_ao_surge(cross, FIXED_NOW, radar=None)
+    assert [e.masked for e in masked.preview] == [False, True]
+    assert masked.candidates[1] is cross.candidates[1]  # the other provider's plain row is untouched
+    ambiguous = tui.parse_ao_snapshot({"rotation": {"candidates": rows + [dict(rows[0])], "preview": preview}})
+    assert not ambiguous.preview[1].surge_24h  # two identical keyless candidates: no borrowing
+
+
+def test_cr013_r1_p1_2_recent_reset_event_sign(dashboard_en):
+    root = _radar_root()
+    root["channels"]["codex"]["official_event"] = {"event_id": "openai:global:2026-12-07", "kind": "recent_reset",
+                                                   "target_at": None, "occurred_at": _iso(FIXED_NOW - timedelta(minutes=5))}
+    root["channels"]["codex"]["accounts"]["default"]["just_reset_until"] = None
+    widget = tui.parse_v2(_radar_widget_payload(), FIXED_NOW)
+    channel = tui.apply_reset_radar(widget, tui.parse_reset_radar(root, now=FIXED_NOW), FIXED_NOW).channels[0]
+    label = "Reset" if dashboard_en else "已重置"
+    assert tui.channel_radar_sign(channel, FIXED_NOW, narrow=False) == (label, label)
+    assert tui.channel_radar_sign(channel, FIXED_NOW, narrow=True) == ("⚡", label)
+    edge_now = FIXED_NOW + timedelta(hours=6)
+    edge = _radar_root(edge_now)
+    edge["channels"]["codex"]["official_event"] = dict(root["channels"]["codex"]["official_event"],
+                                                       occurred_at=_iso(edge_now - timedelta(hours=6)))
+    at_edge = tui.apply_reset_radar(widget, tui.parse_reset_radar(edge, now=edge_now), edge_now).channels[0]
+    assert tui.channel_radar_sign(at_edge, edge_now, narrow=False) == (label, label)
+    edge["channels"]["codex"]["official_event"]["occurred_at"] = _iso(edge_now - timedelta(hours=6, seconds=1))
+    too_old = tui.apply_reset_radar(widget, tui.parse_reset_radar(edge, now=edge_now), edge_now).channels[0]
+    assert tui.channel_radar_sign(too_old, edge_now, narrow=False) is None
+    future = _radar_root()
+    future["channels"]["codex"]["official_event"]["occurred_at"] = _iso(FIXED_NOW + timedelta(minutes=5))
+    future["channels"]["codex"]["official_event"]["target_at"] = None
+    pending = tui.apply_reset_radar(widget, tui.parse_reset_radar(future, now=FIXED_NOW), FIXED_NOW).channels[0]
+    assert tui.channel_radar_sign(pending, FIXED_NOW, narrow=False) is None
+
+
+def test_cr013_r1_p1_3_fifo_sidecar_is_rejected_without_blocking(tmp_path: Path):
+    import os
+    import time as _time
+
+    fifo = tmp_path / "reset-radar.json"
+    os.mkfifo(fifo, 0o600)
+    started = _time.monotonic()
+    assert tui.read_reset_radar(fifo, now=FIXED_NOW) is None
+    assert _time.monotonic() - started < 1.0
+    assert tui.parse_reset_radar({"schema_version": True, "generated_at": _iso(FIXED_NOW), "expires_at": _iso(FIXED_NOW + timedelta(minutes=5))},
+                                 now=FIXED_NOW) is None
+    valid = _radar_root()
+    assert tui.parse_reset_radar(valid, now=FIXED_NOW) is not None
+    valid["schema_version"] = True
+    assert tui.parse_reset_radar(valid, now=FIXED_NOW) is None
+    valid["schema_version"] = 1.0
+    assert tui.parse_reset_radar(valid, now=FIXED_NOW) is None
+
+
+def test_cr013_r1_p1_5_once_applies_radar_projection_and_masking(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("AI_QUOTA_HOME", str(tmp_path))
+    monkeypatch.setenv("COLUMNS", "108")
+    monkeypatch.setattr(tui, "i18n", tui.LocaleCatalog())
+    start = datetime.now(timezone.utc)
+    root = _surge_radar_root(start)
+    root["channels"]["alibabatokenplan"]["accounts"]["default"]["gauges"]["month"] = _iso(start + timedelta(minutes=41, seconds=30))
+    snapshot = tmp_path / "quota-snapshot.json"
+    snapshot.write_text(json.dumps(_radar_widget_payload(start)))
+    surge_ao = replace(tui.parse_ao_snapshot(_surge_ao_payload(start)), ao_fetched_at=start)
+    monkeypatch.setattr(tui, "load_pools", lambda *_: None)
+
+    def fake_load(*args, **kwargs):
+        return tui.parse_v2(_radar_widget_payload(start), start), surge_ao
+
+    monkeypatch.setattr(tui, "load_all_data", fake_load)
+    (tmp_path / "reset-radar.json").write_text(json.dumps(root))
+    assert tui.main(["--once", "--compact", "--snapshot", str(snapshot), "--ao-url", "http://127.0.0.1:1"]) == 0
+    compact = capsys.readouterr().out
+    assert "41m" in compact and "待激活" in compact
+    assert tui.main(["--once", "--snapshot", str(snapshot), "--ao-url", "http://127.0.0.1:1"]) == 0
+    full = capsys.readouterr().out
+    assert "41m" in full and "🔥24h" in full and "bailian/glm-5.4" in full
+    (tmp_path / "reset-radar.json").unlink()
+    assert tui.main(["--once", "--compact", "--snapshot", str(snapshot), "--ao-url", "http://127.0.0.1:1"]) == 0
+    compact = capsys.readouterr().out
+    assert "41m" not in compact and "待激活" not in compact
+    assert tui.main(["--once", "--snapshot", str(snapshot), "--ao-url", "http://127.0.0.1:1"]) == 0
+    full = capsys.readouterr().out
+    assert "🔥24h" not in full and "bailian/glm-5.4" not in full and "41m" not in full
+    assert "刷新中…" in full
+
+
+@pytest.mark.parametrize("language", ["zh-Hans", "en"])
+@pytest.mark.parametrize("with_account", [False, True])
+def test_cr013_r1_followup_full_panel_border_108_columns(tmp_path, monkeypatch, language, with_account):
+    from rich.cells import cell_len
+
+    monkeypatch.setenv("AI_QUOTA_LANG", language)
+    monkeypatch.setenv("AI_QUOTA_HOME", str(tmp_path))
+    monkeypatch.setattr(tui, "i18n", tui.LocaleCatalog())
+    english = language == "en"
+
+    def row(model, provider, weight, used, active, score, quota, pacing, **extra):
+        base = dict(model=model, provider=provider, weight=weight, used=used, active=active, score=score, quota_pct=quota,
+                    quota_state="measured", eligible=True, routing_effect="normal", skip_reason=None,
+                    candidate_key=f"ao-{provider}|{model}|default", resolved_account="default", channel=f"ao-{provider}",
+                    pacing=pacing)
+        base.update(extra)
+        if with_account:
+            base.update(account_alias="A", binding_mode="strict")
+        return base
+
+    max_surge = dict(state="surplus", boost_preview="MAX", surge_24h=True, surge_eta_sec=36000)
+    up_surge = dict(state="surplus", boost_preview="bailian/glm-5.4", surge_24h=True, surge_eta_sec=36000)
+    rows = [
+        row("gpt-6.3-astra", "codex", 3.0, 12, 2, 0.125, 85.0, max_surge, effort="ultra", fast=True),
+        row("bailian/deepseek-v4.1-flash", "bailian", 3.0, 12, 2, 0.125, 75.0, up_surge),
+        row("gemini-helium-xhigh", "agy-gemini", 1.0, 1, 0, 0.5, 80.0, dict(state="neutral")),
+    ]
+    preview = [
+        dict(step=1, model="gpt-6.3-astra", provider="codex", quota_pct=85.0, quota_state="measured",
+             candidate_key="ao-codex|gpt-6.3-astra|default"),
+        dict(step=2, model="bailian/glm-5.4", provider="bailian", quota_pct=75.0, quota_state="measured",
+             candidate_key="ao-bailian|bailian/deepseek-v4.1-flash|default"),
+    ]
+    ao = tui.parse_ao_snapshot({"generated_at": _iso(FIXED_NOW), "rotation": {"candidates": rows, "preview": preview},
+                                "watchdog": {"state": "healthy"}})
+    panel = render_to_str(tui.build_details_panel(ao, 1), width=108)
+    lines = panel.splitlines()
+    assert all(cell_len(line) <= 108 for line in lines) and "…" not in panel
+    table_rows = [line for line in lines if line.startswith("│") and "顺序预览" not in line and "Next up" not in line]
+    by_model = {name: next(line for line in table_rows if name in line) for name in
+                ("gpt-6.3-astra", "bailian/deepseek-v4.1-flash", "gemini-helium-xhigh")}
+    assert "ultra·fast" in by_model["gpt-6.3-astra"]
+    assert ("🔥24h Max" if english else "🔥24h 满配") in by_model["gpt-6.3-astra"]
+    assert ("🔥24h ↑Max" if english else "🔥24h ↑升档") in by_model["bailian/deepseek-v4.1-flash"]
+    assert "24h" not in by_model["gemini-helium-xhigh"]
+    preview_line = next(line for line in lines if ("Next up:" if english else "顺序预览:") in line)
+    assert "bailian/glm-5.4" in preview_line
+    assert sum("bailian/glm-5.4" in line for line in lines) == 1  # full name only in the preview row
+    for name in by_model:
+        assert sum(name in line for line in table_rows) == 1
+    assert tui._build_tab1_content(ao, "worker").renderables[2].padding[1] == 0
+
+
+# ---------------------------------------------------------------------------
+# Reset radar additional edge-case tests
+# ---------------------------------------------------------------------------
+
+class _Clock(datetime):
+    """Wall clock stand-in for ai_quota_tui: tests move it while a fake bridge request is in flight."""
+    current: "datetime | None" = None
+
+    @classmethod
+    def now(cls, tz=None):
+        moved = cls.current or datetime.now(timezone.utc)
+        return moved if tz is None else moved.astimezone(tz)
+
+
+def _enter_window_payload(now: datetime) -> dict:
+    payload = _surge_ao_payload(now)
+    payload.pop("radar_next_boundary_ts", None)
+    return payload
+
+
+def test_cr013_r2_p0_2_first_request_crossing_entry_window_refreshes_immediately(tmp_path, monkeypatch):
+    monkeypatch.setenv("AI_QUOTA_HOME", str(tmp_path))
+    monkeypatch.setattr(tui, "i18n", tui.LocaleCatalog())
+    monkeypatch.setattr(tui, "datetime", _Clock)
+    t0 = datetime.now(timezone.utc).replace(microsecond=0)
+    root = _radar_root(t0)
+    root["ao_surge"]["quota_buckets"]["bailian::default"] = {"weekly": _iso(t0 + timedelta(seconds=86401)), "monthly": None}
+    (tmp_path / "reset-radar.json").write_text(json.dumps(root))
+    outside = _enter_window_payload(t0)
+    for row in outside["rotation"]["candidates"]:
+        if row.get("pacing"):
+            row["pacing"].pop("surge_24h", None)
+            row["pacing"].pop("surge_eta_sec", None)
+    inside = _surge_ao_payload(t0)  # the bridge recomputed once the target entered its 24h window
+    calls = []
+
+    def fake_load(*args, **kwargs):
+        calls.append(1)
+        started = tui.datetime.now(timezone.utc)
+        if len(calls) == 1:
+            reply = outside
+            _Clock.current = started + timedelta(seconds=1.2)  # response lands past the T0+1s entry point
+        else:
+            reply = inside
+        return tui.parse_v2(_radar_widget_payload(t0), t0), tui.parse_ao_snapshot(reply, fetched_at=started)
+
+    monkeypatch.setattr(tui, "load_all_data", fake_load)
+    _Clock.current = t0 + timedelta(seconds=0.05)
+    ctrl = tui.TUIController(tmp_path / "stub", "http://127.0.0.1:1", 30.0, False)
+    ctrl.auto_refresh_enabled = False
+    assert ctrl.ao.radar_next_boundary_ts is None and not ctrl.ao.candidates[0].pacing.surge_24h
+    assert ctrl.radar_mark >= t0 + timedelta(seconds=1)  # init advanced the mark past the entry point
+    assert ctrl.take_ao_refresh_request() is True  # init already saw the boundary crossed in flight
+    ctrl.radar_tick()  # first poll tick: nothing else to request, the bypass above is the one re-pull
+    assert ctrl.take_ao_refresh_request() is False
+    ctrl.refresh_data()  # auto_poller honours the forced flag without waiting for --interval 30
+    assert len(calls) == 2
+    out = render_to_str(ctrl.snapshot_renderable(108), width=108)
+    assert "🔥24h" in out and "bailian/glm-5.4" in out
+    _Clock.current = None
+
+
+def test_cr013_r2_p0_3_late_early_window_success_never_rewrites_masked_surge(tmp_path, monkeypatch):
+    monkeypatch.setenv("AI_QUOTA_HOME", str(tmp_path))
+    monkeypatch.setattr(tui, "i18n", tui.LocaleCatalog())
+    monkeypatch.setattr(tui, "datetime", _Clock)
+    t0 = datetime.now(timezone.utc).replace(microsecond=0)
+    root = _radar_root(t0)
+    root["ao_surge"]["quota_buckets"]["bailian::default"] = {
+        "weekly": _iso(t0 + timedelta(seconds=3)), "monthly": _iso(t0 + timedelta(seconds=8))}
+    (tmp_path / "reset-radar.json").write_text(json.dumps(root))
+    early_reply = _surge_ao_payload(t0)  # computed by the bridge while the early window was still open
+    late_reply = _surge_ao_payload(t0)
+    late_reply["rotation"]["candidates"][0]["pacing"]["surge_eta_sec"] = 5
+    calls = []
+
+    def fake_load(*args, **kwargs):
+        calls.append(1)
+        started = tui.datetime.now(timezone.utc)
+        if len(calls) == 1:
+            reply = early_reply
+            _Clock.current = started + timedelta(seconds=1.5)  # late 200 arrives after the early target passed
+        elif len(calls) == 2:
+            reply = None
+        else:
+            reply = late_reply
+        ao = tui.parse_ao_snapshot(reply, fetched_at=started) if reply else tui.AOSnapshot(online=False)
+        return tui.parse_v2(_radar_widget_payload(t0), t0), ao
+
+    monkeypatch.setattr(tui, "load_all_data", fake_load)
+    _Clock.current = t0 + timedelta(seconds=2.5)
+    ctrl = tui.TUIController(tmp_path / "stub", "http://127.0.0.1:1", 30.0, False)
+    ctrl.auto_refresh_enabled = False
+    assert len(calls) == 1 and ctrl.ao.ao_fetched_at == t0 + timedelta(seconds=2.5)
+    # Response landed at T0+4.0: the early window (T0+3) had already passed; nothing may flash back.
+    assert ctrl.ao.candidates[0].pacing.surge_24h is False and ctrl.ao.next_model == "刷新中…"
+    assert ctrl.take_ao_refresh_request() is True
+    assert "🔥24h" not in render_to_str(ctrl.snapshot_renderable(108), width=108)
+    assert "bailian/glm-5.4" not in render_to_str(ctrl.snapshot_renderable(108), width=108)
+    ctrl.refresh_data()  # follow-up re-pull fails (503): still nothing to show
+    assert len(calls) == 2 and ctrl.ao.online is False
+    assert "🔥24h" not in render_to_str(ctrl.snapshot_renderable(108), width=108)
+    _Clock.current = t0 + timedelta(seconds=4.5)
+    ctrl.refresh_data()  # contrast: a real late-window 200 requested after the boundary continues normally
+    assert len(calls) == 3
+    assert ctrl.ao.candidates[0].pacing.surge_24h is True and ctrl.ao.ao_fetched_at == t0 + timedelta(seconds=4.5)
+    assert "🔥24h" in render_to_str(ctrl.snapshot_renderable(108), width=108)
+    _Clock.current = None
+    # Decoupled rule: a candidate without eta is still masked when a target passed after the fetch.
+    no_eta = replace(tui.parse_ao_snapshot(_surge_ao_payload(t0), fetched_at=t0 + timedelta(seconds=2.9)),
+                     candidates=[replace(c, pacing=replace(c.pacing, surge_eta_sec=None) if c.pacing else None)
+                                 for c in tui.parse_ao_snapshot(_surge_ao_payload(t0)).candidates])
+    radar = tui.parse_reset_radar(root, now=t0 + timedelta(seconds=3.1))
+    assert no_eta.candidates[0].pacing.surge_24h is True
+    assert tui.mask_expired_ao_surge(no_eta, t0 + timedelta(seconds=3.1), radar=radar).candidates[0].pacing.surge_24h is False
+
+
+def test_cr013_r2_p0_3_load_all_data_stamps_request_start(tmp_path, monkeypatch):
+    monkeypatch.setenv("AI_QUOTA_HOME", str(tmp_path))
+    monkeypatch.setattr(tui, "datetime", _Clock)
+    t0 = datetime.now(timezone.utc).replace(microsecond=0)
+    seen = {}
+
+    def fake_fetch(url, timeout=2.0):
+        seen[url] = seen.get(url, 0) + 1
+        if url.endswith("/v1/snapshot"):
+            _Clock.current = t0 + timedelta(seconds=1.5)  # slow reply
+            return _surge_ao_payload(t0)
+        return {"ok": True}
+
+    monkeypatch.setattr(tui, "fetch_json_no_proxy", fake_fetch)
+    _Clock.current = t0
+    _, ao = tui.load_all_data(tmp_path / "stub", "http://127.0.0.1:1")
+    assert ao.ao_fetched_at == t0, ao.ao_fetched_at  # request start, not the T0+1.5s arrival
+    _Clock.current = None
+
+
+def test_cr013_r3_p1_1_missing_sidecar_bounds_real_poller(tmp_path, monkeypatch):
+    import os
+    import pty
+    import threading
+    import time
+
+    monkeypatch.setenv("AI_QUOTA_HOME", str(tmp_path))
+    monkeypatch.setattr(tui, "i18n", tui.LocaleCatalog())
+    start = datetime.now(timezone.utc).replace(microsecond=0)
+    widget_root = _radar_widget_payload(start)
+    widget_root["auto_refresh"]["enabled"] = False
+    snapshot = tmp_path / "quota-snapshot.json"
+    snapshot.write_text(json.dumps(widget_root))
+    payload = _surge_ao_payload(start)
+    payload["auto_refresh"]["enabled"] = False
+    payload.pop("radar_next_boundary_ts")
+    snapshot_calls = []
+
+    def fake_fetch(url, timeout=2.0):
+        if url.endswith("/health"):
+            return {"ok": True}
+        if url.endswith("/v1/snapshot"):
+            snapshot_calls.append(url)
+            time.sleep(0.025)
+            return payload
+        return None
+
+    monkeypatch.setattr(tui, "fetch_json_no_proxy", fake_fetch)
+    ctrl = tui.TUIController(snapshot, "http://127.0.0.1:1", 30.0, False)
+    assert ctrl.auto_refresh_enabled is False and ctrl.widget.auto_refresh_enabled is False
+    assert ctrl.ao.candidates[0].pacing.surge_24h is False
+    master, slave = pty.openpty()
+    stdin = os.fdopen(slave, "rb", buffering=0)
+    monkeypatch.setattr(sys, "stdin", stdin)
+    timer = threading.Timer(1.5, lambda: os.write(master, b"q"))
+    timer.start()
+    try:
+        result = tui.run_interactive(ctrl, Console(file=StringIO(), width=108))
+    finally:
+        ctrl.stop_event.set()
+        ctrl.wake_event.set()
+        timer.cancel()
+        timer.join(timeout=1)
+        stdin.close()
+        os.close(master)
+    assert result == 0
+    assert 2 <= len(snapshot_calls) <= 4, len(snapshot_calls)
+    assert ctrl.ao.candidates[0].pacing.surge_24h is False
+
+
+def test_cr013_r3_f1_radar_tick_preserves_newer_ao(tmp_path, monkeypatch):
+    import threading
+
+    monkeypatch.setenv("AI_QUOTA_HOME", str(tmp_path))
+    monkeypatch.setattr(tui, "i18n", tui.LocaleCatalog())
+    monkeypatch.setattr(tui, "load_pools", lambda *_: None)
+    start = datetime.now(timezone.utc).replace(microsecond=0)
+    root = _surge_radar_root(start)
+    root["ao_surge"]["quota_buckets"]["bailian::default"] = {
+        "weekly": _iso(start + timedelta(seconds=3)), "monthly": _iso(start + timedelta(seconds=8))}
+    (tmp_path / "reset-radar.json").write_text(json.dumps(root))
+    payload = _surge_ao_payload(start)
+    payload["rotation"]["candidates"][0]["pacing"]["surge_eta_sec"] = 3
+    old = tui.parse_ao_snapshot(payload, fetched_at=start)
+
+    def fake_load(*args, **kwargs):
+        return tui.parse_v2(_radar_widget_payload(start), start), old
+
+    monkeypatch.setattr(tui, "load_all_data", fake_load)
+    ctrl = tui.TUIController(tmp_path / "stub", "http://127.0.0.1:1", 30.0, False)
+    assert ctrl.ao is old and old.candidates[0].pacing.surge_24h is True
+    late = replace(old, ao_fetched_at=start + timedelta(seconds=3.5), next_model="late-window")
+    original_mask = tui.mask_expired_ao_surge
+    entered = threading.Event()
+    release = threading.Event()
+
+    def controlled_mask(ao, now, *, radar=None):
+        if ao is old:
+            entered.set()
+            assert release.wait(timeout=2)
+        return original_mask(ao, now, radar=radar)
+
+    monkeypatch.setattr(tui, "mask_expired_ao_surge", controlled_mask)
+    errors = []
+
+    def tick():
+        try:
+            ctrl.radar_tick(now=start + timedelta(seconds=4))
+        except BaseException as exc:
+            errors.append(exc)
+
+    thread = threading.Thread(target=tick)
+    thread.start()
+    assert entered.wait(timeout=2)
+    with ctrl.lock:
+        ctrl.ao = late
+    release.set()
+    thread.join(timeout=3)
+    assert not thread.is_alive() and not errors
+    assert ctrl.ao is late and ctrl.ao.next_model == "late-window"
+
+
+@pytest.mark.parametrize("reply_order", ["old_bucket", "deleted", "new_bucket"])
+def test_cr013_r4_p1_1_sidecar_change_during_request_repairs_reply_order(tmp_path, monkeypatch, reply_order):
+    import os
+    import pty
+    import threading
+    import time
+
+    monkeypatch.setenv("AI_QUOTA_HOME", str(tmp_path))
+    monkeypatch.setattr(tui, "i18n", tui.LocaleCatalog())
+    t0 = datetime.now(timezone.utc).replace(microsecond=0)
+    widget_root = _radar_widget_payload(t0)
+    widget_root["auto_refresh"]["enabled"] = False
+    snapshot = tmp_path / "quota-snapshot.json"
+    snapshot.write_text(json.dumps(widget_root))
+    radar_file = tmp_path / "reset-radar.json"
+
+    def radar_root(provider: str | None, eta: int) -> dict:
+        buckets = {} if provider is None else {
+            f"{provider}::default": {"weekly": _iso(t0 + timedelta(seconds=eta)), "monthly": None}}
+        return {"schema_version": 1, "generated_at": _iso(t0),
+                "expires_at": _iso(t0 + timedelta(minutes=10)), "channels": {},
+                "ao_surge": {"providers": {}, "quota_buckets": buckets}}
+
+    def replace_sidecar(root):
+        temporary = radar_file.with_suffix(".tmp")
+        temporary.write_text(json.dumps(root))
+        os.chmod(temporary, 0o600)
+        os.replace(temporary, radar_file)
+
+    def ao_payload(provider: str, surge: bool) -> dict:
+        if provider == "codex":
+            model, upgrade = "gpt-6.3-astra", "astra/ultra+fast"
+        else:
+            model, upgrade = "bailian/deepseek-v4.1-flash", "bailian/glm-5.4"
+        pacing = dict(state="surplus" if surge else "neutral")
+        if surge:
+            pacing.update(surge_24h=True, surge_eta_sec=36000, boost_preview=upgrade)
+        return {"generated_at": _iso(t0), "watchdog": {"state": "healthy"},
+                "rotation": {"candidates": [dict(
+                    model=model, provider=provider, quota_pct=75.0, quota_state="measured", eligible=True,
+                    candidate_key=f"ao-{provider}|{model}|default", resolved_account="default",
+                    quota_account_key="default", pacing=pacing)],
+                    "preview": [dict(step=1, model=upgrade if surge else model, provider=provider,
+                                     quota_pct=75.0, candidate_key=f"ao-{provider}|{model}|default")]},
+                "auto_refresh": {"enabled": False}}
+
+    replace_sidecar(radar_root("codex", 86401))
+    plain = ao_payload("codex", False)
+    old_codex = ao_payload("codex", True)
+    new_bailian = ao_payload("bailian", True)
+    snapshot_calls = []
+
+    def fake_fetch(url, timeout=2.0):
+        if url.endswith("/health"):
+            return {"ok": True}
+        if not url.endswith("/v1/snapshot"):
+            return None
+        snapshot_calls.append(time.monotonic())
+        call = len(snapshot_calls)
+        if call == 1:
+            return plain
+        if call == 2:
+            reply = new_bailian if reply_order == "new_bucket" else old_codex
+            time.sleep(0.025)
+            if reply_order == "deleted":
+                radar_file.unlink()
+            else:
+                replace_sidecar(radar_root("bailian", 72000))
+            return reply
+        return plain if reply_order == "deleted" else new_bailian
+
+    monkeypatch.setattr(tui, "fetch_json_no_proxy", fake_fetch)
+    ctrl = tui.TUIController(snapshot, "http://127.0.0.1:1", 30.0, False)
+    assert len(snapshot_calls) == 1 and ctrl.auto_refresh_enabled is False
+    assert ctrl.ao.radar_next_boundary_ts is None
+    master, slave = pty.openpty()
+    stdin = os.fdopen(slave, "rb", buffering=0)
+    monkeypatch.setattr(sys, "stdin", stdin)
+    ready = []
+    errors = []
+
+    def observe():
+        deadline = time.monotonic() + 2.5
+        try:
+            while time.monotonic() < deadline:
+                out = render_to_str(ctrl.snapshot_renderable(108), width=108)
+                if reply_order == "deleted":
+                    arrived = len(snapshot_calls) >= 3 and "gpt-6.3-astra" in out and "刷新中…" not in out and "🔥24h" not in out
+                else:
+                    arrived = "bailian/glm-5.4" in out and "🔥24h" in out
+                if arrived:
+                    ready.append(time.monotonic())
+                    return
+                time.sleep(0.025)
+        except BaseException as exc:
+            errors.append(exc)
+
+    observer = threading.Thread(target=observe)
+    observer.start()
+    timer = threading.Timer(3.5, lambda: os.write(master, b"q"))
+    timer.start()
+    try:
+        result = tui.run_interactive(ctrl, Console(file=StringIO(), width=108))
+    finally:
+        ctrl.stop_event.set()
+        ctrl.wake_event.set()
+        timer.cancel()
+        timer.join(timeout=1)
+        observer.join(timeout=3)
+        stdin.close()
+        os.close(master)
+    assert result == 0 and not errors and not observer.is_alive()
+    assert ready, f"new state did not arrive within 2.5s for {reply_order}"
+    assert len(snapshot_calls) <= 4, len(snapshot_calls)
+    if reply_order != "new_bucket":
+        assert len(snapshot_calls) >= 3, "the changed sidecar must trigger one immediate repair pull"

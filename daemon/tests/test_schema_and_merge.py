@@ -65,7 +65,7 @@ def test_snapshot_orders_channels_and_gauges() -> None:
     d = snap.to_dict()
     assert d["schema_version"] == 2
     assert [c["id"] for c in d["channels"]] == [
-        "codex", "agy-gemini", "agy-claude", "kimi", "alibabatokenplan", "minimax", "workbuddy"
+        "codex", "agy-gemini", "agy-claude", "kimi", "alibabatokenplan", "minimax", "workbuddy", "claude-code"
     ]
     kimi_out = next(c for c in d["channels"] if c["id"] == "kimi")
     assert [g["period"] for g in kimi_out["gauges"]] == ["月", "周", "5h"]

@@ -8,6 +8,7 @@ SKIP_HUD_TESTS=0
 WITH_MCP=0
 WITH_SKILL=0
 WITH_BRIDGE=0
+WITH_RESET_RADAR=0
 SKILL_DIR="$HOME/.agents/skills/mac-ai-quota-widget"
 APP_INSTALL_DIR="${AIQUOTA_APP_DIR:-/Applications}"
 
@@ -20,6 +21,7 @@ Options:
   --with-skill      Install mac-ai-quota-widget skill
   --skill-dir DIR   Override skill destination (implies --with-skill)
   --with-ao-bridge  Install optional dashboard bridge
+  --with-reset-radar Install optional reset radar sidecar
   --all             Core, MCP and skill only
   --dry-run         Print planned steps without modifying the system
   --no-launchd      Install artifacts and write LaunchAgent plists without loading launchctl jobs
@@ -34,6 +36,7 @@ while [ $# -gt 0 ]; do
         --with-mcp) WITH_MCP=1; shift ;;
         --with-skill) WITH_SKILL=1; shift ;;
         --with-ao-bridge) WITH_BRIDGE=1; shift ;;
+        --with-reset-radar) WITH_RESET_RADAR=1; shift ;;
         --all) WITH_MCP=1; WITH_SKILL=1; shift ;;
         --skill-dir)
             [[ -n "${2:-}" && "$2" != -* ]] || { echo "missing skill directory" >&2; exit 64; }
@@ -183,6 +186,12 @@ install_extras() {
         if ((NO_LAUNCHD)); then set -- "$@" --no-launchd; fi
         if ((DRY_RUN)); then set -- "$@" --dry-run; fi
         PYTHON_BIN="$PYTHON_BIN" bash "$SCRIPT_DIR/plugins/ao-bridge/install.sh" "$@"
+    fi
+    if ((WITH_RESET_RADAR)); then
+        set --
+        if ((NO_LAUNCHD)); then set -- "$@" --no-launchd; fi
+        if ((DRY_RUN)); then set -- "$@" --dry-run; fi
+        PYTHON_BIN="$PYTHON_BIN" bash "$SCRIPT_DIR/plugins/reset-radar/install.sh" "$@"
     fi
 }
 

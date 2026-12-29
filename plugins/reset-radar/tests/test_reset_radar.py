@@ -1,0 +1,2235 @@
+from __future__ import annotations
+
+import hashlib
+import math
+from pathlib import Path
+import sys
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+import reset_radar
+
+NOW = 1798500000.0
+
+
+def utc(ts: float) -> str:
+    from datetime import datetime, timezone
+
+    return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def gauge(
+    period_id: str | None = "week",
+    period: str = "周",
+    minutes: int | None = 10080,
+    remaining: float = 80.0,
+    reset: float | None = NOW + 7200,
+) -> dict:
+    return {
+        "period_id": period_id,
+        "period": period,
+        "window_minutes": minutes,
+        "remaining_pct": remaining,
+        "resets_at": utc(reset) if reset is not None else None,
+    }
+
+
+def channel(gauges: list[dict], *, cid: str = "codex", accounts=None) -> dict:
+    return {
+        "id": cid,
+        "provider": cid,
+        "detected": True,
+        "status": "ok",
+        "gauges": gauges,
+        **({"accounts": accounts} if accounts is not None else {}),
+    }
+
+
+def evaluate(doc, events=None, state=None):
+    return reset_radar.evaluate_radar_snapshot(doc, events or [], state, now=NOW)
+
+
+@pytest.mark.parametrize(
+    ("window", "pid"),
+    [
+        (gauge(minutes=360), "week"),
+        (gauge(minutes=361), "week"),
+        (gauge(minutes=1440), "week"),
+        (gauge(period_id="5h", period="周", minutes=10080), "5h"),
+        (gauge(period_id=None, period="5h", minutes=None), "5h"),
+        (gauge(period_id="day", period="周", minutes=43200), "day"),
+        (gauge(period_id="day", period="日", minutes=None), "day"),
+    ],
+)
+def test_short_and_day_windows_are_display_only(window, pid):
+    radar, _ = evaluate({"channels": [channel([window])]})
+    account = radar["channels"]["codex"]["accounts"]["default"]
+    assert account["gauges"] == {pid: utc(NOW + 7200)}
+    assert radar["ao_surge"]["quota_buckets"] == {}
+
+
+@pytest.mark.parametrize(
+    ("cid", "window", "ao_provider", "slot"),
+    [
+        ("codex", gauge(), "codex", "weekly"),
+        ("kimi", gauge(), "kimi-code", "weekly"),
+        ("workbuddy", gauge(), "codebuddy", "weekly"),
+        ("alibabatokenplan", gauge(period_id="month", period="月", minutes=43200), "bailian", "monthly"),
+    ],
+)
+def test_long_windows_project_to_mapped_ao_bucket(cid, window, ao_provider, slot):
+    radar, _ = evaluate({"channels": [channel([window], cid=cid)]})
+    expected = {"weekly": None, "monthly": None}
+    expected[slot] = utc(NOW + 7200)
+    assert radar["ao_surge"]["quota_buckets"] == {f"{ao_provider}::default": expected}
+
+
+@pytest.mark.parametrize("remaining", [0.0, 5.0])
+def test_long_window_requires_more_than_five_percent(remaining):
+    radar, _ = evaluate({"channels": [channel([gauge(remaining=remaining)])]})
+    assert radar["ao_surge"]["quota_buckets"] == {}
+
+
+def test_long_window_requires_future_reset_and_finite_percentage():
+    radar, _ = evaluate({"channels": [channel([gauge(reset=NOW), gauge(remaining=math.inf)])]})
+    assert radar["ao_surge"]["quota_buckets"] == {}
+
+
+def test_idle_five_hour_requires_full_and_no_reset():
+    radar, _ = evaluate(
+        {"channels": [channel([gauge(period_id="5h", period="5h", minutes=300, remaining=99.95, reset=None)])]}
+    )
+    assert radar["channels"]["codex"]["accounts"]["default"]["idle_5h_ready"] is True
+
+
+@pytest.mark.parametrize(("remaining", "reset"), [(99.94, None), (100.0, NOW + 60)])
+def test_idle_five_hour_rejects_partial_or_active(remaining, reset):
+    radar, _ = evaluate(
+        {"channels": [channel([gauge(period_id="5h", period="5h", minutes=300, remaining=remaining, reset=reset)])]}
+    )
+    assert radar["channels"]["codex"]["accounts"]["default"]["idle_5h_ready"] is False
+
+
+def test_multisession_claim_change_does_not_mark_just_reset():
+    digest_a = hashlib.sha256(b"account-a").hexdigest()
+    digest_b = hashlib.sha256(b"account-b").hexdigest()
+    old_accounts = [{"account_key": "acc_0123456789ab", "claim_digest": digest_a, "gauges": [gauge(remaining=50.0)]}]
+    _, old_state = evaluate({"channels": [channel([], accounts=old_accounts)]})
+    accounts = [{"account_key": "acc_0123456789ab", "claim_digest": digest_b, "gauges": [gauge(remaining=90.0)]}]
+    radar, _ = evaluate({"channels": [channel([], accounts=accounts)]}, state=old_state)
+    account = radar["channels"]["codex"]["accounts"]["acc_0123456789ab"]
+    assert account["just_reset_until"] is None
+
+
+def rss_item(guid: str, text: str, *, pub_date: str = "Tue, 29 Dec 2026 05:00:00 UTC") -> str:
+    return f"<item><guid>{guid}</guid><pubDate>{pub_date}</pubDate><title>{text}</title></item>"
+
+
+def rss_document(*items: str, declaration: str = "") -> bytes:
+    return (declaration + "<rss><channel>" + "".join(items) + "</channel></rss>").encode("utf-8")
+
+
+def test_decode_rss_accepts_utf8_bom_and_ascii_declaration():
+    raw = b'\xef\xbb\xbf<?xml version="1.0" encoding="us-ascii"?><rss />'
+    assert reset_radar.decode_and_guard_rss_xml(raw).startswith("<?xml")
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [
+        b"<rss>\x00</rss>",
+        b"\xff\xfe<\x00r\x00s\x00s\x00/\x00>\x00",
+        b"\xfe\xff\x00<\x00r\x00s\x00s\x00/\x00>",
+        b"\xff\xfe\x00\x00<\x00\x00\x00r\x00\x00\x00s\x00\x00\x00s\x00\x00\x00/\x00\x00\x00>\x00\x00\x00",
+        b"\x00\x00\xfe\xff\x00\x00\x00<\x00\x00\x00r\x00\x00\x00s\x00\x00\x00s\x00\x00\x00/\x00\x00\x00>",
+        b'<?xml version="1.0" encoding="utf-16"?><rss />',
+        b'<?xml version="1.0" encoding="latin1"?><rss />',
+        b"<rss>\xff</rss>",
+    ],
+)
+def test_decode_rss_rejects_ambiguous_or_non_utf8_bytes(raw):
+    with pytest.raises((UnicodeDecodeError, ValueError)):
+        reset_radar.decode_and_guard_rss_xml(raw)
+
+
+@pytest.mark.parametrize("attack", ["<!DOCTYPE", "<!dOcTyPe", "<!ENTITY", "<!eNtItY"])
+def test_rss_xxe_is_blocked_before_parser_on_same_text(monkeypatch, attack):
+    import xml.etree.ElementTree as ET
+
+    calls = []
+    monkeypatch.setattr(ET, "fromstring", lambda text: calls.append(text))
+    with pytest.raises(ValueError):
+        reset_radar.parse_rss_feed(rss_document(attack), now=NOW)
+    assert calls == []
+
+
+def test_rss_maps_advance_notice_without_retaining_post_url():
+    target = utc(NOW + 3600)
+    raw = rss_document(rss_item("openai/codex:advance_notice:2026-12-29:https://reset-tracker.com/p", f"Codex reset at {target}"))
+    events = reset_radar.parse_rss_feed(raw, now=NOW)
+    assert len(events) == 1
+    event = events[0]
+    assert event["event_id"] == "openai/codex:advance_notice:2026-12-29"
+    assert event["providers"] == ["codex"]
+    assert event["scheduled_reset_at"] == target
+    assert event["occurred_at"] is None
+    assert event["redeem_deadline_at"] is None
+    assert "http" not in repr(event)
+
+
+def test_rss_keeps_antigravity_banked_and_claude_code_notice_separate():
+    target = utc(NOW + 7200)
+    raw = rss_document(
+        rss_item("google/antigravity:banked:2026-12-29:https://reset-tracker.com/b", f"Redeem by {target}"),
+        rss_item("anthropic/claude:advance_notice:2026-12-29:https://reset-tracker.com/a", target),
+    )
+    events = reset_radar.parse_rss_feed(raw, now=NOW)
+    assert len(events) == 2
+    assert events[0]["providers"] == ["agy-gemini", "agy-claude"]
+    assert events[0]["redeem_deadline_at"] == target
+    assert events[0]["scheduled_reset_at"] is None
+    assert events[1]["providers"] == ["claude-code"]
+    assert events[1]["event_id"] == "anthropic/claude:advance_notice:2026-12-29"
+    assert events[1]["scheduled_reset_at"] == target
+
+
+@pytest.mark.parametrize(("lab", "action"), [("anthropic", "global"), ("claude-code", "reset")])
+def test_rss_claude_resets_only_map_to_native_channel(lab, action):
+    event_id = f"{lab}:{action}:2026-12-29"
+    raw = rss_document(rss_item(event_id, f"@ClaudeDevs reset at {utc(NOW - 60)}"))
+    events = reset_radar.parse_rss_feed(raw, now=NOW)
+    assert len(events) == 1
+    assert events[0]["providers"] == ["claude-code"]
+    assert events[0]["event_id"] == event_id
+    assert events[0]["kind"] == "global"
+    assert events[0]["occurred_at"] == utc(NOW - 60)
+
+
+@pytest.mark.parametrize("text", ["Reset on 2026-12-29", "Reset at 2026-12-29T18:00:00"])
+def test_rss_date_only_and_naive_times_are_not_targets(text):
+    raw = rss_document(rss_item("openai/codex:advance_notice:2026-12-29:https://reset-tracker.com/p", text))
+    event = reset_radar.parse_rss_feed(raw, now=NOW)[0]
+    assert event["scheduled_reset_at"] is None
+
+
+def test_rss_global_separates_future_schedule_and_past_occurrence():
+    future = utc(NOW + 3600)
+    past = utc(NOW - 60)
+    raw = rss_document(
+        rss_item("openai/codex:global:2026-12-29:https://reset-tracker.com/f", future),
+        rss_item("openai/codex:global:2026-12-28:https://reset-tracker.com/p", past),
+    )
+    events = reset_radar.parse_rss_feed(raw, now=NOW)
+    assert events[0]["scheduled_reset_at"] == future
+    assert events[0]["occurred_at"] is None
+    assert events[1]["scheduled_reset_at"] is None
+    assert events[1]["occurred_at"] == past
+
+
+def test_rss_duplicate_guid_is_emitted_once_and_pubdate_is_not_a_target():
+    duplicate = rss_item(
+        "openai/codex:advance_notice:2026-12-29:https://reset-tracker.com/p",
+        "Reset on 2026-12-29",
+        pub_date="Tue, 29 Dec 2026 18:00:00 UTC",
+    )
+    events = reset_radar.parse_rss_feed(rss_document(duplicate, duplicate), now=NOW)
+    assert len(events) == 1
+    assert events[0]["scheduled_reset_at"] is None
+    assert events[0]["published_at"] == "2026-12-29T18:00:00Z"
+
+
+@pytest.mark.parametrize("action", ["reset", "global"])
+def test_rss_live_reset_uses_past_publication_for_six_hour_card_only(action):
+    from datetime import datetime
+
+    now = datetime.fromisoformat("2026-12-28T22:00:00Z").timestamp()
+    occurred = "2026-12-28T21:11:06Z"
+    event_id = f"antigravity:{action}:2026-12-28"
+    raw = rss_document(
+        f"<item><guid>{event_id}:https://example.invalid/post</guid>"
+        "<pubDate>Mon, 28 Dec 2026 21:11:06 GMT</pubDate><title>Antigravity reset</title>"
+        "<description>Public reset announcement. Applies to: Paid users.</description></item>"
+    )
+    events = reset_radar.parse_rss_feed(raw, now=now)
+    assert len(events) == 1
+    assert events[0]["kind"] == "global"
+    assert events[0]["published_at"] == events[0]["occurred_at"] == occurred
+    assert events[0]["scheduled_reset_at"] is events[0]["redeem_deadline_at"] is None
+    radar, state = reset_radar.evaluate_radar_snapshot(None, events, None, now=now)
+    assert radar["ao_surge"]["providers"] == {}
+    for provider in ("agy-gemini", "agy-claude"):
+        assert radar["channels"][provider]["official_event"] == {
+            "event_id": event_id, "kind": "recent_reset", "target_at": None, "occurred_at": occurred,
+        }
+    expired, _ = reset_radar.evaluate_radar_snapshot(
+        None, state["external_events"], state, now=datetime.fromisoformat(occurred).timestamp() + 21601
+    )
+    assert expired["channels"] == expired["ao_surge"]["providers"] == {}
+
+
+@pytest.mark.parametrize("action", ["reset", "global", "advance_notice", "banked"])
+def test_rss_live_future_publication_never_becomes_a_target(action):
+    raw = rss_document(rss_item(f"codex:{action}:2026-12-29", "Public reset announcement."))
+    events = reset_radar.parse_rss_feed(raw, now=NOW)
+    assert len(events) == 1
+    assert events[0]["published_at"] == "2026-12-29T05:00:00Z"
+    assert events[0]["occurred_at"] is events[0]["scheduled_reset_at"] is events[0]["redeem_deadline_at"] is None
+    radar, _ = evaluate(None, events)
+    assert radar["channels"] == radar["ao_surge"]["providers"] == {}
+
+
+@pytest.mark.parametrize(
+    ("text", "deadline"),
+    [
+        ("Dec 24, 2026, 11:59 PM PT (Dec 25, 15:59 UTC+8)", "2026-12-25T07:59:00Z"),
+        ("Jan 3, 2027, 4 PM PT (Jan 4, 08:00 UTC+8)", "2027-01-04T00:00:00Z"),
+        ("Dec 25, 2026 15:59 UTC-08:00", "2026-12-25T23:59:00Z"),
+        ("December 25, 2026, 11:59:03 PM UTC", "2026-12-25T23:59:03Z"),
+        ("Dec 25 12:30 AM Z", "2026-12-25T00:30:00Z"),
+        ("Dec 25, 15:59 +05:30", "2026-12-25T10:29:00Z"),
+        ("Dec 25, 15:59 UTC+0530", "2026-12-25T10:29:00Z"),
+    ],
+)
+def test_rss_live_banked_deadline_lights_codex_and_detected_claude_code_only(text, deadline):
+    from datetime import datetime
+
+    now = datetime.fromisoformat("2026-12-22T00:00:00Z").timestamp()
+    raw = rss_document(
+        "<item><guid>codex:banked:2026-12-21:https://example.invalid/post</guid>"
+        "<pubDate>Mon, 21 Dec 2026 12:00:00 GMT</pubDate><title>Reset credit</title>"
+        f"<description>redeemable by {text}</description></item>",
+        rss_item("claude:banked:2026-12-21:https://example.invalid/other", text),
+    )
+    events = reset_radar.parse_rss_feed(raw, now=now)
+    assert len(events) == 2
+    assert events[0]["redeem_deadline_at"] == deadline
+    assert events[0]["scheduled_reset_at"] is events[0]["occurred_at"] is None
+    assert events[1]["providers"] == ["claude-code"]
+    assert events[1]["redeem_deadline_at"] == deadline
+    radar, state = reset_radar.evaluate_radar_snapshot(None, events, None, now=now)
+    assert set(radar["channels"]) == {"codex"}
+    assert radar["channels"]["codex"]["official_event"] == {
+        "event_id": "codex:banked:2026-12-21", "kind": "banked_deadline", "target_at": deadline, "occurred_at": None,
+    }
+    assert radar["ao_surge"]["providers"] == {}
+    codex_event = radar["channels"]["codex"]["official_event"]
+    native = channel([], cid="claude-code")
+    doc = {"channels": [channel([]), native, channel([], cid="agy-claude")]}
+    radar, _ = reset_radar.evaluate_radar_snapshot(doc, state["external_events"], state, now=now)
+    assert radar["channels"]["codex"]["official_event"] == codex_event
+    assert radar["channels"]["claude-code"]["official_event"] == {
+        "event_id": "claude:banked:2026-12-21", "kind": "banked_deadline", "target_at": deadline, "occurred_at": None,
+    }
+    assert radar["channels"]["agy-claude"]["official_event"] is None
+    assert radar["ao_surge"]["providers"] == {}
+
+    native["detected"] = False
+    radar, _ = reset_radar.evaluate_radar_snapshot(doc, events, None, now=now)
+    assert "claude-code" not in radar["channels"]
+    assert radar["ao_surge"]["providers"] == {}
+
+
+@pytest.mark.parametrize("text", [
+    "Dec 24, 2026, 11:59 PM PT", "Jan 4, 4 PM UTC", "Jan 4, 2027", "Jan 4, 08:00",
+    "Jan 4, 08:00 UTC+08:60", "Jan 4, 08:00 UTC+25", "Jan 4, 08:00 UTC+", "Feb 30, 2027, 08:00 UTC",
+])
+def test_rss_live_invalid_text_and_past_publication_cannot_create_targets(text):
+    raw = rss_document(*(
+        rss_item(f"codex:{action}:2026-12-21", text, pub_date="Mon, 21 Dec 2026 12:00:00 GMT")
+        for action in ("advance_notice", "banked")
+    ))
+    events = reset_radar.parse_rss_feed(raw, now=NOW)
+    assert len(events) == 2
+    for event in events:
+        assert event["occurred_at"] is event["scheduled_reset_at"] is event["redeem_deadline_at"] is None
+    radar, _ = evaluate(None, events)
+    assert radar["channels"] == radar["ao_surge"]["providers"] == {}
+
+
+@pytest.mark.parametrize("lab", ["anthropic", "claude", "anthropic/claude", "claude-code"])
+def test_json_global_banked_and_anthropic_rules(lab):
+    future = utc(NOW + 3600)
+    past = utc(NOW - 60)
+    import json
+
+    raw = json.dumps(
+        [
+            {"id": "global-future", "lab": "openai/codex", "type": "global", "atUtc": future},
+            {"id": "global-past", "lab": "openai/codex", "type": "global", "atUtc": past},
+            {
+                "id": "banked-card",
+                "lab": "google/antigravity",
+                "type": "banked",
+                "atUtc": past,
+                "text": f"Redeem by {future}",
+            },
+            {"id": "native", "lab": lab, "type": "global", "atUtc": future},
+            {"id": "ignored", "lab": "claude-other", "type": "global", "atUtc": future},
+        ]
+    ).encode()
+    events = reset_radar.parse_resets_json(raw, now=NOW)
+
+    assert [event["event_id"] for event in events] == ["global-future", "global-past", "banked-card", "native"]
+    assert events[0]["scheduled_reset_at"] == future
+    assert events[1]["occurred_at"] == past
+    assert events[2]["redeem_deadline_at"] == future
+    assert events[2]["scheduled_reset_at"] is None
+    assert events[3]["providers"] == ["claude-code"]
+    assert events[3]["scheduled_reset_at"] == future
+
+    native = channel([], cid="claude-code")
+    doc = {"channels": [native, channel([], cid="agy-claude")]}
+    radar, _ = evaluate(doc, [events[3]])
+    assert radar["channels"]["claude-code"]["official_event"]["event_id"] == "native"
+    assert radar["channels"]["agy-claude"]["official_event"] is None
+    assert radar["ao_surge"]["providers"] == {"claude-code": {"target_at": future, "kind": "advance_notice"}}
+    native["detected"] = False
+    for snapshot in (None, doc):
+        radar, _ = evaluate(snapshot, [events[3]])
+        assert "claude-code" not in radar["channels"]
+        assert radar["ao_surge"]["providers"] == {}
+
+
+def test_no_snapshot_preserves_codex_and_antigravity_notices_alongside_claude_events():
+    codex, google = utc(NOW + 7200), utc(NOW + 10800)
+    raw = rss_document(
+        rss_item("codex:advance_notice:2026-12-29", codex),
+        rss_item("google:advance_notice:2026-12-29", google),
+        rss_item("claude:advance_notice:2026-12-29", f"@ClaudeDevs reset at {utc(NOW + 3600)}"),
+        rss_item("claude:banked:2026-12-29", f"@ClaudeDevs redeem by {utc(NOW + 600)}"),
+    )
+    radar, state = evaluate(None, reset_radar.parse_rss_feed(raw, now=NOW))
+    targets = {"codex": codex, "agy-gemini": google, "agy-claude": google}
+    assert set(radar["channels"]) == set(targets)
+    assert radar["ao_surge"]["providers"] == {
+        cid: {"kind": "advance_notice", "target_at": target} for cid, target in targets.items()
+    }
+    for cid, target in targets.items():
+        official = radar["channels"][cid]["official_event"]
+        assert official["kind"] == "advance_notice"
+        assert official["target_at"] == target
+    assert {e["kind"] for e in state["external_events"] if e["providers"] == ["claude-code"]} == {
+        "advance_notice", "banked",
+    }
+
+
+def test_claude_events_stay_cached_until_detected_then_notice_takes_priority():
+    future, deadline = utc(NOW + 3600), utc(NOW + 600)
+    raw = rss_document(
+        rss_item("anthropic/claude:advance_notice:2026-12-29", f"@ClaudeDevs reset at {future}"),
+        rss_item("claude:banked:2026-12-29", f"@ClaudeDevs redeem by {deadline}"),
+    )
+    events = reset_radar.parse_rss_feed(raw, now=NOW)
+    agy = channel([], cid="agy-claude")
+    hidden = {"id": "claude-code", "detected": False}
+    for doc in (None, {"channels": [agy]}, {"channels": [agy, hidden]}):
+        radar, state = evaluate(doc, events)
+        assert "claude-code" not in radar["channels"]
+        assert radar["ao_surge"]["providers"] == {}
+        assert {e["kind"]: e["providers"] for e in state["external_events"]} == {
+            "advance_notice": ["claude-code"], "banked": ["claude-code"],
+        }
+
+    for native in (channel([], cid="claude-code"), {"id": "claude-code"}):
+        radar, _ = evaluate({"channels": [agy, native]}, state["external_events"], state)
+        assert radar["channels"]["claude-code"]["official_event"] == {
+            "event_id": "anthropic/claude:advance_notice:2026-12-29", "kind": "advance_notice",
+            "target_at": future, "occurred_at": None,
+        }
+        assert radar["channels"]["agy-claude"]["official_event"] is None
+        assert radar["ao_surge"]["providers"] == {"claude-code": {"target_at": future, "kind": "advance_notice"}}
+
+
+def test_json_banked_requires_explicit_future_deadline_not_issue_time():
+    import json
+
+    raw = json.dumps(
+        [
+            {
+                "id": "banked-date",
+                "lab": "google/antigravity",
+                "type": "banked",
+                "atUtc": utc(NOW + 3600),
+                "text": "Redeem on 2026-12-29",
+            },
+            {
+                "id": "banked-structured",
+                "lab": "google/antigravity",
+                "type": "banked",
+                "atUtc": utc(NOW - 3600),
+                "redeem_deadline_at": utc(NOW + 7200),
+            },
+        ]
+    ).encode()
+    events = reset_radar.parse_resets_json(raw, now=NOW)
+    assert events[0]["redeem_deadline_at"] is None
+    assert events[1]["redeem_deadline_at"] == utc(NOW + 7200)
+
+
+def test_json_event_id_removes_long_url_hex_and_email():
+    import json
+    import re
+
+    long_hex = "ab" * 16
+    email = "person" + "@" + "example.invalid"
+    event_id = f"https://reset-tracker.com/p/{long_hex}/{email}"
+    raw = json.dumps([{"id": event_id, "lab": "openai/codex", "type": "global", "atUtc": utc(NOW - 1)}]).encode()
+    event = reset_radar.parse_resets_json(raw, now=NOW)[0]
+    assert "http" not in event["event_id"]
+    assert "@" not in event["event_id"]
+    assert re.search(r"[0-9a-fA-F]{16}", event["event_id"]) is None
+
+
+def test_external_projection_separates_surge_banked_and_recent():
+    future = utc(NOW + 3600)
+    past = utc(NOW - 60)
+    events = reset_radar.parse_rss_feed(
+        rss_document(
+            rss_item("openai:advance_notice:2026-12-29:https://reset-tracker.com/p", future),
+            rss_item("google:banked:2026-12-29:https://reset-tracker.com/b", future),
+            rss_item("openai:global:2026-12-28:https://reset-tracker.com/g", past),
+        ),
+        now=NOW,
+    )
+    radar, state = evaluate(None, events)
+
+    assert radar["ao_surge"]["providers"] == {"codex": {"target_at": future, "kind": "advance_notice"}}
+    assert radar["channels"]["codex"]["official_event"] == {
+        "event_id": "openai:advance_notice:2026-12-29",
+        "kind": "advance_notice",
+        "target_at": future,
+        "occurred_at": None,
+    }
+    assert radar["channels"]["agy-claude"]["official_event"]["kind"] == "banked_deadline"
+    assert radar["channels"]["agy-gemini"]["official_event"]["kind"] == "banked_deadline"
+    assert sorted(state["external_events"], key=lambda event: event["event_id"]) == sorted(
+        events, key=lambda event: event["event_id"]
+    )
+
+
+def test_recent_reset_expires_after_six_hours_and_old_schedule_is_ignored():
+    recent = reset_radar.parse_resets_json(
+        __import__("json").dumps(
+            [
+                {"id": "recent", "lab": "openai/codex", "type": "global", "atUtc": utc(NOW - 21600)},
+                {"id": "old", "lab": "openai/codex", "type": "global", "atUtc": utc(NOW - 21601)},
+            ]
+        ).encode(),
+        now=NOW,
+    )
+    radar, _ = evaluate(None, recent)
+    assert radar["channels"]["codex"]["official_event"] == {
+        "event_id": "recent",
+        "kind": "recent_reset",
+        "target_at": None,
+        "occurred_at": utc(NOW - 21600),
+    }
+    assert radar["ao_surge"]["providers"] == {}
+
+
+def test_same_claim_percentage_jump_and_reset_advance_mark_just_reset():
+    digest = hashlib.sha256(b"same-account").hexdigest()
+    accounts = [{"account_key": "acc_0123456789ab", "claim_digest": digest, "gauges": [gauge(remaining=50)]}]
+    _, state = evaluate({"channels": [channel([], accounts=accounts)]})
+    accounts[0]["gauges"] = [gauge(remaining=70)]
+    radar, state = evaluate({"channels": [channel([], accounts=accounts)]}, state=state)
+    account = radar["channels"]["codex"]["accounts"]["acc_0123456789ab"]
+    assert account["just_reset_until"] == utc(NOW + 1800)
+
+    accounts[0]["gauges"] = [gauge(remaining=71, reset=NOW + 7200 + 3601)]
+    radar, _ = evaluate({"channels": [channel([], accounts=accounts)]}, state=state)
+    assert radar["channels"]["codex"]["accounts"]["acc_0123456789ab"]["just_reset_until"] == utc(NOW + 1800)
+
+
+def test_default_single_account_jump_is_detected_but_missing_multi_claim_is_not():
+    _, state = evaluate({"channels": [channel([gauge(remaining=40)])]})
+    radar, _ = evaluate({"channels": [channel([gauge(remaining=60)])]}, state=state)
+    assert radar["channels"]["codex"]["accounts"]["default"]["just_reset_until"] == utc(NOW + 1800)
+
+    accounts = [{"account_key": "acc_0123456789ab", "gauges": [gauge(remaining=40)]}]
+    _, state = evaluate({"channels": [channel([], accounts=accounts)]})
+    accounts[0]["gauges"] = [gauge(remaining=90)]
+    radar, _ = evaluate({"channels": [channel([], accounts=accounts)]}, state=state)
+    assert radar["channels"]["codex"]["accounts"]["acc_0123456789ab"]["just_reset_until"] is None
+
+
+def test_shared_baseline_fixture_matches_frozen_sidecar_exactly():
+    from datetime import datetime, timezone
+
+    base = datetime(2026, 12, 29, 6, 0, tzinfo=timezone.utc).timestamp()
+    digest_a = hashlib.sha256(b"shared-a").hexdigest()
+    digest_b = hashlib.sha256(b"shared-b").hexdigest()
+    doc = {
+        "channels": [
+            channel(
+                [],
+                accounts=[
+                    {
+                        "account_key": "acc_0123456789ab",
+                        "claim_digest": digest_a,
+                        "gauges": [
+                            gauge(remaining=80, reset=base + 72000),
+                            gauge(period_id="day", period="日", minutes=1440, remaining=40, reset=base + 21600),
+                        ],
+                    },
+                    {
+                        "account_key": "acc_fedcba987654",
+                        "claim_digest": digest_b,
+                        "gauges": [gauge(remaining=85, reset=base + 432000)],
+                    },
+                ],
+            ),
+            channel(
+                [
+                    gauge(remaining=70, reset=base + 410400),
+                    gauge(period_id="5h", period="5h", minutes=300, remaining=100, reset=None),
+                ],
+                cid="agy-claude",
+            ),
+            channel(
+                [gauge(period_id="month", period="月", minutes=43200, remaining=75, reset=base + 36000)],
+                cid="alibabatokenplan",
+            ),
+        ]
+    }
+    events = reset_radar.parse_rss_feed(
+        rss_document(
+            rss_item("openai:advance_notice:2026-12-29:https://reset-tracker.com/p", "2026-12-29T18:00:00Z"),
+            rss_item("google:banked:2026-12-29:https://reset-tracker.com/b", "2026-12-29T20:00:00Z"),
+        ),
+        now=base,
+    )
+    radar, state = reset_radar.evaluate_radar_snapshot(doc, events, None, now=base)
+
+    assert radar == {
+        "schema_version": 1,
+        "generated_at": "2026-12-29T06:00:00Z",
+        "expires_at": "2026-12-29T06:15:00Z",
+        "external_status": "ok",
+        "channels": {
+            "codex": {
+                "official_event": {
+                    "event_id": "openai:advance_notice:2026-12-29",
+                    "kind": "advance_notice",
+                    "target_at": "2026-12-29T18:00:00Z",
+                    "occurred_at": None,
+                },
+                "accounts": {
+                    "acc_0123456789ab": {
+                        "gauges": {"week": "2026-12-30T02:00:00Z", "day": "2026-12-29T12:00:00Z"},
+                        "just_reset_until": None,
+                        "idle_5h_ready": False,
+                    },
+                    "acc_fedcba987654": {
+                        "gauges": {"week": "2027-01-03T06:00:00Z"},
+                        "just_reset_until": None,
+                        "idle_5h_ready": False,
+                    },
+                },
+            },
+            "agy-claude": {
+                "official_event": {
+                    "event_id": "google:banked:2026-12-29",
+                    "kind": "banked_deadline",
+                    "target_at": "2026-12-29T20:00:00Z",
+                    "occurred_at": None,
+                },
+                "accounts": {
+                    "default": {
+                        "gauges": {"week": "2027-01-03T00:00:00Z"},
+                        "just_reset_until": None,
+                        "idle_5h_ready": True,
+                    }
+                },
+            },
+            "alibabatokenplan": {
+                "official_event": None,
+                "accounts": {
+                    "default": {
+                        "gauges": {"month": "2026-12-29T16:00:00Z"},
+                        "just_reset_until": None,
+                        "idle_5h_ready": False,
+                    }
+                },
+            },
+        },
+        "ao_surge": {
+            "providers": {"codex": {"target_at": "2026-12-29T18:00:00Z", "kind": "advance_notice"}},
+            "quota_buckets": {
+                "codex::acc_0123456789ab": {"weekly": "2026-12-30T02:00:00Z", "monthly": None},
+                "codex::acc_fedcba987654": {"weekly": "2027-01-03T06:00:00Z", "monthly": None},
+                "agy-claude::default": {"weekly": "2027-01-03T00:00:00Z", "monthly": None},
+                "bailian::default": {"weekly": None, "monthly": "2026-12-29T16:00:00Z"},
+            },
+        },
+    }
+    import re
+
+    assert re.search(r"[0-9a-fA-F]{16}", repr(state)) is None
+    assert re.search(r"https?://", repr(state)) is None
+
+
+def test_atomic_write_uses_0600_replaces_file_and_leaves_no_temp(tmp_path):
+    import json
+    import stat
+
+    path = tmp_path / "nested" / "reset-radar.json"
+    reset_radar.write_radar_atomic(path, {"value": 1})
+    reset_radar.write_radar_atomic(path, {"value": 2, "target": None})
+
+    assert json.loads(path.read_text()) == {"value": 2, "target": None}
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert [item.name for item in path.parent.iterdir()] == [path.name]
+
+
+def test_atomic_write_rejects_symlink_without_touching_target(tmp_path):
+    target = tmp_path / "target.json"
+    target.write_text('{"keep":true}')
+    path = tmp_path / "reset-radar.json"
+    path.symlink_to(target)
+
+    with pytest.raises(OSError):
+        reset_radar.write_radar_atomic(path, {"replace": True})
+    assert target.read_text() == '{"keep":true}'
+    assert path.is_symlink()
+
+
+def test_atomic_write_rejects_oversized_document(tmp_path):
+    with pytest.raises(ValueError):
+        reset_radar.write_radar_atomic(tmp_path / "reset-radar.json", {"data": "x" * 262144})
+
+
+class FakeResponse:
+    def __init__(self, body: bytes, *, headers=None, chunks=None, status=200):
+        self.body = body
+        self.headers = headers or {}
+        self.chunks = chunks
+        self.status = status
+        self.offset = 0
+        self.read_sizes = []
+        self.closed = False
+
+    def read(self, size: int) -> bytes:
+        self.read_sizes.append(size)
+        if self.chunks is not None:
+            return self.chunks.pop(0) if self.chunks else b""
+        chunk = self.body[self.offset : self.offset + size]
+        self.offset += len(chunk)
+        return chunk
+
+    def getheader(self, name):
+        for key, value in self.headers.items():
+            if key.lower() == name.lower():
+                return value
+        return None
+
+    def close(self):
+        self.closed = True
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+
+class FakeRequest:
+    def __init__(self, full_url, headers):
+        self.full_url = full_url
+        self.headers = headers
+
+    def get_header(self, name):
+        return next((value for key, value in self.headers.items() if key.lower() == name.lower()), None)
+
+
+class FakeConnection:
+    def __init__(self, factory, host, timeout):
+        self.factory = factory
+        self.base_url = f"https://{host}"
+        self.timeout = timeout
+        self.response = None
+        self.sock = None
+
+    def connect(self):
+        self.sock = SocketStub()
+
+    def request(self, method, path, headers=None):
+        url = self.base_url + path
+        response = self.factory.responses[url]
+        self.factory.calls.append((FakeRequest(url, headers or {}), self.timeout))
+        if isinstance(response, BaseException):
+            raise response
+        self.response = response
+        self.sock = getattr(response, "sock", SocketStub())
+
+    def getresponse(self):
+        return self.response
+
+    def close(self):
+        if self.response is not None:
+            self.response.close()
+
+
+class FakeOpener:
+    def __init__(self, responses):
+        self.responses = responses
+        self.calls = []
+
+    def open(self, request, timeout):
+        self.calls.append((request, timeout))
+        response = self.responses[request.full_url]
+        if isinstance(response, BaseException):
+            raise response
+        return response
+
+    def __call__(self, host, timeout, context):
+        return FakeConnection(self, host, timeout)
+
+
+def install_fake_opener(monkeypatch, responses):
+    import http.client
+    import urllib.request
+
+    opener = FakeOpener(responses)
+    monkeypatch.setattr(http.client, "HTTPSConnection", opener)
+    monkeypatch.setattr(reset_radar, "_DeadlineHTTPSConnection", opener, raising=False)
+    captured = {}
+
+    def build_opener(*handlers):
+        captured["handlers"] = handlers
+        return opener
+
+    monkeypatch.setattr(urllib.request, "build_opener", build_opener)
+    return opener, captured
+
+
+def test_fetch_uses_empty_proxy_handler_and_whitelisted_sources(monkeypatch):
+    import json
+    import urllib.request
+
+    future = utc(NOW + 3600)
+    rss = rss_document(rss_item("openai:advance_notice:2026-12-29:https://reset-tracker.com/p", future))
+    responses = {
+        "https://reset-tracker.com/feed.xml": FakeResponse(rss),
+        "https://theresetwars.com/api/resets.json": FakeResponse(json.dumps([]).encode()),
+    }
+    opener, captured = install_fake_opener(monkeypatch, responses)
+    proxy_args = []
+    original_proxy = urllib.request.ProxyHandler
+
+    def proxy_handler(proxies=None):
+        proxy_args.append(proxies)
+        return original_proxy(proxies)
+
+    monkeypatch.setattr(urllib.request, "ProxyHandler", proxy_handler)
+    events, status, cache = reset_radar.fetch_external_events(now=NOW)
+
+    assert proxy_args == [{}]
+    assert status == "ok"
+    assert len(events) == 1
+    assert set(cache) == {"rss", "json"}
+    assert {call[0].full_url for call in opener.calls} == set(responses)
+    assert all(0 < call[1] <= 8.0 for call in opener.calls)
+
+
+@pytest.mark.parametrize(("size", "expected_status"), [(524288, "ok"), (524289, "degraded")])
+def test_fetch_enforces_exact_size_boundary(monkeypatch, size, expected_status):
+    import json
+
+    base = b"<rss><channel></channel></rss>"
+    body = base + b" " * (size - len(base))
+    responses = {
+        "https://reset-tracker.com/feed.xml": FakeResponse(body),
+        "https://theresetwars.com/api/resets.json": FakeResponse(json.dumps([]).encode()),
+    }
+    opener, _ = install_fake_opener(monkeypatch, responses)
+    events, status, _ = reset_radar.fetch_external_events(now=NOW)
+
+    assert status == expected_status
+    assert events == []
+    assert max(responses["https://reset-tracker.com/feed.xml"].read_sizes) <= 65536
+
+
+def test_fetch_slow_stream_uses_monotonic_total_deadline(monkeypatch):
+    import time
+
+    rss = rss_document()
+    responses = {
+        "https://reset-tracker.com/feed.xml": FakeResponse(rss),
+        "https://theresetwars.com/api/resets.json": FakeResponse(b"[]"),
+    }
+    install_fake_opener(monkeypatch, responses)
+    ticks = iter([0.0] + [9.0] * 20)
+    monkeypatch.setattr(time, "monotonic", lambda: next(ticks))
+    events, status, _ = reset_radar.fetch_external_events(now=NOW)
+
+    assert status == "degraded"
+    assert events == []
+
+
+@pytest.mark.parametrize("target", ["http://reset-tracker.com/feed.xml", "https://theresetwars.com/feed.xml"])
+def test_fetch_rejects_cross_host_and_http_redirects(monkeypatch, target):
+    responses = {
+        "https://reset-tracker.com/feed.xml": FakeResponse(
+            b"must-not-be-read", status=302, headers={"Location": target}
+        ),
+        "https://theresetwars.com/api/resets.json": FakeResponse(b"[]"),
+    }
+    opener, _ = install_fake_opener(monkeypatch, responses)
+    events, status, _ = reset_radar.fetch_external_events(now=NOW)
+
+    assert status == "degraded"
+    assert events == []
+    assert responses["https://reset-tracker.com/feed.xml"].read_sizes == []
+    assert [call[0].full_url for call in opener.calls] == [
+        "https://reset-tracker.com/feed.xml", "https://theresetwars.com/api/resets.json"
+    ]
+
+
+def test_http_304_revalidates_cached_event_against_current_clock(monkeypatch):
+    import urllib.error
+
+    target = utc(NOW + 3600)
+    raw = rss_document(rss_item("openai:advance_notice:2026-12-29:https://reset-tracker.com/p", target))
+    first_responses = {
+        "https://reset-tracker.com/feed.xml": FakeResponse(raw, headers={"ETag": "version-one"}),
+        "https://theresetwars.com/api/resets.json": FakeResponse(b"[]"),
+    }
+    install_fake_opener(monkeypatch, first_responses)
+    events, status, cache = reset_radar.fetch_external_events(now=NOW)
+    radar, state = reset_radar.evaluate_radar_snapshot(None, events, None, now=NOW, external_status=status)
+    state["http_cache"] = cache
+    assert radar["ao_surge"]["providers"]["codex"]["target_at"] == target
+
+    second_responses = {
+        url: urllib.error.HTTPError(url, 304, "Not Modified", None, None) for url in first_responses
+    }
+    opener, _ = install_fake_opener(monkeypatch, second_responses)
+    events, status, _ = reset_radar.fetch_external_events(now=NOW + 3601, prev_state=state)
+    radar, _ = reset_radar.evaluate_radar_snapshot(
+        None, events, state, now=NOW + 3601, external_status=status
+    )
+
+    assert status == "ok"
+    assert radar["ao_surge"]["providers"] == {}
+    assert radar["channels"] == {}
+    assert all(call[0].get_header("If-none-match") == "version-one" for call in opener.calls[:1])
+
+
+SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "reset_radar.py"
+PLUGIN_INSTALL = Path(__file__).resolve().parents[1] / "install.sh"
+TOP_INSTALL = Path(__file__).resolve().parents[3] / "install.sh"
+
+
+def isolated_env(home: Path, fake_bin: Path | None = None) -> dict:
+    import os
+
+    env = os.environ.copy()
+    env.update(
+        {
+            "HOME": str(home),
+            "AI_QUOTA_HOME": str(home / ".config" / "ai-quota-hud"),
+            "PYTHON_BIN": sys.executable,
+            "PYTHONDONTWRITEBYTECODE": "1",
+        }
+    )
+    if fake_bin is not None:
+        env["PATH"] = str(fake_bin) + os.pathsep + env["PATH"]
+    return env
+
+
+def run_once(home: Path):
+    import subprocess
+
+    return subprocess.run(
+        [sys.executable, str(SCRIPT), "once", "--offline", "--json"],
+        env=isolated_env(home),
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+
+
+def test_cli_once_offline_writes_sidecar_and_state_in_empty_home(tmp_path):
+    import json
+    import stat
+
+    home = tmp_path / "home"
+    config = home / ".config" / "ai-quota-hud"
+    config.mkdir(parents=True)
+    reset_at = __import__("time").time() + 7200
+    (config / "quota-snapshot.json").write_text(
+        json.dumps({"schema_version": 2, "channels": [channel([gauge(reset=reset_at)])]})
+    )
+    result = run_once(home)
+
+    assert result.returncode == 0, result.stderr
+    radar = json.loads(result.stdout)
+    assert radar["external_status"] == "offline"
+    assert radar["ao_surge"]["quota_buckets"]["codex::default"]["weekly"] == utc(reset_at)
+    assert json.loads((config / "reset-radar.json").read_text()) == radar
+    assert (config / "reset-radar-state.json").is_file()
+    assert stat.S_IMODE((config / "reset-radar.json").stat().st_mode) == 0o600
+    assert stat.S_IMODE((config / "reset-radar-state.json").stat().st_mode) == 0o600
+
+
+def test_cli_once_rejects_symlinked_quota_snapshot(tmp_path):
+    import json
+
+    home = tmp_path / "home"
+    config = home / ".config" / "ai-quota-hud"
+    config.mkdir(parents=True)
+    source = tmp_path / "source.json"
+    source.write_text(json.dumps({"schema_version": 2, "channels": [channel([gauge()])]}))
+    (config / "quota-snapshot.json").symlink_to(source)
+    result = run_once(home)
+
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout)["channels"] == {}
+
+
+@pytest.mark.parametrize(("size", "expected_channels"), [(262144, 1), (262145, 0)])
+def test_cli_once_enforces_256kib_snapshot_read_limit(tmp_path, size, expected_channels):
+    import json
+
+    home = tmp_path / "home"
+    config = home / ".config" / "ai-quota-hud"
+    config.mkdir(parents=True)
+    raw = json.dumps({"schema_version": 2, "channels": [channel([gauge()])]}).encode()
+    (config / "quota-snapshot.json").write_bytes(raw + b" " * (size - len(raw)))
+    result = run_once(home)
+
+    assert result.returncode == 0, result.stderr
+    assert len(json.loads(result.stdout)["channels"]) == expected_channels
+
+
+def test_cli_once_refuses_symlinked_state_without_touching_target(tmp_path):
+    home = tmp_path / "home"
+    config = home / ".config" / "ai-quota-hud"
+    config.mkdir(parents=True)
+    target = tmp_path / "state-target"
+    target.write_text('{"keep":true}')
+    (config / "reset-radar-state.json").symlink_to(target)
+    result = run_once(home)
+
+    assert result.returncode == 1
+    assert target.read_text() == '{"keep":true}'
+
+
+def fake_launchctl(home: Path) -> Path:
+    fake_bin = home / "bin"
+    fake_bin.mkdir(parents=True)
+    script = fake_bin / "launchctl"
+    script.write_text(
+        r"""#!/bin/sh
+printf '%s\n' "$*" >> "$HOME/launchctl.log"
+remaining="$HOME/prints-left"
+if [ "$1" = bootout ]; then
+    echo "${FAKE_PRINT_OK_CALLS:-0}" > "$remaining"
+    exit "${FAKE_BOOTOUT_STATUS:-0}"
+fi
+if [ "$1" = print ]; then
+    if read -r count < "$remaining" && [ "$count" -gt 0 ]; then
+        echo "$((count - 1))" > "$remaining"
+        exit 0
+    fi
+    exit "${FAKE_PRINT_STATUS:-1}"
+fi
+exit 0
+"""
+    )
+    script.chmod(0o755)
+    return fake_bin
+
+
+def test_plugin_dry_run_has_zero_writes_and_never_calls_launchctl(tmp_path):
+    import subprocess
+
+    home = tmp_path / "home"
+    home.mkdir()
+    fake_bin = fake_launchctl(home)
+    for extra in ([], ["--uninstall"]):
+        result = subprocess.run(
+            ["bash", str(PLUGIN_INSTALL), "--dry-run", *extra],
+            env=isolated_env(home, fake_bin),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert result.returncode == 0, result.stderr
+        assert "[dry-run]" in result.stdout
+    assert not (home / ".local").exists()
+    assert not (home / "Library").exists()
+    assert not (home / "launchctl.log").exists()
+
+
+def test_plugin_install_no_launchd_permissions_and_log_cap(tmp_path):
+    import os
+    import plistlib
+    import stat
+    import subprocess
+
+    home = tmp_path / "home"
+    home.mkdir()
+    fake_bin = fake_launchctl(home)
+    dest = home / ".local" / "share" / "ai-quota-reset-radar"
+    dest.mkdir(parents=True)
+    log = dest / "radar.err.log"
+    log.write_bytes(b"x" * (512 * 1024) + b"tail")
+    result = subprocess.run(
+        ["bash", str(PLUGIN_INSTALL), "--no-launchd"],
+        env=isolated_env(home, fake_bin),
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+
+    assert result.returncode == 0, result.stderr
+    script = dest / "reset_radar.py"
+    assert stat.S_IMODE(script.stat().st_mode) == 0o755
+    assert script.read_bytes().startswith(f"#!{sys.executable}\n".encode())
+    assert stat.S_IMODE(log.stat().st_mode) == 0o600
+    assert log.stat().st_size <= 512 * 1024
+    assert log.read_bytes().endswith(b"tail")
+    assert os.readlink(home / ".local" / "bin" / "ai-quota-reset-radar") == str(script)
+    plist_path = home / "Library" / "LaunchAgents" / "tech.luban.ai-quota-reset-radar.plist"
+    with plist_path.open("rb") as handle:
+        plist = plistlib.load(handle)
+    assert plist["Label"] == "tech.luban.ai-quota-reset-radar"
+    assert plist["ProgramArguments"][-1] == "run"
+    assert plist["StandardErrorPath"] == str(log)
+    assert not (home / "launchctl.log").exists()
+
+
+def test_plugin_refuses_foreign_link_and_plist(tmp_path):
+    import subprocess
+
+    home = tmp_path / "home"
+    link = home / ".local" / "bin" / "ai-quota-reset-radar"
+    link.parent.mkdir(parents=True)
+    foreign = home / "foreign"
+    foreign.write_text("keep")
+    link.symlink_to(foreign)
+    result = subprocess.run(
+        ["bash", str(PLUGIN_INSTALL), "--no-launchd"],
+        env=isolated_env(home),
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 1
+    assert foreign.read_text() == "keep"
+
+    link.unlink()
+    plist = home / "Library" / "LaunchAgents" / "tech.luban.ai-quota-reset-radar.plist"
+    plist.parent.mkdir(parents=True)
+    plist.write_text("foreign")
+    result = subprocess.run(
+        ["bash", str(PLUGIN_INSTALL), "--no-launchd"],
+        env=isolated_env(home),
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 1
+    assert plist.read_text() == "foreign"
+
+
+def test_uninstall_boots_out_stops_writer_then_removes_all_managed_files(tmp_path):
+    import os
+    import subprocess
+    import time
+
+    home = tmp_path / "home"
+    home.mkdir()
+    fake_bin = fake_launchctl(home)
+    install = subprocess.run(
+        ["bash", str(PLUGIN_INSTALL)],
+        env=isolated_env(home, fake_bin),
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert install.returncode == 0, install.stderr
+    config = home / ".config" / "ai-quota-hud"
+    config.mkdir(parents=True, exist_ok=True)
+    for name in ("reset-radar.json", "reset-radar-state.json"):
+        (config / name).write_text("{}")
+    script = home / ".local" / "share" / "ai-quota-reset-radar" / "reset_radar.py"
+    lock = config / "reset-radar.lock"
+    lock.touch()
+    child = subprocess.Popen(
+        [sys.executable, str(script), "once"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=blocking_script_env(home, tmp_path, fake_bin),
+    )
+    assert child.stdout.readline().strip() == "ready"
+    deadline = time.monotonic() + 5
+    while time.monotonic() < deadline and lock.read_text().strip() != str(child.pid):
+        if child.poll() is not None:
+            break
+        time.sleep(0.05)
+    before = (home / "launchctl.log").read_text().count("bootout")
+    result = subprocess.run(
+        ["bash", str(PLUGIN_INSTALL), "--uninstall"],
+        env=isolated_env(home, fake_bin),
+        capture_output=True,
+        text=True,
+        timeout=12,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert child.wait(timeout=2) != 0
+    assert (home / "launchctl.log").read_text().count("bootout") == before + 1
+    assert not (home / ".local" / "share" / "ai-quota-reset-radar").exists()
+    assert not (home / ".local" / "bin" / "ai-quota-reset-radar").exists()
+    assert not (home / "Library" / "LaunchAgents" / "tech.luban.ai-quota-reset-radar.plist").exists()
+    assert all(not (config / name).exists() for name in ("reset-radar.json", "reset-radar-state.json", "reset-radar.lock"))
+
+
+def test_top_level_reset_radar_option_is_explicit_and_not_in_all(tmp_path):
+    import subprocess
+
+    home = tmp_path / "home"
+    home.mkdir()
+    optional = subprocess.run(
+        ["bash", str(TOP_INSTALL), "--dry-run", "--with-reset-radar"],
+        env=isolated_env(home),
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert optional.returncode == 0, optional.stderr
+    assert "reset-radar" in optional.stdout
+
+    all_result = subprocess.run(
+        ["bash", str(TOP_INSTALL), "--dry-run", "--all"],
+        env=isolated_env(home),
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+    assert all_result.returncode == 0, all_result.stderr
+    assert "reset-radar" not in all_result.stdout
+
+
+def test_idle_five_hour_rejects_invalid_reset_value():
+    window = gauge(period_id="5h", period="5h", minutes=300, remaining=100, reset=None)
+    window["resets_at"] = "not-a-time"
+    radar, _ = evaluate({"channels": [channel([window])]})
+    assert radar["channels"]["codex"]["accounts"]["default"]["idle_5h_ready"] is False
+
+
+@pytest.mark.parametrize("at_utc", ["2026-12-29T12Z", 1798527600])
+def test_external_time_rejects_hour_only_and_numeric_epoch(at_utc):
+    import json
+
+    raw = json.dumps([{"id": "low-precision", "lab": "openai", "type": "global", "atUtc": at_utc}]).encode()
+    events = reset_radar.parse_resets_json(raw, now=NOW)
+    radar, _ = evaluate(None, events)
+    assert events[0]["scheduled_reset_at"] is None
+    assert events[0]["occurred_at"] is None
+    assert radar["ao_surge"]["providers"] == {}
+
+
+def test_external_time_accepts_minute_precision_with_explicit_offset():
+    import json
+
+    raw = json.dumps(
+        [{"id": "minute-precision", "lab": "openai", "type": "global", "atUtc": "2026-12-29T20:00+08:00"}]
+    ).encode()
+    events = reset_radar.parse_resets_json(raw, now=NOW)
+    assert events[0]["scheduled_reset_at"] == "2026-12-29T12:00:00Z"
+
+
+@pytest.mark.parametrize("continuity_change", ["same", "changed", "missing", "new-key"])
+def test_existing_just_reset_marker_requires_current_account_continuity(continuity_change):
+    digest_a = hashlib.sha256(b"marker-a").hexdigest()
+    digest_b = hashlib.sha256(b"marker-b").hexdigest()
+    key = "acc_0123456789ab"
+
+    def frame(digest, remaining):
+        account = {"account_key": key, "gauges": [gauge(remaining=remaining)]}
+        if digest is not None:
+            account["claim_digest"] = digest
+        return {"channels": [channel([], accounts=[account])]}
+
+    _, state = reset_radar.evaluate_radar_snapshot(frame(digest_a, 50), [], None, now=NOW)
+    _, state = reset_radar.evaluate_radar_snapshot(frame(digest_a, 70), [], state, now=NOW + 30)
+    assert state["reset_markers"][f"codex|{key}"] == utc(NOW + 1830)
+
+    third_digest = {"same": digest_a, "changed": digest_b, "missing": None, "new-key": digest_a}[continuity_change]
+    third = frame(third_digest, 70)
+    if continuity_change == "new-key":
+        third["channels"][0]["accounts"][0]["account_key"] = "acc_fedcba987654"
+    radar, _ = reset_radar.evaluate_radar_snapshot(third, [], state, now=NOW + 60)
+    account = radar["channels"]["codex"]["accounts"][third["channels"][0]["accounts"][0]["account_key"]]
+    if continuity_change == "same":
+        assert account["just_reset_until"] == utc(NOW + 1830)
+    else:
+        assert account["just_reset_until"] is None
+
+
+def test_cached_future_global_matches_fresh_recent_reset_after_deadline():
+    import json
+
+    target = utc(NOW + 60)
+    raw = json.dumps([{"id": "global-once", "lab": "openai", "type": "global", "atUtc": target}]).encode()
+    cached_events = reset_radar.parse_resets_json(raw, now=NOW)
+    _, cached_state = reset_radar.evaluate_radar_snapshot(None, cached_events, None, now=NOW)
+    cached_radar, _ = reset_radar.evaluate_radar_snapshot(
+        None, cached_state["external_events"], cached_state, now=NOW + 61
+    )
+    fresh_radar, _ = reset_radar.evaluate_radar_snapshot(
+        None, reset_radar.parse_resets_json(raw, now=NOW + 61), None, now=NOW + 61
+    )
+
+    assert cached_radar == fresh_radar
+    official = cached_radar["channels"]["codex"]["official_event"]
+    assert official["kind"] == "recent_reset"
+    assert official["occurred_at"] == target
+
+
+def test_expired_advance_notice_does_not_become_recent_reset():
+    event = {
+        "event_id": "advance-only",
+        "kind": "advance_notice",
+        "providers": ["codex"],
+        "scheduled_reset_at": utc(NOW - 1),
+        "redeem_deadline_at": None,
+        "occurred_at": None,
+        "published_at": None,
+        "source": "json",
+    }
+    radar, _ = evaluate(None, [event])
+    assert radar["channels"] == {}
+    assert radar["ao_surge"]["providers"] == {}
+
+
+def test_offline_once_preserves_external_events_and_validators_for_304(tmp_path, monkeypatch):
+    import json
+    import urllib.error
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("AI_QUOTA_HOME", str(tmp_path / ".config" / "ai-quota-hud"))
+    target = utc(__import__("time").time() + 3600)
+    raw = rss_document(rss_item("openai:advance_notice:2026-12-29:https://reset-tracker.com/p", target))
+    responses = {
+        "https://reset-tracker.com/feed.xml": FakeResponse(raw, headers={"ETag": "offline-cache"}),
+        "https://theresetwars.com/api/resets.json": FakeResponse(b"[]"),
+    }
+    install_fake_opener(monkeypatch, responses)
+    assert reset_radar.main(["once"]) == 0
+    state_path = tmp_path / ".config" / "ai-quota-hud" / "reset-radar-state.json"
+    before = json.loads(state_path.read_text())
+    assert len(before["external_events"]) == 1
+
+    assert reset_radar.main(["once", "--offline"]) == 0
+    offline = json.loads(state_path.read_text())
+    assert offline["external_events"] == before["external_events"]
+    assert offline["http_cache"] == before["http_cache"]
+
+    not_modified = {url: urllib.error.HTTPError(url, 304, "Not Modified", None, None) for url in responses}
+    install_fake_opener(monkeypatch, not_modified)
+    events, status, _ = reset_radar.fetch_external_events(now=__import__("time").time(), prev_state=offline)
+    assert status == "ok"
+    assert len(events) == 1
+    assert events[0]["scheduled_reset_at"] == target
+
+
+def test_external_cache_prunes_history_and_caps_entries():
+    import json
+
+    rows = [
+        {"id": f"old-{index}", "lab": "openai", "type": "global", "atUtc": utc(NOW - index * 60)}
+        for index in range(1500)
+    ]
+    events = reset_radar.parse_resets_json(json.dumps(rows).encode(), now=NOW)
+    radar, state = evaluate({"channels": [channel([gauge()])]}, events)
+    assert len(state["external_events"]) <= 256
+    assert all(event["occurred_at"] >= utc(NOW - 21600) for event in state["external_events"])
+    assert len(json.dumps(state).encode()) <= 262144
+    assert radar["ao_surge"]["quota_buckets"]["codex::default"]["weekly"] == utc(NOW + 7200)
+
+
+def test_large_historical_response_does_not_block_local_once(tmp_path, monkeypatch):
+    import json
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("AI_QUOTA_HOME", str(tmp_path / ".config" / "ai-quota-hud"))
+    config = tmp_path / ".config" / "ai-quota-hud"
+    config.mkdir(parents=True)
+    reset_at = __import__("time").time() + 7200
+    (config / "quota-snapshot.json").write_text(
+        json.dumps({"schema_version": 2, "channels": [channel([gauge(reset=reset_at)])]})
+    )
+    now = __import__("time").time()
+    rows = [
+        {"id": f"item-{index}", "lab": "openai", "type": "global", "atUtc": utc(now - index * 86400)}
+        for index in range(1500)
+    ]
+    responses = {
+        "https://reset-tracker.com/feed.xml": FakeResponse(rss_document()),
+        "https://theresetwars.com/api/resets.json": FakeResponse(json.dumps(rows).encode()),
+    }
+    install_fake_opener(monkeypatch, responses)
+    assert reset_radar.main(["once"]) == 0
+    radar = json.loads((config / "reset-radar.json").read_text())
+    assert radar["ao_surge"]["quota_buckets"]["codex::default"]["weekly"] == utc(reset_at)
+
+
+def test_event_id_and_account_key_runtime_hygiene():
+    import json
+    import re
+
+    unsafe_id = "/" + "Users" + "/demo/reset.json"
+    raw = json.dumps(
+        [{"id": unsafe_id, "lab": "openai", "type": "global", "atUtc": utc(NOW + 3600)}]
+    ).encode()
+    events = reset_radar.parse_resets_json(raw, now=NOW)
+    radar, state = evaluate(None, events)
+    event_id = radar["channels"]["codex"]["official_event"]["event_id"]
+    assert event_id.startswith("evt-")
+    assert re.fullmatch(r"[A-Za-z0-9_.:-]+", event_id)
+    assert unsafe_id not in repr(radar)
+    assert unsafe_id not in repr(state)
+
+    bad_key = "acc_" + "ab" * 8
+    accounts = [{"account_key": bad_key, "gauges": [gauge()]}]
+    radar, _ = evaluate({"channels": [channel([], accounts=accounts)]})
+    assert radar["channels"]["codex"]["accounts"] == {}
+    assert bad_key not in repr(radar)
+
+
+def test_banked_event_discards_injected_schedule_during_normalization():
+    event = {
+        "event_id": "banked-conflict",
+        "kind": "banked",
+        "providers": ["codex"],
+        "published_at": None,
+        "scheduled_reset_at": utc(NOW + 3600),
+        "redeem_deadline_at": utc(NOW + 7200),
+        "occurred_at": utc(NOW - 1),
+        "source": "json",
+    }
+    radar, state = evaluate(None, [event])
+    assert radar["ao_surge"]["providers"] == {}
+    assert radar["channels"]["codex"]["official_event"]["kind"] == "banked_deadline"
+    assert state["external_events"][0]["scheduled_reset_at"] is None
+    assert state["external_events"][0]["occurred_at"] is None
+
+
+class SocketStub:
+    def __init__(self):
+        self.timeouts = []
+
+    def settimeout(self, value):
+        self.timeouts.append(value)
+
+
+def test_fetch_checks_deadline_after_empty_read(monkeypatch):
+    clock = [0.0]
+    import time
+
+    class EmptyAfterDeadline(FakeResponse):
+        def read(self, size):
+            chunk = super().read(size)
+            if not chunk:
+                clock[0] = 9.0
+            return chunk
+
+    rss = rss_document(rss_item("openai:advance_notice:2026-12-29:https://reset-tracker.com/p", utc(NOW + 60)))
+    responses = {
+        "https://reset-tracker.com/feed.xml": EmptyAfterDeadline(rss, chunks=[rss, b""]),
+        "https://theresetwars.com/api/resets.json": FakeResponse(b"[]"),
+    }
+    install_fake_opener(monkeypatch, responses)
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    events, status, _ = reset_radar.fetch_external_events(now=NOW)
+
+    assert status == "degraded"
+    assert events == []
+
+
+def test_each_external_read_arms_socket_with_remaining_budget(monkeypatch):
+    import time
+
+    clock = [0.0]
+    first = FakeResponse(rss_document(), chunks=[rss_document(), b""])
+    first.sock = SocketStub()
+    second = FakeResponse(b"[]", chunks=[b"[]", b""])
+    second.sock = SocketStub()
+
+    for response in (first, second):
+        original_read = response.read
+
+        def read(size, original_read=original_read):
+            result = original_read(size)
+            clock[0] += 0.25
+            return result
+
+        response.read = read
+    install_fake_opener(
+        monkeypatch,
+        {
+            "https://reset-tracker.com/feed.xml": first,
+            "https://theresetwars.com/api/resets.json": second,
+        },
+    )
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    _, status, _ = reset_radar.fetch_external_events(now=NOW)
+
+    assert status == "ok"
+    assert first.sock.timeouts and second.sock.timeouts
+    assert first.sock.timeouts[0] <= 8.0
+    assert first.sock.timeouts[-1] < first.sock.timeouts[0]
+    assert all(0.05 <= value <= 8.0 for value in first.sock.timeouts + second.sock.timeouts)
+
+
+def test_same_host_redirect_skips_intermediate_body_and_shares_deadline(monkeypatch):
+    final_url = "https://reset-tracker.com/next.xml"
+    intermediate = FakeResponse(b"must-not-be-read", status=302, headers={"Location": final_url})
+    responses = {
+        "https://reset-tracker.com/feed.xml": intermediate,
+        final_url: FakeResponse(rss_document()),
+        "https://theresetwars.com/api/resets.json": FakeResponse(b"[]"),
+    }
+    opener, _ = install_fake_opener(monkeypatch, responses)
+    _, status, _ = reset_radar.fetch_external_events(now=NOW)
+
+    assert status == "ok"
+    assert intermediate.read_sizes == []
+    assert intermediate.closed is True
+    assert [call[0].full_url for call in opener.calls] == [
+        "https://reset-tracker.com/feed.xml", final_url, "https://theresetwars.com/api/resets.json"
+    ]
+    assert 0 < opener.calls[1][1] <= opener.calls[0][1] <= 8.0
+
+
+def test_run_writes_pid_to_lock(tmp_path, monkeypatch):
+    import os
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("AI_QUOTA_HOME", str(tmp_path / ".config" / "ai-quota-hud"))
+    monkeypatch.setattr(reset_radar, "trim_error_log", lambda: None)
+    monkeypatch.setattr(reset_radar, "fetch_external_events", lambda **kwargs: ([], "ok", {}))
+
+    def stop_after_lock_check(**kwargs):
+        lock = tmp_path / ".config" / "ai-quota-hud" / "reset-radar.lock"
+        assert lock.read_text().strip() == str(os.getpid())
+        raise OSError("stop-test")
+
+    monkeypatch.setattr(reset_radar, "_execute_once", stop_after_lock_check)
+    assert reset_radar.main(["run"]) == 1
+
+
+def installed_radar(home: Path):
+    import subprocess
+
+    env = isolated_env(home, fake_launchctl(home))
+    subprocess.run(
+        ["bash", str(PLUGIN_INSTALL)], env=env, capture_output=True, text=True, timeout=10, check=True,
+    )
+    (home / "launchctl.log").write_text("")
+    config = Path(env["AI_QUOTA_HOME"])
+    files = [config / name for name in (
+        "reset-radar.json", "reset-radar-state.json", "reset-radar.lock", "reset-radar-run.lock",
+    )]
+    for path in files:
+        path.touch()
+    managed = [
+        home / ".local/share/ai-quota-reset-radar",
+        home / ".local/bin/ai-quota-reset-radar",
+        home / "Library/LaunchAgents/tech.luban.ai-quota-reset-radar.plist",
+        *files,
+    ]
+    assert all(path.exists() for path in managed)
+    return env, managed
+
+
+@pytest.mark.parametrize("uninstall", [True, False], ids=["uninstall", "reinstall"])
+def test_waits_for_async_bootout(tmp_path, uninstall):
+    import os
+    import subprocess
+
+    home = tmp_path / "home"
+    env, managed = installed_radar(home)
+    env["FAKE_PRINT_OK_CALLS"] = "3"
+    args = ["--uninstall"] if uninstall else []
+    result = subprocess.run(
+        ["bash", str(PLUGIN_INSTALL), *args], env=env, capture_output=True, text=True, timeout=10,
+    )
+
+    assert result.returncode == 0, result.stderr
+    domain = f"gui/{os.getuid()}"
+    target = f"{domain}/tech.luban.ai-quota-reset-radar"
+    expected = [f"bootout {target}"] + [f"print {target}"] * 4
+    if uninstall:
+        assert not any(os.path.lexists(path) for path in managed)
+    else:
+        expected.append(f"bootstrap {domain} {home}/Library/LaunchAgents/tech.luban.ai-quota-reset-radar.plist")
+    assert (home / "launchctl.log").read_text().splitlines() == expected
+
+
+def test_reinstall_refuses_bootstrap_when_launchagent_remains_loaded(tmp_path):
+    import subprocess
+
+    home = tmp_path / "home"
+    env, managed = installed_radar(home)
+    env["FAKE_PRINT_STATUS"] = "0"
+    result = subprocess.run(
+        ["bash", str(PLUGIN_INSTALL)], env=env, capture_output=True, text=True, timeout=10,
+    )
+
+    assert result.returncode == 1
+    assert "reset-radar LaunchAgent could not be unloaded before reinstall." in result.stderr
+    assert all(path.exists() for path in managed)
+    commands = [line.split()[0] for line in (home / "launchctl.log").read_text().splitlines()]
+    assert commands == ["bootout"] + ["print"] * 61
+
+
+def test_uninstall_keeps_files_when_launchagent_remains_loaded(tmp_path):
+    import subprocess
+
+    home = tmp_path / "home"
+    home.mkdir()
+    fake_bin = fake_launchctl(home)
+    install = subprocess.run(
+        ["bash", str(PLUGIN_INSTALL), "--no-launchd"],
+        env=isolated_env(home, fake_bin),
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert install.returncode == 0, install.stderr
+    config = home / ".config" / "ai-quota-hud"
+    (config / "reset-radar.json").write_text("{}")
+    other_files = [config / name for name in ("reset-radar-state.json", "reset-radar.lock", "reset-radar-run.lock")]
+    for path in other_files:
+        path.touch()
+    env = isolated_env(home, fake_bin)
+    env["FAKE_BOOTOUT_STATUS"] = "5"
+    env["FAKE_PRINT_STATUS"] = "0"
+    result = subprocess.run(
+        ["bash", str(PLUGIN_INSTALL), "--uninstall"],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+
+    assert result.returncode == 1
+    assert (home / ".local" / "share" / "ai-quota-reset-radar").is_dir()
+    assert (home / "Library" / "LaunchAgents" / "tech.luban.ai-quota-reset-radar.plist").is_file()
+    assert (config / "reset-radar.json").is_file()
+    assert "print" in (home / "launchctl.log").read_text()
+    assert (home / ".local/bin/ai-quota-reset-radar").is_symlink()
+    assert all(path.is_file() for path in other_files)
+
+
+def test_uninstall_does_not_kill_unrelated_process_with_script_argument(tmp_path):
+    import subprocess
+
+    home = tmp_path / "home"
+    home.mkdir()
+    fake_bin = fake_launchctl(home)
+    install = subprocess.run(
+        ["bash", str(PLUGIN_INSTALL), "--no-launchd"],
+        env=isolated_env(home, fake_bin),
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert install.returncode == 0, install.stderr
+    script = home / ".local" / "share" / "ai-quota-reset-radar" / "reset_radar.py"
+    lock = home / ".config" / "ai-quota-hud" / "reset-radar.lock"
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", str(script)])
+    try:
+        lock.write_text(str(child.pid) + "\n")
+        result = subprocess.run(
+            ["bash", str(PLUGIN_INSTALL), "--uninstall", "--no-launchd"],
+            env=isolated_env(home, fake_bin),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        assert result.returncode == 0, result.stderr
+        assert child.poll() is None
+    finally:
+        child.kill()
+        child.wait(timeout=2)
+
+
+def test_plist_with_script_path_but_wrong_label_is_preserved(tmp_path):
+    import plistlib
+    import subprocess
+
+    for uninstall in (False, True):
+        home = tmp_path / ("uninstall" if uninstall else "install")
+        home.mkdir()
+        plist = home / "Library" / "LaunchAgents" / "tech.luban.ai-quota-reset-radar.plist"
+        plist.parent.mkdir(parents=True)
+        script = home / ".local" / "share" / "ai-quota-reset-radar" / "reset_radar.py"
+        original = {
+            "Label": "test.local.unrelated",
+            "ProgramArguments": ["/bin/echo", str(script), "run"],
+        }
+        with plist.open("wb") as handle:
+            plistlib.dump(original, handle)
+        before = plist.read_bytes()
+        args = ["bash", str(PLUGIN_INSTALL), "--no-launchd"] + (["--uninstall"] if uninstall else [])
+        result = subprocess.run(args, env=isolated_env(home), capture_output=True, text=True, timeout=10)
+        assert result.returncode == 1
+        assert plist.read_bytes() == before
+
+
+def test_symlinked_plist_is_rejected_for_install_and_uninstall(tmp_path):
+    import plistlib
+    import subprocess
+
+    for uninstall in (False, True):
+        home = tmp_path / ("unlink" if uninstall else "link")
+        home.mkdir()
+        plist = home / "Library" / "LaunchAgents" / "tech.luban.ai-quota-reset-radar.plist"
+        plist.parent.mkdir(parents=True)
+        target = home / "managed-target.plist"
+        script = home / ".local" / "share" / "ai-quota-reset-radar" / "reset_radar.py"
+        with target.open("wb") as handle:
+            plistlib.dump(
+                {
+                    "Label": "tech.luban.ai-quota-reset-radar",
+                    "ProgramArguments": [sys.executable, str(script), "run"],
+                },
+                handle,
+            )
+        plist.symlink_to(target)
+        before = target.read_bytes()
+        args = ["bash", str(PLUGIN_INSTALL), "--no-launchd"] + (["--uninstall"] if uninstall else [])
+        result = subprocess.run(args, env=isolated_env(home), capture_output=True, text=True, timeout=10)
+        assert result.returncode == 1
+        assert plist.is_symlink()
+        assert target.read_bytes() == before
+
+
+def test_once_holds_lock_and_writes_pid_before_sidecar_work(tmp_path, monkeypatch):
+    import os
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("AI_QUOTA_HOME", str(tmp_path / ".config" / "ai-quota-hud"))
+
+    def check_lock(**kwargs):
+        lock = tmp_path / ".config" / "ai-quota-hud" / "reset-radar.lock"
+        assert lock.read_text().strip() == str(os.getpid())
+        return {"channels": {}}
+
+    monkeypatch.setattr(reset_radar, "_execute_once", check_lock)
+    assert reset_radar.main(["once", "--offline"]) == 0
+
+
+def test_uninstall_unknown_lock_holder_times_out_and_preserves_files(tmp_path):
+    import subprocess
+
+    home = tmp_path / "home"
+    home.mkdir()
+    fake_bin = fake_launchctl(home)
+    install = subprocess.run(
+        ["bash", str(PLUGIN_INSTALL), "--no-launchd"],
+        env=isolated_env(home, fake_bin), capture_output=True, text=True, timeout=10,
+    )
+    assert install.returncode == 0, install.stderr
+    config = home / ".config" / "ai-quota-hud"
+    lock = config / "reset-radar.lock"
+    lock.touch()
+    (config / "reset-radar.json").write_text("{}")
+    child_code = "import fcntl,os,sys,time; f=os.open(sys.argv[1],os.O_RDWR); fcntl.flock(f,fcntl.LOCK_EX); print('ready',flush=True); time.sleep(30)"
+    child = subprocess.Popen(
+        [sys.executable, "-c", child_code, str(lock)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        assert child.stdout.readline().strip() == "ready"
+        started = __import__("time").monotonic()
+        result = subprocess.run(
+            ["bash", str(PLUGIN_INSTALL), "--uninstall", "--no-launchd"],
+            env=isolated_env(home, fake_bin), capture_output=True, text=True, timeout=10,
+        )
+        elapsed = __import__("time").monotonic() - started
+        assert result.returncode == 1
+        assert 4.5 <= elapsed <= 7.0
+        assert child.poll() is None
+        assert (config / "reset-radar.json").is_file()
+        assert (home / ".local" / "share" / "ai-quota-reset-radar").is_dir()
+    finally:
+        child.kill()
+        child.wait(timeout=2)
+
+
+def test_cli_once_refuses_symlinked_radar_without_touching_target(tmp_path):
+    home = tmp_path / "home"
+    config = home / ".config" / "ai-quota-hud"
+    config.mkdir(parents=True)
+    target = tmp_path / "radar-target"
+    target.write_text('{"keep":true}')
+    (config / "reset-radar.json").symlink_to(target)
+    result = run_once(home)
+
+    assert result.returncode == 1
+    assert target.read_text() == '{"keep":true}'
+
+
+def test_external_capacity_preserves_latest_target_for_each_provider():
+    import json
+
+    rows = [
+        {"id": f"codex-{index}", "lab": "openai", "type": "global", "atUtc": utc(NOW + 3600 + index)}
+        for index in range(300)
+    ]
+    rows.append(
+        {"id": "agy-latest", "lab": "google/antigravity", "type": "global", "atUtc": utc(NOW + 100000)}
+    )
+    events = reset_radar.parse_resets_json(json.dumps(rows).encode(), now=NOW)
+    radar, state = evaluate(None, events)
+
+    assert set(radar["ao_surge"]["providers"]) == {"codex", "agy-gemini", "agy-claude"}
+    cached_providers = {provider for event in state["external_events"] for provider in event["providers"]}
+    assert cached_providers == {"codex", "agy-gemini", "agy-claude"}
+    assert len(state["external_events"]) <= 256
+    assert len(json.dumps(state).encode()) <= 262144
+
+
+def test_real_slow_http_header_and_body_share_eight_second_budget(tmp_path, monkeypatch):
+    import http.client
+    import json
+    import socket
+    import threading
+    import time
+    import urllib.request
+
+    monkeypatch.setattr(
+        urllib.request, "build_opener", lambda *args: (_ for _ in ()).throw(AssertionError("legacy urllib path"))
+    )
+    listener = socket.socket()
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    port = listener.getsockname()[1]
+
+    def slow_server():
+        try:
+            conn, _ = listener.accept()
+            with conn:
+                conn.settimeout(12)
+                data = b""
+                while b"\r\n\r\n" not in data:
+                    data += conn.recv(4096)
+                time.sleep(7)
+                conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\n")
+                time.sleep(2)
+                try:
+                    conn.sendall(b"<rss>")
+                except OSError:
+                    pass
+        except OSError:
+            pass
+
+    server = threading.Thread(target=slow_server, daemon=True)
+    server.start()
+    fallback = FakeOpener({"https://theresetwars.com/api/resets.json": FakeResponse(b"[]")})
+
+    def connection_factory(host, timeout, context):
+        if host == "reset-tracker.com":
+            return http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+        return fallback(host, timeout, context)
+
+    monkeypatch.setattr(http.client, "HTTPSConnection", connection_factory)
+    monkeypatch.setattr(reset_radar, "_DeadlineHTTPSConnection", connection_factory, raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("AI_QUOTA_HOME", str(tmp_path / ".config" / "ai-quota-hud"))
+    config = tmp_path / ".config" / "ai-quota-hud"
+    config.mkdir(parents=True)
+    reset_at = time.time() + 7200
+    (config / "quota-snapshot.json").write_text(
+        json.dumps({"schema_version": 2, "channels": [channel([gauge(reset=reset_at)])]})
+    )
+    started = time.monotonic()
+    try:
+        result = reset_radar.main(["once"])
+        elapsed = time.monotonic() - started
+    finally:
+        listener.close()
+        server.join(timeout=3)
+
+    assert result == 0
+    assert 7.0 <= elapsed <= 8.2
+    radar = json.loads((config / "reset-radar.json").read_text())
+    assert radar["external_status"] == "degraded"
+    assert radar["ao_surge"]["quota_buckets"]["codex::default"]["weekly"] == utc(reset_at)
+
+
+
+def loopback_server(handler):
+    import socket
+    import threading
+
+    listener = socket.socket()
+    listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+
+    def serve():
+        try:
+            conn, _ = listener.accept()
+            with conn:
+                conn.settimeout(12)
+                request = b""
+                while b"\r\n\r\n" not in request:
+                    request += conn.recv(4096)
+                handler(conn)
+        except OSError:
+            pass
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    return listener, thread
+
+
+def use_loopback_source(monkeypatch, source_host, port):
+    import http.client
+
+    other_host = "theresetwars.com" if source_host == "reset-tracker.com" else "reset-tracker.com"
+    other_url = f"https://{other_host}/" + ("api/resets.json" if other_host == "theresetwars.com" else "feed.xml")
+    fallback = FakeOpener({other_url: FakeResponse(b"[]" if other_host == "theresetwars.com" else rss_document())})
+
+    def connection_factory(host, timeout, context):
+        if host == source_host:
+            return http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)
+        return fallback(host, timeout, context)
+
+    monkeypatch.setattr(http.client, "HTTPSConnection", connection_factory)
+    monkeypatch.setattr(reset_radar, "_DeadlineHTTPSConnection", connection_factory, raising=False)
+
+
+def prepare_local_once(tmp_path, monkeypatch):
+    import json
+    import time
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    config = tmp_path / ".config" / "ai-quota-hud"
+    config.mkdir(parents=True)
+    monkeypatch.setenv("AI_QUOTA_HOME", str(config))
+    reset_at = time.time() + 7200
+    (config / "quota-snapshot.json").write_text(
+        json.dumps({"schema_version": 2, "channels": [channel([gauge(reset=reset_at)])]})
+    )
+    return config
+
+
+@pytest.mark.parametrize("source", ["rss", "json"])
+def test_connection_close_response_is_read_successfully(tmp_path, monkeypatch, source):
+    import json
+    import time
+
+    now = time.time()
+    if source == "rss":
+        body = rss_document(rss_item("openai:advance_notice:2026-12-29:x", utc(now + 3600)))
+        host = "reset-tracker.com"
+    else:
+        body = json.dumps([{"id": "codex-close", "lab": "openai", "type": "global", "atUtc": utc(now + 3600)}]).encode()
+        host = "theresetwars.com"
+
+    def respond(conn):
+        conn.sendall(
+            b"HTTP/1.1 200 OK\r\nContent-Length: " + str(len(body)).encode()
+            + b"\r\nConnection: close\r\n\r\n" + body
+        )
+
+    listener, server = loopback_server(respond)
+    use_loopback_source(monkeypatch, host, listener.getsockname()[1])
+    try:
+        events, status, _ = reset_radar.fetch_external_events(now=now)
+    finally:
+        listener.close()
+        server.join(timeout=2)
+
+    assert status == "ok"
+    assert len(events) == 1
+    radar, _ = reset_radar.evaluate_radar_snapshot(None, events, None, now=now, external_status=status)
+    assert radar["external_status"] == "ok"
+    assert radar["ao_surge"]["providers"]["codex"]["kind"] == "advance_notice"
+
+
+def test_chunked_body_is_hard_interrupted_at_absolute_deadline(tmp_path, monkeypatch):
+    import threading
+    import time
+
+    body_started = threading.Event()
+
+    def respond(conn):
+        conn.sendall(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n")
+        if not body_started.wait(2):
+            return
+        for _ in range(3):
+            time.sleep(3)
+            conn.sendall(b"1\r\nx\r\n")
+        conn.sendall(b"0\r\n\r\n")
+
+    listener, server = loopback_server(respond)
+    use_loopback_source(monkeypatch, "reset-tracker.com", listener.getsockname()[1])
+    original_read = reset_radar._read_external_body
+
+    def mark_body_started(*args):
+        body_started.set()
+        return original_read(*args)
+
+    monkeypatch.setattr(reset_radar, "_read_external_body", mark_body_started)
+    config = prepare_local_once(tmp_path, monkeypatch)
+    started = time.monotonic()
+    try:
+        result = reset_radar.main(["once"])
+        elapsed = time.monotonic() - started
+    finally:
+        listener.close()
+        server.join(timeout=4)
+
+    import json
+    radar = json.loads((config / "reset-radar.json").read_text())
+    assert result == 0
+    assert 7.5 <= elapsed <= 8.3
+    assert radar["external_status"] == "degraded"
+    assert radar["ao_surge"]["quota_buckets"]
+
+
+def test_segmented_headers_are_hard_interrupted_at_absolute_deadline(tmp_path, monkeypatch):
+    import json
+    import time
+
+    def respond(conn):
+        for segment in (
+            b"HTTP/1.1 200 OK\r\n",
+            b"Content-Length: 0\r\n",
+            b"Connection: keep-alive\r\n\r\n",
+        ):
+            time.sleep(3)
+            conn.sendall(segment)
+
+    listener, server = loopback_server(respond)
+    use_loopback_source(monkeypatch, "reset-tracker.com", listener.getsockname()[1])
+    config = prepare_local_once(tmp_path, monkeypatch)
+    started = time.monotonic()
+    try:
+        result = reset_radar.main(["once"])
+        elapsed = time.monotonic() - started
+    finally:
+        listener.close()
+        server.join(timeout=4)
+
+    radar = json.loads((config / "reset-radar.json").read_text())
+    assert result == 0
+    assert 7.5 <= elapsed <= 8.3
+    assert radar["external_status"] == "degraded"
+    assert radar["ao_surge"]["quota_buckets"]
+
+
+
+def start_real_run(home: Path):
+    import subprocess
+
+    script = home / ".local" / "share" / "ai-quota-reset-radar" / "reset_radar.py"
+    child_code = (
+        "import importlib.util,sys; "
+        "s=importlib.util.spec_from_file_location('radar_test',sys.argv[1]); "
+        "m=importlib.util.module_from_spec(s); s.loader.exec_module(m); "
+        "m.fetch_external_events=lambda **kwargs:([], 'offline', {}); "
+        "raise SystemExit(m.main(['run']))"
+    )
+    return subprocess.Popen(
+        [sys.executable, "-c", child_code, str(script), "run"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env=isolated_env(home),
+    )
+
+
+def test_run_idle_interval_allows_once_offline_json(tmp_path):
+    import json
+    import subprocess
+    import time
+
+    home = tmp_path / "home"
+    home.mkdir()
+    install = subprocess.run(
+        ["bash", str(PLUGIN_INSTALL), "--no-launchd"],
+        env=isolated_env(home), capture_output=True, text=True, timeout=10,
+    )
+    assert install.returncode == 0, install.stderr
+    child = start_real_run(home)
+    config = home / ".config" / "ai-quota-hud"
+    try:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not (config / "reset-radar.json").exists():
+            assert child.poll() is None, child.stderr.read()
+            time.sleep(0.05)
+        assert (config / "reset-radar.json").is_file()
+        time.sleep(0.1)
+        result = run_once(home)
+        assert result.returncode == 0, result.stderr
+        assert json.loads(result.stdout)["schema_version"] == 1
+    finally:
+        child.terminate()
+        child.wait(timeout=3)
+
+
+def test_repeated_uninstall_is_idempotent_and_leaves_no_locks(tmp_path):
+    import subprocess
+
+    home = tmp_path / "home"
+    home.mkdir()
+    env = isolated_env(home)
+    install = subprocess.run(
+        ["bash", str(PLUGIN_INSTALL), "--no-launchd"],
+        env=env, capture_output=True, text=True, timeout=10,
+    )
+    assert install.returncode == 0, install.stderr
+    for _ in range(2):
+        result = subprocess.run(
+            ["bash", str(PLUGIN_INSTALL), "--uninstall", "--no-launchd"],
+            env=env, capture_output=True, text=True, timeout=10,
+        )
+        assert result.returncode == 0, result.stderr
+    config = home / ".config" / "ai-quota-hud"
+    assert list(config.glob("reset-radar*.lock")) == []
+
+
+def test_external_capacity_prefers_advance_notice_over_earlier_banked_event():
+    import json
+
+    rows = [
+        {"id": f"codex-{index}", "lab": "openai", "type": "global", "atUtc": utc(NOW + 3600 + index)}
+        for index in range(300)
+    ]
+    rows.extend([
+        {
+            "id": "agy-banked", "lab": "google/antigravity", "type": "banked",
+            "redeem_deadline_at": utc(NOW + 60),
+        },
+        {"id": "agy-latest", "lab": "google/antigravity", "type": "global", "atUtc": utc(NOW + 100000)},
+    ])
+    events = reset_radar.parse_resets_json(json.dumps(rows).encode(), now=NOW)
+    radar, state = evaluate(None, events)
+
+    assert set(radar["ao_surge"]["providers"]) == {"codex", "agy-gemini", "agy-claude"}
+    assert any(event["event_id"] == "agy-latest" for event in state["external_events"])
+    assert len(state["external_events"]) <= 256
+
+
+
+def blocking_script_env(home: Path, tmp_path: Path, fake_bin: Path | None = None):
+    probe = tmp_path / "blocking-probe"
+    probe.mkdir(exist_ok=True)
+    (probe / "sitecustomize.py").write_text(
+        "import http.client,time\n"
+        "class BlockedConnection:\n"
+        "    def __init__(self,*args,**kwargs): pass\n"
+        "    def connect(self): time.sleep(30)\n"
+        "http.client.HTTPSConnection=BlockedConnection\n"
+        "print('ready',flush=True)\n"
+    )
+    env = isolated_env(home, fake_bin)
+    env["PYTHONPATH"] = str(probe)
+    return env
+
+
+def test_uninstall_ignores_python_c_with_script_and_run_arguments(tmp_path):
+    import subprocess
+
+    home = tmp_path / "home"
+    home.mkdir()
+    install = subprocess.run(
+        ["bash", str(PLUGIN_INSTALL), "--no-launchd"],
+        env=isolated_env(home), capture_output=True, text=True, timeout=10,
+    )
+    assert install.returncode == 0, install.stderr
+    script = home / ".local" / "share" / "ai-quota-reset-radar" / "reset_radar.py"
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)", str(script), "run"])
+    try:
+        result = subprocess.run(
+            ["bash", str(PLUGIN_INSTALL), "--uninstall", "--no-launchd"],
+            env=isolated_env(home), capture_output=True, text=True, timeout=10,
+        )
+        assert result.returncode == 0, result.stderr
+        assert child.poll() is None
+    finally:
+        child.kill()
+        child.wait(timeout=2)
+
+
+def test_waiter_retrying_across_uninstall_cannot_recreate_sidecars(tmp_path):
+    import subprocess
+    import time
+
+    home = tmp_path / "home"
+    home.mkdir()
+    install = subprocess.run(
+        ["bash", str(PLUGIN_INSTALL), "--no-launchd"],
+        env=isolated_env(home), capture_output=True, text=True, timeout=10,
+    )
+    assert install.returncode == 0, install.stderr
+    script = home / ".local" / "share" / "ai-quota-reset-radar" / "reset_radar.py"
+    config = home / ".config" / "ai-quota-hud"
+    lock = config / "reset-radar.lock"
+    initial = subprocess.Popen(
+        [sys.executable, str(script), "once"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        env=blocking_script_env(home, tmp_path),
+    )
+    marker = tmp_path / "waiter-blocked"
+    release = tmp_path / "waiter-release"
+    waiter_code = (
+        "import importlib.util,os,pathlib,time; "
+        "s=importlib.util.spec_from_file_location('radar_waiter',os.environ['WAITER_SCRIPT']); "
+        "m=importlib.util.module_from_spec(s); s.loader.exec_module(m); "
+        "real_sleep=time.sleep\n"
+        "def pause(_):\n"
+        " pathlib.Path(os.environ['WAITER_MARKER']).touch()\n"
+        " while not pathlib.Path(os.environ['WAITER_RELEASE']).exists(): real_sleep(0.01)\n"
+        "m.time.sleep=pause; raise SystemExit(m.main(['once','--offline','--json']))"
+    )
+    waiter_env = isolated_env(home)
+    waiter_env.update({"WAITER_SCRIPT": str(script), "WAITER_MARKER": str(marker), "WAITER_RELEASE": str(release)})
+    waiter = None
+    try:
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and (not lock.exists() or lock.read_text().strip() != str(initial.pid)):
+            if initial.poll() is not None:
+                break
+            time.sleep(0.05)
+        waiter = subprocess.Popen(
+            [sys.executable, "-c", waiter_code], env=waiter_env,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and not marker.exists():
+            if waiter.poll() is not None:
+                break
+            time.sleep(0.05)
+        assert marker.is_file()
+        result = subprocess.run(
+            ["bash", str(PLUGIN_INSTALL), "--uninstall", "--no-launchd"],
+            env=isolated_env(home), capture_output=True, text=True, timeout=10,
+        )
+        assert result.returncode == 0, result.stderr
+        release.touch()
+        assert waiter.wait(timeout=5) != 0
+        assert not (config / "reset-radar.json").exists()
+        assert not (config / "reset-radar-state.json").exists()
+    finally:
+        release.touch()
+        for child in (initial, waiter):
+            if child is not None:
+                if child.poll() is None:
+                    child.kill()
+                child.wait(timeout=2)

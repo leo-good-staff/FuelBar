@@ -19,6 +19,188 @@ struct GaugeDatum: Equatable {
     let resetStyle: ResetStyle
     var periodID: String? = nil
     var resetAt: Date? = nil  // Preserve the instant independently of the overview's compact label.
+    // Reset-radar overlay. The baseline text stays authoritative once the sidecar is gone.
+    var radarTargetAt: Date? = nil
+    var radarExpiresAt: Date? = nil
+    var radarGeneratedAt: Date? = nil
+    var idle5hReady = false
+
+    /// Live reset line: a radar countdown while the sidecar window covers `now`, else the baseline
+    /// (`resetText` stays nil when the parser produced no caption).
+    func effectiveReset(now: Date) -> (text: String?, style: ResetStyle) {
+        if let generated = radarGeneratedAt, let expires = radarExpiresAt, generated <= now, now < expires {
+            if idle5hReady { return (L10n.tr("待激活"), .muted) }
+            if let target = radarTargetAt, target > now,
+               let text = ParserUtil.formatCountdown(target.timeIntervalSince(now)) {
+                let hourly = periodID == "5h" || period.hasSuffix("h")
+                let long = periodID == "week" || periodID == "month"
+                let imminent = target.timeIntervalSince(now) <= 86400
+                return (text, hourly || (long && imminent) ? .hourly : .normal)
+            }
+        }
+        return (resetText, resetStyle)
+    }
+}
+
+/// One external official reset moment published by the reset-radar sidecar.
+struct RadarOfficialEvent: Equatable {
+    let eventID: String
+    let kind: String       // advance_notice / banked_deadline / recent_reset
+    let targetAt: Date?
+    let occurredAt: Date?
+
+    var isRedeemDeadline: Bool { kind == "banked_deadline" }
+}
+
+struct RadarAccount: Equatable {
+    let gauges: [String: Date]   // period_id -> UTC reset instant
+    let justResetUntil: Date?
+    let idle5hReady: Bool
+}
+
+struct RadarChannel: Equatable {
+    let officialEvent: RadarOfficialEvent?
+    let accounts: [String: RadarAccount]
+}
+
+/// `reset-radar.json` schema v1 (schema v1): absolute UTC instants only, never precomputed text.
+struct ResetRadarSnapshot: Equatable {
+    static let byteLimit = 256 * 1024
+    static let maxLifetime: TimeInterval = 7200
+    static let maxAccounts = 64
+    static let maxGauges = 16
+
+    let generatedAt: Date
+    let expiresAt: Date
+    let channels: [String: RadarChannel]
+    // "provider::account" bucket targets and "provider::*" provider-wide notices.
+    let surgeTargets: [String: [Date]]
+
+    static var defaultURL: URL {
+        let env = ProcessInfo.processInfo.environment
+        if let path = env["AI_QUOTA_RESET_RADAR_FILE"], !path.isEmpty { return URL(fileURLWithPath: path) }
+        let home: URL
+        if let path = env["AI_QUOTA_HOME"], !path.isEmpty {
+            home = URL(fileURLWithPath: path, isDirectory: true)
+        } else {
+            home = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".config/ai-quota-hud", isDirectory: true)
+        }
+        return home.appendingPathComponent("reset-radar.json")
+    }
+
+    static func parse(_ root: [String: Any], now: Date = Date()) -> ResetRadarSnapshot? {
+        guard let version = root["schema_version"] as? NSNumber,
+              CFGetTypeID(version) == CFNumberGetTypeID(),
+              String(cString: version.objCType) != "d", String(cString: version.objCType) != "f",
+              version.intValue == 1, version.doubleValue == 1,
+              let generated = ParserUtil.parseISO(root["generated_at"]),
+              let expires = ParserUtil.parseISO(root["expires_at"]),
+              generated <= now, now < expires,
+              expires <= generated.addingTimeInterval(maxLifetime) else { return nil }
+        var channels: [String: RadarChannel] = [:]
+        if let rawChannels = root["channels"] as? [String: Any] {
+            for (cid, raw) in rawChannels.prefix(64) {
+                guard DaemonProviderMeta.key(cid) != nil, let row = raw as? [String: Any] else { continue }
+                var event: RadarOfficialEvent?
+                if let rawEvent = row["official_event"] as? [String: Any],
+                   let kind = AOSnapshotParser.text(rawEvent["kind"]), !kind.isEmpty {
+                    event = RadarOfficialEvent(eventID: AOSnapshotParser.text(rawEvent["event_id"]) ?? "",
+                                               kind: kind,
+                                               targetAt: ParserUtil.parseReset(rawEvent["target_at"]),
+                                               occurredAt: ParserUtil.parseReset(rawEvent["occurred_at"]))
+                }
+                var accounts: [String: RadarAccount] = [:]
+                if let rawAccounts = row["accounts"] as? [String: Any] {
+                    for (key, rawAccount) in rawAccounts.prefix(maxAccounts) {
+                        guard let key = AccountText.key(key) ?? (key == "default" ? "default" : nil),
+                              let entry = rawAccount as? [String: Any] else { continue }
+                        var gauges: [String: Date] = [:]
+                        if let rawGauges = entry["gauges"] as? [String: Any] {
+                            for (pid, rawDate) in rawGauges.prefix(maxGauges) {
+                                guard let date = ParserUtil.parseReset(rawDate) else { continue }
+                                gauges[pid] = date
+                            }
+                        }
+                        accounts[key] = RadarAccount(gauges: gauges,
+                                                     justResetUntil: ParserUtil.parseReset(entry["just_reset_until"]),
+                                                     idle5hReady: entry["idle_5h_ready"] as? Bool == true)
+                    }
+                }
+                channels[cid] = RadarChannel(officialEvent: event, accounts: accounts)
+            }
+        }
+        var surgeTargets: [String: [Date]] = [:]
+        if let surge = root["ao_surge"] as? [String: Any] {
+            if let providers = surge["providers"] as? [String: Any] {
+                for (provider, raw) in providers.prefix(64) {
+                    guard let row = raw as? [String: Any], let target = ParserUtil.parseReset(row["target_at"]) else { continue }
+                    surgeTargets["\(provider)::*", default: []].append(target)
+                }
+            }
+            if let buckets = surge["quota_buckets"] as? [String: Any] {
+                for (bucket, raw) in buckets.prefix(maxAccounts * 8) {
+                    let parts = bucket.components(separatedBy: "::")
+                    guard parts.count == 2, let row = raw as? [String: Any] else { continue }
+                    for period in ["weekly", "monthly"] {
+                        guard let target = ParserUtil.parseReset(row[period]) else { continue }
+                        surgeTargets[bucket, default: []].append(target)
+                    }
+                }
+            }
+        }
+        return ResetRadarSnapshot(generatedAt: generated, expiresAt: expires,
+                                  channels: channels, surgeTargets: surgeTargets)
+    }
+
+    /// Single O_NOFOLLOW handle, regular file, at most 256 KiB; symlinks and oversized files read nothing.
+    static func load(from url: URL = defaultURL, now: Date = Date()) -> ResetRadarSnapshot? {
+        // O_NONBLOCK: a FIFO without a writer must be rejected by fstat instead of blocking the UI thread.
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_size <= byteLimit else { return nil }
+        var data = Data()
+        var buffer = [UInt8](repeating: 0, count: 65536)
+        while true {
+            let count = read(fd, &buffer, buffer.count)
+            if count < 0 { return nil }
+            if count == 0 { break }
+            data.append(buffer, count: count)
+            if data.count > byteLimit { return nil }
+        }
+        guard let object = try? JSONSerialization.jsonObject(with: data), let root = object as? [String: Any] else { return nil }
+        return parse(root, now: now)
+    }
+
+    func isValid(at now: Date) -> Bool { generatedAt <= now && now < expiresAt }
+
+    /// Next instant that changes routing: sidecar expiry, a surge target passing, or a target
+    /// entering its 24h window. Computed from the sidecar alone; bridge replies carry no such field.
+    func nextBoundary(after mark: Date) -> Date {
+        var candidates = [expiresAt]
+        for targets in surgeTargets.values {
+            for target in targets {
+                if target > mark { candidates.append(target) }
+                if target > mark.addingTimeInterval(86400) { candidates.append(target.addingTimeInterval(-86400)) }
+            }
+        }
+        return candidates.min() ?? expiresAt
+    }
+
+    func account(_ key: String?, for channel: String) -> RadarAccount? {
+        channels[channel]?.accounts[key ?? "default"]
+    }
+
+    func target(for channel: String, periodID: String, accountKey: String?) -> Date? {
+        account(accountKey, for: channel)?.gauges[periodID]
+    }
+
+    /// Reset instants that end a surge for `provider`/`accountKey` (same-account buckets plus provider notices).
+    func targets(provider: String, accountKey: String?) -> [Date] {
+        ((surgeTargets["\(provider)::\(accountKey ?? "default")"] ?? []) + (surgeTargets["\(provider)::*"] ?? []))
+            .sorted()
+    }
 }
 
 enum AccountText {
@@ -205,6 +387,11 @@ struct ChannelQuota: Equatable {
     var accounts: [QuotaAccount] = []
     var selectedKey: String?
     var accountIssue: String?
+    // Reset-radar overlay; nil once the sidecar is absent or outside its window.
+    var radarEvent: RadarOfficialEvent? = nil
+    var justResetUntil: Date? = nil
+    var radarGeneratedAt: Date? = nil
+    var radarExpiresAt: Date? = nil
     var localizedName: String { name == "百炼" ? L10n.tr("百炼") : name }
     var accountModeLabel: String {
         if let accountIssue { return L10n.tr(accountIssue) }
@@ -257,6 +444,81 @@ struct ChannelQuota: Equatable {
         }
         return ChannelQuota(id: id, name: name, gauges: updated,
                             subText: subText, detailTooltip: detailTooltip, isStale: isStale)
+    }
+
+    /// Header sign from the radar sidecar: a recent silent refill, else the nearest official reset notice.
+    /// Narrow multi-account headers collapse to the bolt glyph so the account label and arrows keep their room.
+    func radarSign(now: Date, narrow: Bool) -> (text: String, detail: String)? {
+        guard let generated = radarGeneratedAt, let expires = radarExpiresAt,
+              generated <= now, now < expires else { return nil }
+        let reset = L10n.tr("已重置")
+        if let until = justResetUntil, until > now { return (narrow ? "⚡" : reset, reset) }
+        guard let event = radarEvent else { return nil }
+        if event.kind == "recent_reset", let occurred = event.occurredAt {
+            let age = now.timeIntervalSince(occurred)
+            if age >= 0, age <= 21600 { return (narrow ? "⚡" : reset, reset) }
+        }
+        guard let target = event.targetAt, target > now,
+              let countdown = ParserUtil.formatCountdown(target.timeIntervalSince(now)) else { return nil }
+        let detail = event.isRedeemDeadline
+            ? L10n.fmt("重置卡截止：{0}", countdown)
+            : L10n.fmt("官方重置预告：{0}", countdown)
+        return (narrow ? "⚡" : "⚡ " + countdown, detail)
+    }
+
+    fileprivate func replacing(gauges: [GaugeDatum], accounts: [QuotaAccount]? = nil) -> ChannelQuota {
+        ChannelQuota(id: id, name: name, gauges: gauges, subText: subText, detailTooltip: detailTooltip,
+                     isStale: isStale, isDegradedAntigravity: isDegradedAntigravity,
+                     antigravityUpdatedAt: antigravityUpdatedAt, defaultIcon: defaultIcon, alert: alert,
+                     accounts: accounts ?? self.accounts, selectedKey: selectedKey, accountIssue: accountIssue)
+    }
+
+    /// Overlay (or clear) the reset radar for the selected account row and every member reading.
+    /// `accountKey` overrides the row's own selection (member readings carry their key in `id`).
+    func applyingRadar(_ radar: ResetRadarSnapshot?, now: Date, accountKey explicitKey: String? = nil) -> ChannelQuota {
+        func member(_ item: QuotaAccount, reading: ChannelQuota) -> QuotaAccount {
+            QuotaAccount(id: item.id, name: item.name, claimDigest: item.claimDigest,
+                         identityVerified: item.identityVerified, isDefault: item.isDefault,
+                         reading: reading, removed: item.removed, updatedAt: item.updatedAt, round: item.round)
+        }
+        let members = accounts.map { member($0, reading: $0.reading.applyingRadar(radar, now: now, accountKey: $0.id)) }
+        let key = explicitKey ?? selectedKey ?? (accounts.isEmpty ? "default" : nil)
+        guard let radar, radar.isValid(at: now) else {
+            return replacing(gauges: gauges.map { $0.withoutRadar() }, accounts: members)
+        }
+        func overlay(_ g: GaugeDatum) -> GaugeDatum {
+            var updated = g
+            let entry = radar.account(key, for: id)
+            updated.radarTargetAt = entry?.gauges[g.periodID ?? ""]
+            updated.radarGeneratedAt = radar.generatedAt
+            updated.radarExpiresAt = radar.expiresAt
+            updated.idle5hReady = g.periodID == "5h" && entry?.idle5hReady == true
+            return updated
+        }
+        var updated = replacing(gauges: gauges.map(overlay), accounts: members)
+        updated.radarEvent = radar.channels[id]?.officialEvent
+        updated.justResetUntil = radar.account(key, for: id)?.justResetUntil
+        updated.radarGeneratedAt = radar.generatedAt
+        updated.radarExpiresAt = radar.expiresAt
+        return updated
+    }
+}
+
+extension GaugeDatum {
+    func withoutRadar() -> GaugeDatum {
+        var plain = self
+        plain.radarTargetAt = nil
+        plain.radarExpiresAt = nil
+        plain.radarGeneratedAt = nil
+        plain.idle5hReady = false
+        return plain
+    }
+}
+
+extension WidgetSnapshot {
+    func applyingRadar(_ radar: ResetRadarSnapshot?, now: Date) -> WidgetSnapshot {
+        WidgetSnapshot(generatedAt: generatedAt, channels: channels.map { $0.applyingRadar(radar, now: now) },
+                       autoRefreshEnabled: autoRefreshEnabled, providerRegistry: providerRegistry)
     }
 }
 
@@ -440,6 +702,33 @@ struct CandidatePacing: Equatable {
     var rho: Double? = nil
     var mult: Double? = nil
     var burstMult: Double? = nil
+    // 24h reset surge (only present when the bridge observed a valid radar sidecar).
+    var surge24h = false
+    var surgeEtaSec: Int? = nil
+
+    /// Expired surge: flag cleared, countdown dropped and the surge-generated upgrade preview removed.
+    func maskingSurge() -> CandidatePacing {
+        CandidatePacing(state: state, surplusPct: surplusPct, daysLeft: daysLeft, scoreDelta: scoreDelta,
+                        boostPreview: nil, deficitGuardDisabled: deficitGuardDisabled, label: label,
+                        rho: rho, mult: mult, burstMult: burstMult)
+    }
+}
+
+extension AOCandidate {
+    func replacingPacing(_ pacing: CandidatePacing?) -> AOCandidate {
+        var updated = AOCandidate(model: model, shortName: shortName, provider: provider, score: score,
+                                  quotaPct: quotaPct, eligible: eligibility, skipReason: skipReason,
+                                  pacing: pacing, weight: weight, effort: effort, channel: channel, fast: fast)
+        updated.candidateKey = candidateKey
+        updated.resolvedAccount = resolvedAccount
+        updated.quotaAccountKey = quotaAccountKey
+        updated.account = account
+        updated.bindingMode = bindingMode
+        updated.accountAlias = accountAlias
+        updated.orgName = orgName
+        updated.accountLabel = accountLabel
+        return updated
+    }
 }
 
 struct AOCandidate: Equatable, Identifiable {
@@ -502,6 +791,7 @@ struct RoleRotationPool: Equatable {
     let candidates: [AOCandidate]
     let previewModels: [String]
     let omittedCount: Int
+    var previewProviders: [String] = []  // keyless previews associate only inside this provider
 
     var priorityRanks: [String: Int] {
         let available = candidates.filter { $0.skipReason == nil && $0.eligibility != false }
@@ -571,9 +861,102 @@ struct AOSnapshot: Equatable {
     let nextBoostPreview: String?
     let rotationRoles: [String: RoleRotationPool]
     let agyWeeklyFallback: [String: Double]
+    // Bridge keys behind `previewModels`, fetch instant and the radar clock boundary.
+    var previewKeys: [String] = []
+    var previewProviders: [String] = []
+    var aoFetchedAt: Date? = nil
+    var radarNextBoundaryTs: Date? = nil
 
     func pool(for role: String) -> RoleRotationPool? {
         rotationRoles[role]
+    }
+
+    var hasSurge: Bool {
+        let pool = candidates + rotationRoles.values.flatMap(\.candidates)
+        return pool.contains { $0.pacing?.surge24h == true }
+    }
+
+    /// Shared preview -> candidate association (first card, role pools and masking): an entry
+    /// that equals a candidate_key matches exactly; otherwise only the unique candidate inside
+    /// the entry's provider whose own model or surge upgrade target (boost_preview) is named.
+    /// A bare model name never crosses providers and an ambiguous match borrows nothing.
+    static func previewCandidate(_ entry: String, provider: String?, in candidates: [AOCandidate]) -> AOCandidate? {
+        if let keyed = candidates.first(where: { $0.candidateKey == entry }) { return keyed }
+        let scope = provider.flatMap { $0.isEmpty ? nil : $0 }
+        let named = candidates.filter { candidate in
+            guard candidate.candidateKey == nil, scope == nil || candidate.provider == scope else { return false }
+            if candidate.model == entry { return true }
+            guard let pacing = candidate.pacing, pacing.surge24h, let target = pacing.boostPreview else { return false }
+            return target == entry
+        }
+        return named.count == 1 ? named.first : nil
+    }
+
+    /// Hides expired 24h surge state in memory: flag, countdown, upgrade preview and the
+    /// affected preview slots (top-level and per role), so a stale bridge reply never repaints 🔥.
+    ///
+    /// A snapshot fetched at `aoFetchedAt` is masked only when the sidecar is invalid, its own eta
+    /// elapsed, the sidecar holds no live target (within 24h) for the candidate's bucket/provider,
+    /// or one of those targets passed after that fetch. An early window that expired before a later
+    /// fetch therefore never masks the freshly pulled late window.
+    func maskingExpiredSurge(now: Date, radar: ResetRadarSnapshot?) -> AOSnapshot {
+        let radarValid = radar?.isValid(at: now) ?? false
+        func mask(_ candidate: AOCandidate) -> AOCandidate {
+            guard let pacing = candidate.pacing, pacing.surge24h else { return candidate }
+            let targets = radar?.targets(provider: candidate.provider, accountKey: candidate.quotaAccountKey) ?? []
+            var expired = !radarValid
+            if !expired, let fetched = aoFetchedAt {
+                if let eta = pacing.surgeEtaSec, now >= fetched.addingTimeInterval(TimeInterval(eta)) { expired = true }
+                if targets.contains(where: { $0 > fetched && $0 <= now }) { expired = true }
+            }
+            if !expired, !targets.contains(where: { $0 > now && $0.timeIntervalSince(now) <= 86400 }) { expired = true }
+            return expired ? candidate.replacingPacing(pacing.maskingSurge()) : candidate
+        }
+        func maskPool(_ pool: RoleRotationPool) -> RoleRotationPool {
+            let masked = pool.candidates.map(mask)
+            func entryMasked(_ entry: String, _ provider: String?) -> Bool {
+                guard let match = Self.previewCandidate(entry, provider: provider, in: pool.candidates) else { return false }
+                return mask(match) != match
+            }
+            let previews = pool.previewModels.enumerated().map { index, entry -> String in
+                let provider = index < pool.previewProviders.count ? pool.previewProviders[index] : nil
+                return entryMasked(entry, provider) ? L10n.tr("刷新中…") : entry
+            }
+            return RoleRotationPool(role: pool.role, state: pool.state, candidates: masked,
+                                    previewModels: previews, omittedCount: pool.omittedCount,
+                                    previewProviders: pool.previewProviders)
+        }
+        let topCandidates = candidates.map(mask)
+        let placeholder = L10n.tr("刷新中…")
+        func topMasked(_ index: Int) -> Bool {
+            guard index < previewKeys.count,
+                  let match = Self.previewCandidate(previewKeys[index], provider: index < previewProviders.count ? previewProviders[index] : nil, in: candidates)
+            else { return false }
+            return mask(match) != match
+        }
+        let previewModels = zip(self.previewModels, previewModels.indices).map { name, index in
+            topMasked(index) ? placeholder : name
+        }
+        return AOSnapshot(
+            nextModel: previewModels.first ?? nextModel,
+            nextModelRemaining: nextModelRemaining,
+            watchdogState: watchdogState,
+            codexAlignment: codexAlignment,
+            alerts: alerts,
+            channelAlerts: channelAlerts,
+            autoRefreshEnabled: autoRefreshEnabled,
+            bailianCredits: bailianCredits,
+            kimiMonthlyResetAt: kimiMonthlyResetAt,
+            candidates: topCandidates,
+            previewModels: previewModels,
+            nextBoostPreview: topMasked(0) ? nil : nextBoostPreview,
+            rotationRoles: rotationRoles.mapValues(maskPool),
+            agyWeeklyFallback: agyWeeklyFallback,
+            previewKeys: previewKeys,
+            previewProviders: previewProviders,
+            aoFetchedAt: aoFetchedAt,
+            radarNextBoundaryTs: radarNextBoundaryTs
+        )
     }
 
     func applyingAccountHints(_ hints: [String: [AccountIdentityHint]]) -> AOSnapshot {
@@ -585,7 +968,8 @@ struct AOSnapshot: Equatable {
                 state: pool.state,
                 candidates: AOSnapshotParser.resolveCandidateLabels(pool.candidates, hints: hints),
                 previewModels: pool.previewModels,
-                omittedCount: pool.omittedCount
+                omittedCount: pool.omittedCount,
+                previewProviders: pool.previewProviders
             )
         }
         return AOSnapshot(
@@ -602,7 +986,11 @@ struct AOSnapshot: Equatable {
             previewModels: previewModels,
             nextBoostPreview: nextBoostPreview,
             rotationRoles: updatedRoles,
-            agyWeeklyFallback: agyWeeklyFallback
+            agyWeeklyFallback: agyWeeklyFallback,
+            previewKeys: previewKeys,
+            previewProviders: previewProviders,
+            aoFetchedAt: aoFetchedAt,
+            radarNextBoundaryTs: radarNextBoundaryTs
         )
     }
 }
@@ -680,6 +1068,12 @@ enum PacingBadgeFormatter {
             }
         }
         guard let pacing = candidate.pacing else { return (L10n.tr("均衡"), .neutral) }
+        if pacing.surge24h {
+            if let preview = pacing.boostPreview, !preview.isEmpty, preview != "MAX" {
+                return (L10n.fmt("🔥 24h冲刺 ↑{0}", preview), .boost)
+            }
+            return (L10n.tr("🔥 24h冲刺"), .boost)
+        }
         if let rho = pacing.rho {
             let ratio = String(format: "ρ=%.2f", rho)
             if pacing.deficitGuardDisabled
@@ -965,6 +1359,19 @@ enum ParserUtil {
             return (hhmm(date), .hourly)
         }
         return (mmdd(date) ?? "—", .normal)
+    }
+
+    /// Live reset countdown, at most six ASCII characters: <1m / 42m / 14h22m / 2d14h.
+    /// Returns nil when the value is not positive or would exceed the width.
+    static func formatCountdown(_ seconds: TimeInterval) -> String? {
+        guard seconds.isFinite, seconds > 0 else { return nil }
+        let total = Int(seconds.rounded(.down))
+        if total < 60 { return "<1m" }
+        if total < 3600 { return "\(total / 60)m" }
+        if total < 86400 { return String(format: "%dh%02dm", total / 3600, total % 3600 / 60) }
+        let days = total / 86400
+        guard days < 100 else { return nil }
+        return String(format: "%dd%02dh", days, total % 86400 / 3600)
     }
 
     /// "AI 余量" header absolute timestamp: MM-dd HH:mm:ss ("" when the date is unknown).
@@ -1260,7 +1667,7 @@ enum RefreshStreamParser {
 // MARK: - AO bridge /v1/snapshot parser
 
 enum AOSnapshotParser {
-    static func parse(_ root: [String: Any]) -> AOSnapshot {
+    static func parse(_ root: [String: Any], now: Date = Date()) -> AOSnapshot {
         let rotation = root["rotation"] as? [String: Any]
         let preview = rotation?["preview"] as? [[String: Any]]
         let first = preview?.first
@@ -1268,9 +1675,13 @@ enum AOSnapshotParser {
         let nextModel = shortModelName(firstModel)
         let nextRemaining = ParserUtil.num(first?["quota_pct"])
         let previewModels = preview?.prefix(3).compactMap { shortModelName($0["model"] as? String) } ?? []
+        let previewKeys = preview?.prefix(3).compactMap { text($0["candidate_key"]) ?? text($0["model"]) } ?? []
+        let previewProviders = preview?.prefix(3).compactMap { text($0["provider"]) ?? "" } ?? []
         let candidates = parseCandidates(rotation?["candidates"])
-        let nextBoostPreview = (text(first?["candidate_key"]) ?? firstModel).flatMap { key in
-            candidates.first { $0.id == key }?.pacing?.boostPreview
+        // The first preview names its candidate by key; a keyless preview may only borrow the
+        // unique candidate inside the preview's provider (own model or surge target).
+        let nextBoostPreview = previewKeys.first.flatMap { entry in
+            AOSnapshot.previewCandidate(entry, provider: previewProviders.first, in: candidates)?.pacing?.boostPreview
         }
 
         var rotationRoles: [String: RoleRotationPool] = [:]
@@ -1365,7 +1776,11 @@ enum AOSnapshotParser {
             previewModels: previewModels,
             nextBoostPreview: nextBoostPreview,
             rotationRoles: rotationRoles,
-            agyWeeklyFallback: measured.merging(stale) { current, _ in current }
+            agyWeeklyFallback: measured.merging(stale) { current, _ in current },
+            previewKeys: Array(previewKeys),
+            previewProviders: Array(previewProviders),
+            aoFetchedAt: now,
+            radarNextBoundaryTs: ParserUtil.parseReset(text(root["radar_next_boundary_ts"]))
         )
     }
 
@@ -1440,6 +1855,7 @@ enum AOSnapshotParser {
         let state = text(raw?["state"]) ?? "unavailable"
         let preview = raw?["preview"] as? [[String: Any]]
         let previewModels = preview?.prefix(3).compactMap { text($0["candidate_key"]) ?? text($0["model"]) } ?? []
+        let previewProviders = preview?.prefix(3).compactMap { text($0["provider"]) ?? "" } ?? []
         let candidates = parseCandidates(raw?["candidates"])
         let omittedCount = (raw?["omitted_count"] as? Int) ?? 0
         return RoleRotationPool(
@@ -1447,7 +1863,8 @@ enum AOSnapshotParser {
             state: state,
             candidates: candidates,
             previewModels: previewModels,
-            omittedCount: omittedCount
+            omittedCount: omittedCount,
+            previewProviders: previewProviders
         )
     }
 
@@ -1652,6 +2069,14 @@ enum AOSnapshotParser {
         return resolveCandidateLabels(parsed, hints: hints)
     }
 
+    private static func surgeEtaSec(_ fields: [String: Any]) -> Int? {
+        guard let number = fields["surge_eta_sec"] as? NSNumber,
+              CFGetTypeID(number) == CFNumberGetTypeID(),
+              number.doubleValue == Double(number.intValue),
+              (1...86400).contains(number.intValue) else { return nil }
+        return number.intValue
+    }
+
     private static func parseCandidate(_ row: [String: Any]) -> AOCandidate? {
         guard let model = row["model"] as? String,
               let name = shortModelName(model) else { return nil }
@@ -1666,7 +2091,9 @@ enum AOSnapshotParser {
                 label: text(fields["label"]),
                 rho: finiteNumber(fields["rho"]),
                 mult: finiteNumber(fields["mult"]),
-                burstMult: finiteNumber(fields["burst_mult"])
+                burstMult: finiteNumber(fields["burst_mult"]),
+                surge24h: ParserUtil.boolean(fields["surge_24h"]) == true && surgeEtaSec(fields) != nil,
+                surgeEtaSec: surgeEtaSec(fields)
             )
         }
         var candidate = AOCandidate(
@@ -1692,7 +2119,7 @@ enum AOSnapshotParser {
         return candidate
     }
 
-    private static func text(_ value: Any?) -> String? {
+    fileprivate static func text(_ value: Any?) -> String? {
         guard let text = (value as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
               !text.isEmpty else { return nil }
         return text

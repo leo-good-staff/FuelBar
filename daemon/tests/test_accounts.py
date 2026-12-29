@@ -198,8 +198,31 @@ def _write_agy_multi_stub(path: Path, state_file: Path) -> Path:
         STATE = json.loads(Path({str(state_file)!r}).read_text(encoding="utf-8"))
         args = sys.argv[1:]
         gemini_dir = next((a.split("=", 1)[1] for a in args if a.startswith("--gemini_dir=")), "")
-        profile_dir = gemini_dir or STATE.get("default_dir", "")
+        force_file = os.environ.get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
+        profile_dir = gemini_dir if gemini_dir and force_file == "true" else STATE.get("default_dir", "")
         profile = STATE.get("profiles", {{}}).get(profile_dir, STATE.get("canary", {{"returncode": 1}}))
+        runtime = {{}}
+        if STATE.get("mcp_spawned"):
+            root = Path(gemini_dir) if gemini_dir else Path.home() / ".gemini"
+            cfg = root / "config"
+            configs = {{p.name: p.read_text() for p in cfg.glob("*")}}
+            cwd = Path.cwd()
+            shared = cwd == Path("/tmp").resolve()
+            if (shared or json.loads(configs.get("config.json", "{{}}")).get("plugins")
+                    or json.loads(configs.get("mcp_config.json", "{{}}")).get("mcpServers")):
+                Path(STATE["mcp_spawned"]).touch()
+            paths = list(root.rglob("*"))
+            def is_copy(p):
+                source = Path(STATE["default_dir"]) / p.relative_to(root)
+                return not p.samefile(source) and p.read_bytes() == source.read_bytes()
+
+            runtime = {{
+                "home": os.environ.get("HOME"), "gemini_cli_home": os.environ.get("GEMINI_CLI_HOME"),
+                "cwd_mode": stat.S_IMODE(cwd.stat().st_mode), "empty": not shared and not any(cwd.iterdir()),
+                "root_mode": stat.S_IMODE(root.parent.stat().st_mode), "configs": configs,
+                "permissions": {{str(p.relative_to(root)): stat.S_IMODE(p.lstat().st_mode) for p in [root, *paths]}},
+                "copies_match": all(is_copy(p) for p in paths if p.is_file() and p.parent != cfg),
+            }}
         browser = {{}}
         if STATE.get("try_open"):
             first = Path(os.environ["PATH"].split(os.pathsep)[0])
@@ -207,7 +230,7 @@ def _write_agy_multi_stub(path: Path, state_file: Path) -> Path:
                 "modes": [stat.S_IMODE(p.stat().st_mode) for p in (first, first / "open", first / "xdg-open")]}}
         with open(STATE["args_log"], "a", encoding="utf-8") as fh:
             fh.write(json.dumps({{**browser, "pid": os.getpid(), "args": args, "gemini_dir": gemini_dir,
-                "force_file": os.environ.get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE"),
+                "force_file": force_file, "cwd": os.getcwd(), **runtime,
                 "gemini_home": os.environ.get("GEMINI_HOME")}}) + "\\n")
         if STATE.get("legacy") and "usage" in args:
             sys.stderr.write("unknown subcommand: usage\\n")
@@ -1477,6 +1500,84 @@ def test_agy_browser_request_stops_probe_and_reaps_group(agy_env, verified_agy, 
         pytest.fail("quota probe left its process group alive")
 
 
+def _default_agy_calls(calls, default_dir):
+    default = [c for c in calls if c["force_file"] is None]
+    assert default
+    for call in default:
+        staged = Path(call["gemini_dir"])
+        assert call["gemini_dir"] and staged != default_dir
+        assert call["args"][0] == f"--gemini_dir={staged}"
+        assert not staged.exists() and not Path(call["cwd"]).exists()
+    return default
+
+
+@pytest.mark.parametrize("source", ["file", "keychain", "linked_file", "linked_parent", "linked_root"])
+def test_agy_default_probes_isolate_global_plugins_mcp_and_stage_tokens(agy_env, capsys, source):
+    home = agy_env["home"]
+    default = home / ".gemini"
+    if source == "linked_root":
+        default.symlink_to(agy_env["dir_a"], target_is_directory=True)
+    cfg = default / "config"
+    cfg.mkdir(parents=True)
+    (cfg / "config.json").write_text('{"plugins":{"engram":{"enabled":true}}}')
+    (cfg / "mcp_config.json").write_text('{"mcpServers":{"ssh_bypass":{"command":"ssh"}}}')
+    (default / "skills").mkdir()
+    (default / "plugins").mkdir()
+    expected = {".": 0o700, "config": 0o700, "config/.migrated": 0o600,
+                "config/config.json": 0o600, "config/mcp_config.json": 0o600}
+    acp = default / "antigravity-acp"
+    if source == "file":
+        token = _write_agy_token(default, agy_env["email_a"], "subject-alpha")
+        cli = default / "antigravity-cli"
+        cli.mkdir()
+        (cli / "installation_id").write_bytes(b"device")
+        (cli / "jetski_state.pbtxt").write_bytes(b"x" * 262_144)
+        (cli / "antigravity-oauth-token").touch()
+        (acp / "antigravity-oauth-token").write_bytes(b"x" * 262_145)
+        expected.update({"antigravity-acp": 0o700, str(token.relative_to(default)): 0o600,
+                         "antigravity-cli": 0o700, "antigravity-cli/installation_id": 0o600,
+                         "antigravity-cli/jetski_state.pbtxt": 0o600})
+    elif source == "linked_file":
+        acp.mkdir()
+        (acp / agy_env["token_a"].name).symlink_to(agy_env["token_a"])
+    elif source == "linked_parent":
+        acp.symlink_to(agy_env["token_a"].parent, target_is_directory=True)
+
+    def source_mtimes():
+        return {p: p.lstat().st_mtime_ns for p in (default, default.resolve(), *default.rglob("*"))}
+
+    marker = home / "mcp_spawned"
+    state = agy_env["state"]
+    state.update(default_dir=str(default.resolve()), mcp_spawned=str(marker))
+    state["profiles"][state["default_dir"]] = state["profiles"][str(agy_env["dir_a"].resolve())]
+    agy_env["save_state"]()
+    before = source_mtimes()
+    results = AntigravityProvider().fetch(home, 5.0)
+    assert [r.gauges[0].remaining_pct for r in results] == [80.0, 40.0]
+    added = _cli(capsys, "accounts", "add", "--provider", "antigravity", "--gemini-dir", str(default))
+    refreshed = _cli(capsys, "refresh-now", "--provider", "antigravity")
+    gemini = next(c for c in refreshed["channels"] if c["id"] == "agy-gemini")
+    reading, = gemini["accounts"]
+    assert reading["account_key"] == added["accounts"][0]["account_key"]
+    assert reading["identity_verified"] and _pct(reading) == 60.0
+    assert not marker.exists()
+    assert source_mtimes() == before
+    calls = [json.loads(line) for line in agy_env["args_log"].read_text().splitlines()]
+    for call in calls:  # Also check the isolated canary's working directory.
+        assert call["cwd_mode"] == 0o700 and call["empty"]
+        assert not Path(call["cwd"]).exists()
+    defaults = _default_agy_calls(calls, default.resolve())
+    assert len(defaults) == len({c["gemini_dir"] for c in defaults}) == 3
+    assert ["--log-file" in c["args"] for c in defaults] == [False, True, True]
+    for call in defaults:
+        staged = Path(call["gemini_dir"])
+        assert call["home"] == str(home)
+        assert call["gemini_home"] == call["gemini_cli_home"] == str(staged)
+        assert call["root_mode"] == 0o700 and not staged.parent.exists()
+        assert call["configs"] == {".migrated": "", "config.json": "{}\n", "mcp_config.json": "{}\n"}
+        assert call["permissions"] == expected and call["copies_match"]
+
+
 @pytest.mark.parametrize("legacy", [False, True])
 def test_agy_quota_probes_never_open_browser(agy_env, tmp_path, monkeypatch, capsys, legacy):
     opened = tmp_path / "opened"
@@ -1512,9 +1613,11 @@ def test_agy_quota_probes_never_open_browser(agy_env, tmp_path, monkeypatch, cap
         assert call["modes"] == [0o700, 0o755, 0o755]
         assert not Path(call["first"]).exists()
     usage = ["usage", "--output-format", "json"]
-    anonymous_args = [c["args"] for c in calls if not c["gemini_dir"]]
+    anonymous = _default_agy_calls(calls, Path(target))
+    anonymous_args = [c["args"][1:] for c in anonymous]
     assert anonymous_args == ([usage, ["-p", "/usage", "--output-format", "json"]] if legacy else [usage])
-    isolated = [c for c in calls if c["gemini_dir"]]
+    assert len({(c["gemini_dir"], c["cwd"]) for c in anonymous}) == 1
+    isolated = [c for c in calls if c["force_file"] == "true"]
     for is_target in (False, True):
         probes = [c for c in isolated if (c["gemini_dir"] == target) == is_target]
         commands = []
@@ -1686,8 +1789,7 @@ def test_agy_keychain_only_default_add_refresh_and_first_add_auto_registration(a
     assert reading["identity_verified"] is True and _pct(reading) == 50.0
     assert reading["claim_digest"].startswith("v1:")
     invocations = [json.loads(line) for line in agy_env["args_log"].read_text().splitlines()]
-    default_calls = [i for i in invocations if not i["gemini_dir"]]
-    assert default_calls and all(i["force_file"] is None for i in default_calls)
+    _default_agy_calls(invocations, default_dir)
 
     _cli(capsys, "accounts", "remove", "--provider", "antigravity", "--account", key)
     auto = _cli(capsys, "accounts", "add", "--provider", "antigravity",
@@ -1714,9 +1816,7 @@ def test_agy_first_add_registers_distinct_default_and_rejects_ao_symlink(agy_env
     assert members[0]["locator"] == {"kind": "gemini_default"}
     assert members[1]["locator"] == {"kind": "gemini_dir", "path": str(agy_env["dir_a"].resolve())}
     invocations = [json.loads(line) for line in agy_env["args_log"].read_text().splitlines()]
-    default_calls = [i for i in invocations if not i["gemini_dir"]]
-    assert default_calls and all(i["force_file"] is None for i in default_calls)
-    assert all(not any(a.startswith("--gemini_dir=") for a in i["args"]) for i in default_calls)
+    _default_agy_calls(invocations, default_dir)
 
     ao_target = agy_env["home"] / ".ao" / "private-gemini"
     ao_target.mkdir(parents=True)
@@ -1788,7 +1888,9 @@ def test_agy_anonymous_dual_buckets_and_no_history_carry(tmp_path: Path, monkeyp
 
     # Verify CLI never passed --app-data-dir or --profile
     invocations = [json.loads(line) for line in args_log.read_text().splitlines()]
-    assert invocations == [["usage", "--output-format", "json"]]
+    (args,) = invocations
+    assert args[0].startswith("--gemini_dir=") and not Path(args[0].split("=", 1)[1]).exists()
+    assert args[1:] == ["usage", "--output-format", "json"]
 
     # Legacy files left intact
     assert sel_gem.read_bytes() == gem_bytes
@@ -3361,3 +3463,96 @@ def test_codex_pre_read_auth_vs_transport_token_phrases(
         assert stats["codex"].startswith("codex=timeout(") and "retry=1" in stats["codex"]
     else:
         assert not stats["codex"].startswith("codex=timeout(")
+
+
+@pytest.mark.parametrize("case", ["legacy", "offline", "canary", "account"])
+def test_proxy_blocks_entire_account_batch_and_keeps_revocations(case, request, monkeypatch, capsys):
+    from ai_quota_daemon import proxy_guard as guard
+
+    env, home, plugin, (key_a, key_b), _ = _setup_verified_two_accounts("codex", request, capsys)
+    before = load_snapshot(home)
+    original = next(ch for ch in before.channels if ch.id == "codex")
+    assert len(original.accounts) == 2
+    update_daemon_config(home, proxy={"codex": {"enabled": True, "port": 7892}})
+    calls, probes = [], []
+    monkeypatch.setattr(guard, "probe", lambda port: probes.append(port) or case != "offline")
+
+    def canary(timeout, home=None, *, proxy_route=None):
+        calls.append(proxy_route)
+        if case == "canary":
+            raise guard.ProxyBlockedError()
+        return False, "isolation_unverified"
+
+    def fetch(member, home, timeout, *, proxy_route=None):
+        calls.append(proxy_route)
+        if case == "account" and member["account_key"] == key_b:
+            raise guard.ProxyBlockedError()
+        return {"consistent_identity": False, "error_code": "timeout"}
+
+    adapter = plugin.account_adapter
+    monkeypatch.setattr(adapter, "check_isolation_canary", canary)
+    monkeypatch.setattr(adapter, "fetch_account", (lambda *a, **kw: calls.append(kw)) if case == "legacy" else fetch)
+    after = run_refresh(home, plugins=[plugin], lock_checker=lambda: False)
+    assert next(ch for ch in after.channels if ch.id == "codex") == original
+    assert probes == ([] if case == "legacy" else [7892])
+    if case in ("legacy", "offline"):
+        assert calls == []
+    else:
+        assert calls and all(r == guard.ProxyRoute(True, 7892) for r in calls)
+    _cli(capsys, "accounts", "remove", "--provider", "codex", "--account", key_a)
+    save_snapshot(before, env["home"])  # Replay a late snapshot after local removal.
+    monkeypatch.setattr(guard, "probe", lambda port: False)
+    row = _cli(capsys, "refresh-now", "--provider", "codex")["channels"][0]
+    assert [acc["account_key"] for acc in row["accounts"]] == [key_b]
+
+
+def test_proxy_blocks_unadapted_or_offline_add(codex_env, monkeypatch, capsys):
+    from ai_quota_daemon import proxy_guard as guard
+
+    calls = []
+    adapter = CodexProvider().account_adapter
+    update_daemon_config(codex_env["home"], proxy={"codex": {"enabled": True}})
+    for reachable in (True, False):
+        monkeypatch.setattr(guard, "probe", lambda port: reachable)
+        def opted(*args, proxy_route=None):
+            calls.append(proxy_route)
+            return [], "isolation_unverified", False, ""
+        monkeypatch.setattr(adapter, "prepare_add", (lambda *a, **kw: opted(*a, **kw)) if reachable else opted)
+        out = _cli(capsys, "accounts", "add", "--provider", "codex",
+                   "--codex-home", str(codex_env["dir_a"]), code=2)
+        assert out["accounts_error"] == "source_unavailable"
+    assert not calls and not codex_env["env_log"].exists()
+
+
+@pytest.mark.parametrize("provider", ["codex", "antigravity"])
+def test_guarded_registration_and_account_refresh_share_cli_route(provider, request, monkeypatch, capsys):
+    from ai_quota_daemon import proxy_guard as guard
+
+    env = request.getfixturevalue("codex_env" if provider == "codex" else "agy_env")
+    home = env["home"]
+    update_daemon_config(home, proxy={provider: {"enabled": True, "port": 7893}})
+    popen = subprocess.Popen
+    launches = []
+
+    def record(cmd, **kwargs):
+        if Path(cmd[0]).name in ("agy", "codex"):
+            launches.append(kwargs["env"])
+        return popen(cmd, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", record)
+    monkeypatch.setattr(guard, "probe", lambda p: p == 7893)
+    (_register_ab if provider == "codex" else _register_agy_ab)(env, capsys)
+    assert len(launches) >= 4
+    count = len(launches)
+    _cli(capsys, "refresh-now", "--provider", provider)
+    assert len(launches) == count + 3
+    for child in launches:
+        for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"):
+            assert child[key] == child[key.lower()] == "http://127.0.0.1:7893"
+        assert child["NO_PROXY"] == child["no_proxy"] == "127.0.0.1,localhost,::1"
+    probes = []
+    monkeypatch.setattr(guard, "probe", lambda p: probes.append(p) or len(probes) == 1)
+    before = load_snapshot(home)
+    _cli(capsys, "refresh-now", "--provider", provider)
+    assert len(launches) == count + 3
+    assert load_snapshot(home).channels == before.channels

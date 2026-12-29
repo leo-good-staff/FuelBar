@@ -52,7 +52,7 @@ import ao_account_links as accounts
 from ao_widget_snapshot import daemon_bucket_quotas, registry_members
 from ao_widget_snapshot import (
     NATIVE_SNAPSHOT_TIMEOUT_SEC, daemon_managed, daemon_quotas, daemon_snapshot_path as _daemon_snapshot_v2_path,
-    read_widget_snapshot, to_epoch_sec as _to_epoch_sec,
+    parse_radar_iso, read_reset_radar, read_widget_snapshot, reset_radar_path, to_epoch_sec as _to_epoch_sec,
 )
 
 SCRIPT_REAL = pathlib.Path(os.path.realpath(__file__))
@@ -90,6 +90,10 @@ KIMI_SESSION_SETTINGS = {"mode": "chat", "approvalMode": "default"}
 KIMI_PERMISSION_MODE = "auto"
 KIMI_CHAT_START_TIMEOUT = 90
 CODEX_CHAT_START_TIMEOUT = 90
+AGY_READY_TIMEOUT_SEC = 15.0
+AGY_READY_POLL_SEC = 0.4
+AGY_TURN0_CHECK_DELAYS = (0.35, 0.85)
+AGY_TURN0_RETRY_CHECK_SEC = 0.6
 WATCHDOG_DEFAULT_COLD_START_MIN = 5.0
 WATCHDOG_DEFAULT_STALL_MIN = 20.0
 WATCHDOG_DEFAULT_IDLE_GRACE_SEC = 60.0
@@ -840,6 +844,119 @@ def prepare_codex_fast(session_id, effort, verify):
     return {"fastMode": True}
 
 
+def _agy_options_by_id(config):
+    if not isinstance(config, dict) or not isinstance(config.get("options"), list):
+        return None
+    return {o.get("id"): o for o in config["options"] if isinstance(o, dict)}
+
+
+def _agy_ready_options(path, verify):
+    deadline = time.monotonic() + AGY_READY_TIMEOUT_SEC
+    stopped = False
+    while time.monotonic() < deadline:
+        if verify is not None:
+            verify()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            config = request_ao_json("GET", f"{path}/config-options", timeout=remaining)
+        except urllib.error.HTTPError as exc:
+            if exc.code not in (409, 503):
+                raise
+            if verify is not None:
+                controller = request_ao_json("GET", path, timeout=3).get("controller")
+                lazy = exc.code == 409 and controller in (None, "", "stopped")
+                if stopped and lazy:
+                    # A lazy controller needs the first message to start.
+                    break
+                stopped = lazy
+        except TimeoutError:
+            break
+        else:
+            options = _agy_options_by_id(config)
+            if options is None:
+                return None
+            stopped = False
+            if options.get("model", {}).get("choices"):
+                return options
+        remaining = deadline - time.monotonic()
+        if remaining > 0:
+            time.sleep(min(AGY_READY_POLL_SEC, remaining))
+    return {}
+
+
+def prepare_agy_ready(sid, model, verify, *, retry=False):
+    """Return aligned options, {} for deferred alignment, or None without a config API."""
+    path = f"sessions/{urllib.parse.quote(sid, safe='')}/conversation"
+    options = _agy_ready_options(path, None if retry else verify)
+    if retry:
+        # The failed first turn is already present. Check ownership just before writing.
+        verify()
+    if not options:
+        return options
+
+    def choices(key):
+        return {c.get("value") for c in options.get(key, {}).get("choices") or [] if isinstance(c, dict)}
+
+    models = choices("model")
+    if model in models:
+        targets = {"model": model}
+    else:
+        base, sep, level = model.rpartition("-")
+        if not sep or base not in models or level not in choices("thought_level"):
+            return {}
+        targets = {"model": base, "thought_level": level}
+    for key, value in targets.items():
+        if options[key].get("currentValue") != value:
+            updated = request_ao_json("PATCH", f"{path}/config-options/{key}", {"value": value})
+            # Changing the model can reset the thought level.
+            options.update(_agy_options_by_id(updated) or {})
+    return targets
+
+
+def is_agy_executor_construct_error(
+    conv: dict[str, Any] | None, turn_id: str | None = None
+) -> str | None:
+    if not isinstance(conv, dict):
+        return None
+    for msg in reversed(conv.get("messages") or []):
+        if not isinstance(msg, dict) or msg.get("role") != "assistant":
+            continue
+        if turn_id and msg.get("turnId"):
+            if str(msg["turnId"]) != turn_id:
+                continue
+        elif turn_id and len(conv.get("turns") or []) > 1:
+            return None
+        text = str(msg.get("text") or "").strip()
+        if (len(text) <= 400 and len(text.splitlines()) == 1
+                and text.lower().startswith(("⚠ failed to construct executor:", "failed to construct executor:"))):
+            return text
+        return None
+    return None
+
+
+def _agy_failed_start(path, delays):
+    """Return the failing turn ID (empty if untagged), or None on a normal start."""
+    for delay in delays:
+        if delay:
+            time.sleep(delay)
+        conv = request_ao_json("GET", path, timeout=3)
+        turns = conv.get("turns") or []
+        if not turns and conv.get("messages") == []:
+            break
+        turn_id = str(turns[-1].get("id") or "") if turns else ""
+        if not turn_id and len(turns) > 1:
+            break
+        if is_agy_executor_construct_error(conv, turn_id or None):
+            return turn_id
+        if (conv.get("inFlight") or conv.get("activeTurn")
+                or any(m.get("role") == "assistant" and m.get("text")
+                       for m in conv.get("messages") or [] if isinstance(m, dict))):
+            break
+    return None
+
+
 def conversation_empty(path):
     state = request_ao_json("GET", path, timeout=3)
     return (isinstance(state, dict) and state.get("messages") == [] and not state.get("inFlight")
@@ -1031,6 +1148,7 @@ def _extract_workbuddy_from_v2_snapshot(
         "cycle_reset_at": row["cycle_reset_at"],
         "reset_local": _format_reset_local(row["reset_at"]),
         "observed_at": row["fetched_at"],
+        **({"surge_windows": dict(row["surge_windows"])} if "surge_windows" in row else {}),
     }
 
 
@@ -2727,7 +2845,7 @@ def _read_current(*, non_native=False) -> tuple[dict[str, str | None], str | Non
     return cur, cur_exec, sig
 
 
-def _daemon_view(provider: str, row: dict[str, Any], now: float) -> dict[str, Any]:
+def _daemon_view(provider: str, row: dict[str, Any], now: float, *, include_surge_windows: bool = True) -> dict[str, Any]:
     # A daemon reading has no account fingerprint. Never attach one or persist it.
     return {
         "provider": provider, "source": "daemon_snapshot", "effective_source": "probe",
@@ -2735,6 +2853,7 @@ def _daemon_view(provider: str, row: dict[str, Any], now: float) -> dict[str, An
         "cycle_period": row["cycle_period"], "cycle_remaining_pct": row["cycle_remaining_pct"],
         "cycle_reset_at": row["cycle_reset_at"],
         **{key: row.get(key) for key in WINDOW_FIELDS},
+        **({"surge_windows": dict(row["surge_windows"])} if include_surge_windows and "surge_windows" in row else {}),
         "status": "ok", "status_class": "ok", "routing_effect": "normal", "quota_state": "measured",
         "display_pct": row["remaining_pct"], "reset_local": _format_reset_local(row["reset_at"]),
         "observed_age_s": round(now - row["fetched_at"], 3), "identity_state": "unverified",
@@ -2746,7 +2865,7 @@ def _daemon_view(provider: str, row: dict[str, Any], now: float) -> dict[str, An
 
 def load_quotas(*, force_refresh: bool = False, refresh_fast: bool = True, refresh_agy: bool = False,
                 providers: list[str] | None = None, cache_only: bool = False,
-                non_native: bool = False) -> dict[str, dict[str, Any]]:
+                non_native: bool = False, include_surge_windows: bool = False) -> dict[str, dict[str, Any]]:
     def routing_record(cache, prov):
         rec = cache["providers"].get(prov)
         if prov != "kimi-code" or not rec or rec.get("source") != "api.kimi.com/coding/v1/usages":
@@ -2818,9 +2937,20 @@ def load_quotas(*, force_refresh: bool = False, refresh_fast: bool = True, refre
                              and not last_ok.get("kimi_month_total_observed"))
         if (not unconfirmed_reset and view["quota_state"] in ("measured", "stale")
                 and last_ok.get("observed_at", 0) >= row["fetched_at"]):
+            if (include_surge_windows and prov == "codebuddy"
+                    and view.get("source") in ("widget_snapshot", "codexbar_snapshot")
+                    and last_ok.get("observed_at") == row["fetched_at"]
+                    and last_ok.get("remaining_pct") == row["remaining_pct"]
+                    and last_ok.get("cycle_reset_at") == row["cycle_reset_at"]
+                    and "surge_windows" in row):
+                views[prov] = {
+                    **view,
+                    "surge_windows": dict(row["surge_windows"]),
+                    "_surge_v2_verified": True,
+                }
             continue
         if 0 <= now - row["fetched_at"] <= 1800:
-            views[prov] = _daemon_view(prov, row, now)
+            views[prov] = _daemon_view(prov, row, now, include_surge_windows=include_surge_windows)
     return views
 
 
@@ -2921,7 +3051,13 @@ def codebuddy_jobs():
 def _fetch_active_ao_counts(timeout: float = 1.5) -> dict[str, int]:
     counts = {}
     for _, job in codebuddy_jobs():
-        key = job.get("candidate_key") or job.get("model")
+        cand_key = job.get("candidate_key")
+        run_model = job.get("model")
+        if isinstance(cand_key, str) and isinstance(run_model, str) and run_model and "|" not in run_model:
+            parts = cand_key.split("|")
+            key = f"{parts[0]}|{run_model}|{parts[2]}" if len(parts) == 3 else cand_key
+        else:
+            key = cand_key or run_model
         if job.get("state") == "running" and isinstance(key, str) and pid_alive(job.get("pid")):
             counts[key] = counts.get(key, 0) + 1
     deadline = time.monotonic() + timeout
@@ -2962,6 +3098,8 @@ def _fetch_active_ao_counts(timeout: float = 1.5) -> dict[str, int]:
 RHO_MIN = 0.25
 BURST_SOFT_PCT = 20.0
 TL_FLOOR = 0.02
+MONTHLY_WEEKLY_BUDGET_PCT = 25.0
+MONTHLY_SHORT_BUDGET_PCT = 8.0
 BOOST_HIGH_RHO = 1.25
 BOOST_URGENT_RHO = 1.6
 BOOST_URGENT_HOURS = 48.0
@@ -3121,31 +3259,65 @@ def _pacing_window(rec, period, ts):
     return rem, seconds, min(1.0, seconds / duration)
 
 
-def monthly_weekly_equiv_pct(rec, now):
-    """纯月包滚动周预算剩余百分比。有原生周窗或无有效月窗时不折算。"""
-    if not isinstance(rec, dict) or _pacing_window(rec, "weekly", now):
+def monthly_subhorizon_equiv_pct(rec, now, horizon_pct):
+    """纯月包指定子窗口预算剩余百分比。有原生周窗或无有效月窗时不折算。"""
+    if (
+        not isinstance(rec, dict)
+        or not (
+            isinstance(horizon_pct, (int, float))
+            and not isinstance(horizon_pct, bool)
+            and 0.0 < float(horizon_pct) <= 100.0
+        )
+        or _pacing_window(rec, "weekly", now)
+    ):
         return None
     monthly = _pacing_window(rec, "monthly", now)
     if not monthly:
         return None
     rem, _, left = monthly
-    time_rem_pct = left * 100.0
-    floor_pct = max(0.0, time_rem_pct - 25.0)
-    span_pct = max(1e-6, min(25.0, time_rem_pct))
+    t_pct = left * 100.0
+    h = float(horizon_pct)
+    floor_pct = max(0.0, t_pct - h)
+    span_pct = max(1e-6, min(h, t_pct))
     return max(0.0, min(100.0, (float(rem) - floor_pct) / span_pct * 100.0))
 
 
-def _weekly_budget_skip(rec, now, config, provider, use_pacing):
+def monthly_weekly_equiv_pct(rec, now):
+    """纯月包滚动周预算剩余百分比。有原生周窗或无有效月窗时不折算。"""
+    return monthly_subhorizon_equiv_pct(rec, now, MONTHLY_WEEKLY_BUDGET_PCT)
+
+
+def monthly_short_equiv_pct(rec, now):
+    """纯月包滚动短周期预算剩余百分比。有原生周窗或无有效月窗时不折算。"""
+    return monthly_subhorizon_equiv_pct(rec, now, MONTHLY_SHORT_BUDGET_PCT)
+
+
+def _monthly_subhorizon_rho(rem, left, horizon_pct):
+    t_pct = left * 100.0
+    h = float(horizon_pct)
+    floor_pct = max(0.0, t_pct - h)
+    denom_pct = max(min(h, t_pct), TL_FLOOR * 100.0)
+    return max(0.0, min(3.0, (float(rem) - floor_pct) / denom_pct))
+
+
+def _monthly_budget_guard_detail(rec, now, config, provider, use_pacing) -> tuple[str | None, str | None]:
     if not use_pacing or not config["enabled"] or provider in config["deficit_guard_disabled_providers"]:
-        return None
-    pct = monthly_weekly_equiv_pct(rec, now)
-    if pct is None:
-        return None
-    if pct <= 0.0:
-        return "exhausted"
-    if pct <= QUOTA_LOW_THRESHOLD_PCT:
-        return "low_quota"
-    return None
+        return (None, None)
+    wk_pct = monthly_weekly_equiv_pct(rec, now)
+    if wk_pct is None:
+        return (None, None)
+    if wk_pct <= 0.0:
+        return ("exhausted", "week_exhausted")
+    if wk_pct <= QUOTA_LOW_THRESHOLD_PCT:
+        return ("low_quota", "week_low")
+    sh_pct = monthly_short_equiv_pct(rec, now)
+    if sh_pct is not None and round(sh_pct, 9) <= QUOTA_LOW_THRESHOLD_PCT:
+        return ("low_quota", "short_low")
+    return (None, None)
+
+
+def _weekly_budget_skip(rec, now, config, provider, use_pacing):
+    return _monthly_budget_guard_detail(rec, now, config, provider, use_pacing)[0]
 
 
 def _weekly_budget_low(rec, now, config, provider, use_pacing):
@@ -3171,13 +3343,28 @@ def _runway_pacing(rec, now, config, provider, *, use_pacing=True):
         burst = None
 
     windows = []
-    for period in ("weekly", "monthly"):
-        window = _pacing_window(rec, period, ts)
-        if not window:
-            continue
-        rem, seconds, left = window
+    wk_win = _pacing_window(rec, "weekly", ts)
+    mo_win = _pacing_window(rec, "monthly", ts)
+    if wk_win:
+        rem, seconds, left = wk_win
         rho = min(3.0, (rem / 100.0) / max(left, TL_FLOOR))
         windows.append((rho, rem, seconds, left))
+    if mo_win:
+        rem, seconds, left = mo_win
+        rho_mo = min(3.0, (rem / 100.0) / max(left, TL_FLOOR))
+        if wk_win is None:
+            t_pct = left * 100.0
+            if float(rem) >= t_pct or t_pct <= MONTHLY_SHORT_BUDGET_PCT:
+                rho_eff = rho_mo
+            else:
+                rho_eff = min(
+                    rho_mo,
+                    _monthly_subhorizon_rho(rem, left, MONTHLY_WEEKLY_BUDGET_PCT),
+                    _monthly_subhorizon_rho(rem, left, MONTHLY_SHORT_BUDGET_PCT),
+                )
+        else:
+            rho_eff = rho_mo
+        windows.append((rho_eff, rem, seconds, left))
     if not windows:
         return result
 
@@ -3199,8 +3386,11 @@ def _runway_pacing(rec, now, config, provider, *, use_pacing=True):
     result.update(rho=rho, mult=mult, long_rem_pct=rem, days_left=round(seconds / 86400, 2),
                   surplus_pct=round(rem - left * 100, 1), state=state, boost_tier=tier,
                   label=f"ρ={rho:.2f} {label}")
-    if _weekly_budget_low(rec, ts, config, provider or rec.get("provider"), use_pacing):
+    _, guard_kind = _monthly_budget_guard_detail(rec, ts, config, provider or rec.get("provider"), use_pacing)
+    if guard_kind in ("week_exhausted", "week_low"):
         result["label"] += "·周额耗尽"
+    elif guard_kind == "short_low":
+        result["label"] += "·短窗透支"
     return result
 
 
@@ -3212,6 +3402,8 @@ def _public_pacing(pacing):
 def _boost_preview_tag(prov: str, entry: dict[str, Any], boost_meta: dict[str, Any] | None) -> str | None:
     if not boost_meta:
         return None
+    if boost_meta.get("surge_24h"):
+        return _surge_boost_preview_tag(prov, entry, boost_meta)
     target = boost_meta["to"]
     model = target.get("model")
     effort = target.get("effort")
@@ -3220,6 +3412,373 @@ def _boost_preview_tag(prov: str, entry: dict[str, Any], boost_meta: dict[str, A
             return f"{model.rsplit('/', 1)[-1].removesuffix('-pro')}/{effort}"
         return model.rsplit("-", 1)[-1] if prov in ("codex", "agy-gemini") else model
     return effort
+
+
+_RADAR_UNSET = object()
+_SURGE_WINDOW_SEC = 86400.0
+_SUFFIX_EFFORT_RANK = {"xhigh": 4, "high": 3, "medium": 2, "low": 1}
+
+
+def _surge_boost_preview_tag(prov: str, entry: dict[str, Any], boost_meta: dict[str, Any]) -> str:
+    if boost_meta.get("already_max"):
+        return "MAX"
+    target = boost_meta["to"]
+    model = target.get("model")
+    effort = target.get("effort")
+    fast = bool(target.get("fast", False))
+    eff_part = f"{effort}+fast" if (effort and fast) else (effort or ("fast" if fast else ""))
+    if model and model != entry.get("model"):
+        if prov == "codex":
+            short = model.rsplit("-", 1)[-1]
+            return (f"{short}/{eff_part}" if eff_part else short)[:24]
+        if prov == "agy-gemini":
+            parts = model.rsplit("/", 1)[-1].split("-")
+            short = "-".join(parts[-2:]) if len(parts) >= 2 else model
+            return short[:24]
+        if prov == "agy-claude":
+            short = model.rsplit("/", 1)[-1].removeprefix("claude-")
+            return short[:24]
+        if prov == "kimi-code":
+            short = model.rsplit("/", 1)[-1].removesuffix("-pro")
+            return (f"{short}/{eff_part}" if eff_part else short)[:24]
+        if prov == "minimax":
+            short = model.rsplit("/", 1)[-1].removeprefix("minimax-")
+            return (f"{short}/{eff_part}" if eff_part else short)[:24]
+        return model[:24]
+    return (eff_part or "MAX")[:24]
+
+
+def _target_cooled(cooldowns: dict[str, Any] | None, channel: str, model: str, acct: str) -> bool:
+    if not cooldowns:
+        return False
+    probe = {
+        "channel": channel,
+        "model": model,
+        "resolved_account": acct,
+        "candidate_key": f"{channel}|{model}|{acct}",
+    }
+    return bool(routing.lookup(cooldowns, probe) or cooldowns.get(model))
+
+
+def _bucket_reset_surge(
+    entry: dict[str, Any],
+    view: dict[str, Any] | None,
+    provider: str,
+    quotas: dict[str, dict[str, Any]] | None,
+    radar: dict[str, Any] | None,
+    config: dict[str, Any] | None,
+    ts_now: float,
+    *,
+    use_pacing: bool,
+    cooldown: bool = False,
+    cooldowns: dict[str, dict[str, Any]] | None = None,
+    relaxed: bool = False,
+) -> tuple[bool, int | None]:
+    """Pre-relaxation unified reset surge gate shared by local cycles and official notices."""
+    if relaxed or cooldown or not use_pacing or not config or not config.get("enabled"):
+        return False, None
+    acct = entry.get("resolved_account") or "default"
+    if _target_cooled(cooldowns, str(entry.get("channel") or ""), str(entry.get("model") or ""), acct):
+        return False, None
+    if not isinstance(radar, dict) or not isinstance(view, dict):
+        return False, None
+    if type(radar.get("schema_version")) is not int or radar["schema_version"] != 1:
+        return False, None
+    gen_ts = parse_radar_iso(radar.get("generated_at"))
+    exp_ts = parse_radar_iso(radar.get("expires_at"))
+    if gen_ts is None or exp_ts is None or not (gen_ts <= ts_now < exp_ts <= gen_ts + 7200.0):
+        return False, None
+    if view.get("routing_effect") != "normal":
+        return False, None
+    if view.get("quota_state") not in ("measured", "override"):
+        return False, None
+
+    managed_set = getattr(quotas, "managed", set()) if quotas is not None else set()
+    is_managed_bucket = (
+        acct != "default"
+        or provider in managed_set
+        or "paired" in view
+        or any(k.startswith(f"{provider}::") for k in (quotas or ()))
+    )
+    if is_managed_bucket:
+        q_key = view.get("quota_account_key")
+        iv = view.get("identity_version")
+        if view.get("paired") is True and isinstance(q_key, str) and q_key.strip() and isinstance(iv, str) and iv.strip():
+            qkey = q_key.strip()
+        elif view.get("unpaired_default") is True and view.get("paired") is False and q_key is None:
+            qkey = "default"
+        else:
+            return False, None
+    else:
+        id_ok = (
+            view.get("identity_state") == "bound"
+            or (view.get("source") == "daemon_snapshot" and view.get("identity_state") != "mismatch")
+            or (
+                provider == "codebuddy"
+                and view.get("fp_match") is not False
+                and view.get("identity_state") != "mismatch"
+                and "surge_windows" in view
+                and (
+                    view.get("source") == "widget_snapshot"
+                    or (view.get("source") == "codexbar_snapshot" and view.get("_surge_v2_verified") is True)
+                )
+            )
+        )
+        if not id_ok:
+            return False, None
+        qkey = "default"
+
+    sw = view["surge_windows"] if "surge_windows" in view else view
+    if not isinstance(sw, dict):
+        return False, None
+    rem = view.get("remaining_pct")
+    if type(rem) not in (int, float) or not math.isfinite(rem) or float(rem) <= QUOTA_LOW_THRESHOLD_PCT:
+        return False, None
+    burst = sw.get("burst_remaining_pct")
+    if burst is not None:
+        if type(burst) not in (int, float) or not math.isfinite(burst) or float(burst) < BURST_SOFT_PCT:
+            return False, None
+
+    live_long: dict[str, tuple[float, float, float]] = {}
+    for period in ("weekly", "monthly"):
+        win = _pacing_window(sw, period, ts_now)
+        if win and win[0] > QUOTA_LOW_THRESHOLD_PCT:
+            live_long[period] = win
+    if not live_long:
+        return False, None
+
+    eq_pct = monthly_weekly_equiv_pct(sw, ts_now)
+    if eq_pct is not None and eq_pct <= QUOTA_LOW_THRESHOLD_PCT:
+        return False, None
+
+    ao_surge = radar.get("ao_surge")
+    if not isinstance(ao_surge, dict):
+        return False, None
+    etas: list[float] = []
+    qbuckets = ao_surge.get("quota_buckets")
+    if isinstance(qbuckets, dict):
+        bentry = qbuckets.get(f"{provider}::{qkey}")
+        if isinstance(bentry, dict):
+            for period, (_, eta_p, _) in live_long.items():
+                if not (0.0 < eta_p <= _SURGE_WINDOW_SEC):
+                    continue
+                radar_ts = parse_radar_iso(bentry.get(period))
+                if radar_ts is None:
+                    continue
+                if abs((ts_now + eta_p) - radar_ts) <= 1.0:
+                    etas.append(eta_p)
+    provs = ao_surge.get("providers")
+    if isinstance(provs, dict):
+        pentry = provs.get(provider)
+        if isinstance(pentry, dict) and pentry.get("kind") == "advance_notice":
+            target_ts = parse_radar_iso(pentry.get("target_at"))
+            if target_ts is not None:
+                eta_ext = target_ts - ts_now
+                if 0.0 < eta_ext <= _SURGE_WINDOW_SEC:
+                    etas.append(eta_ext)
+    if not etas:
+        return False, None
+    return True, max(1, min(86400, math.ceil(min(etas))))
+
+
+def _latest_surge_model(events: list[dict[str, Any]] | None, rstate: dict[str, Any] | None) -> str | None:
+    if events:
+        _, latest_ev = max(enumerate(events), key=lambda pair: (pair[1].get("ts", 0), pair[0]))
+        key = latest_ev.get("surge_target_key") or routing.state_key(latest_ev)
+        if isinstance(key, str) and key:
+            return key
+    if isinstance(rstate, dict):
+        return rstate.get("last_candidate_key") or rstate.get("last_model")
+    return None
+
+
+def apply_reset_surge(
+    entry: dict[str, Any],
+    pools: dict[str, list[dict[str, Any]]],
+    cooldowns: dict[str, dict[str, Any]] | None = None,
+    *,
+    role: str | None = None,
+    orig_excl_models: set[str] | None = None,
+    orig_excl_families: set[str] | None = None,
+    active_counts: dict[str, int] | None = None,
+    events: list[dict[str, Any]] | None = None,
+    last_model: str | None = None,
+    surge_eta_sec: int | None = None,
+    allowed_models: set[str] | None = None,
+    deterministic: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Zero-hardcode data-driven 24h surge: dynamic top flagship D'Hondt + max model_capability."""
+    base = dict(entry)
+    ch = str(base.get("channel") or "")
+    prov = quota_provider_for_entry(base)
+    acct = base.get("resolved_account") or "default"
+    excl_m = orig_excl_models or set()
+    excl_f = orig_excl_families or set()
+    cds = cooldowns or {}
+
+    rebind_blocked_targets: set[tuple[str, str]] = set()
+    if role:
+        for r in pools.get(role) or ():
+            if not isinstance(r, dict) or r.get("enabled", True) is not True:
+                continue
+            if r.get("rebind_required") or (
+                str(r.get("resolved_account") or "").startswith("acc_")
+                and r.get("resolved_account") != acct
+            ):
+                rebind_blocked_targets.add((str(r.get("channel") or ""), str(r.get("model") or "")))
+
+    merged: dict[str, tuple[float, str | None]] = {}
+    for rname in POOL_ROLES:
+        for r in pools.get(rname) or ():
+            if not isinstance(r, dict):
+                continue
+            if r.get("enabled", True) is not True:
+                continue
+            if r.get("tier") != "top":
+                continue
+            if r.get("channel") != ch:
+                continue
+            if quota_provider_for_entry(r) != prov:
+                continue
+            if r.get("rebind_required"):
+                continue
+            raw_acct = r.get("account")
+            if raw_acct not in (None, "default"):
+                if r.get("resolved_account") != acct and raw_acct != acct:
+                    continue
+            model = r.get("model")
+            if not isinstance(model, str) or not model:
+                continue
+            if (ch, model) in rebind_blocked_targets:
+                is_verified_role_strict = (
+                    rname == role
+                    and not r.get("rebind_required")
+                    and (r.get("binding_mode") == "strict" or raw_acct not in (None, "default"))
+                    and (r.get("resolved_account") or raw_acct) == acct
+                    and not str(r.get("resolved_account") or raw_acct or "").startswith("acc_")
+                )
+                if not is_verified_role_strict:
+                    continue
+            if model in excl_m or r.get("family") in excl_f:
+                continue
+            if allowed_models is not None and model not in allowed_models:
+                continue
+            try:
+                model_capability(ch, model)
+                w = float(r.get("weight", 1.0))
+            except (ValueError, TypeError):
+                continue
+            if not math.isfinite(w) or w <= 0:
+                continue
+            if _target_cooled(cds, ch, model, acct):
+                continue
+            prev = merged.get(model)
+            if prev is None or w > prev[0]:
+                merged[model] = (w, r.get("family") if prev is None else (prev[1] or r.get("family")))
+
+    target_model = base["model"]
+    target_family = base.get("family")
+    if merged:
+        try:
+            probe_cap = model_capability(ch, next(iter(merged)))
+        except ValueError:
+            probe_cap = {"effort_mode": "levels"}
+        candidate_models = list(merged)
+        if probe_cap.get("effort_mode") == "none":
+            best_rank = max(_SUFFIX_EFFORT_RANK.get(m.rsplit("-", 1)[-1].lower(), 0) for m in candidate_models)
+            candidate_models = [
+                m for m in candidate_models
+                if _SUFFIX_EFFORT_RANK.get(m.rsplit("-", 1)[-1].lower(), 0) == best_rank
+            ]
+        used_m: Counter[str] = Counter()
+        for ev in events or ():
+            if not isinstance(ev, dict):
+                continue
+            stk = ev.get("surge_target_key")
+            ev_key = stk if (isinstance(stk, str) and stk) else routing.state_key(ev)
+            used_m[ev_key] += 1
+        scores: dict[str, float] = {}
+        for m in candidate_models:
+            probe = {"channel": ch, "model": m, "resolved_account": acct, "candidate_key": f"{ch}|{m}|{acct}"}
+            sk = routing.state_key(probe)
+            n_m = used_m.get(sk, 0)
+            a_m = (active_counts or {}).get(sk, 0)
+            if acct == "default" and sk != m:
+                n_m += used_m.get(m, 0)
+                a_m += (active_counts or {}).get(m, 0)
+            scores[m] = merged[m][0] / (1.0 + n_m + a_m)
+        best_score = max(scores.values())
+        tied = [m for m, s in scores.items() if abs(s - best_score) < 1e-9]
+        if base["model"] in tied:
+            target_model = base["model"]
+        else:
+            last_m = None
+            if isinstance(last_model, str) and last_model:
+                parts = last_model.split("|")
+                last_m = parts[1] if len(parts) == 3 else last_model
+            alts = [m for m in tied if m != last_m] if last_m else tied
+            pool_tied = alts or tied
+            target_model = min(pool_tied) if deterministic else random.SystemRandom().choice(pool_tied)
+        if target_model != base["model"]:
+            target_family = merged[target_model][1]
+    elif _target_cooled(cds, ch, base["model"], acct):
+        from_snap = {"model": base.get("model"), "effort": base.get("effort"), "fast": bool(base.get("fast", False))}
+        return base, {
+            "applied": False,
+            "surge_24h": False,
+            "surge_eta_sec": None,
+            "already_max": False,
+            "tier": None,
+            "from": from_snap,
+            "to": dict(from_snap),
+        }
+
+    cap = model_capability(ch, target_model)
+    boosted = dict(base)
+    boosted["model"] = target_model
+    if target_model != base["model"] and target_family is not None:
+        boosted["family"] = target_family
+    if cap["effort_mode"] == "none":
+        boosted.pop("effort", None)
+        boosted["fast"] = False
+    else:
+        boosted["effort"] = cap["allowed_efforts"][-1]
+        boosted["fast"] = bool(cap["supports_fast"])
+
+    if role:
+        for r in pools.get(role) or ():
+            if not isinstance(r, dict) or r.get("enabled", True) is not True or r.get("rebind_required"):
+                continue
+            r_acct = r.get("resolved_account") or r.get("account") or "default"
+            if r.get("channel") == ch and r.get("model") == target_model and r_acct == acct:
+                if r.get("binding_mode") == "strict" or r.get("account") not in (None, "default"):
+                    boosted["binding_mode"] = "strict"
+                    boosted["account"] = r.get("account") if r.get("account") not in (None, "default") else acct
+                    base_idx = base.get("merged_indices") or []
+                    tgt_idx = r.get("merged_indices") or []
+                    if base_idx or tgt_idx:
+                        boosted["merged_indices"] = sorted({i for i in (*base_idx, *tgt_idx) if type(i) is int and i >= 0})
+                    if r.get("intended_ao_account_key"):
+                        boosted["intended_ao_account_key"] = r["intended_ao_account_key"]
+                    if r.get("quota_account_key"):
+                        boosted["quota_account_key"] = r["quota_account_key"]
+                    boosted["candidate_key"] = base.get("candidate_key")
+                    break
+
+    from_snap = {"model": base.get("model"), "effort": base.get("effort"), "fast": bool(base.get("fast", False))}
+    to_snap = {"model": boosted.get("model"), "effort": boosted.get("effort"), "fast": bool(boosted.get("fast", False))}
+    already_max = from_snap == to_snap
+    boost_meta = {
+        "applied": True,
+        "surge_24h": True,
+        "surge_eta_sec": surge_eta_sec,
+        "already_max": already_max,
+        "tier": "surge_24h",
+        "target_binding_mode": boosted.get("binding_mode", "auto"),
+        "from": from_snap,
+        "to": to_snap,
+    }
+    return boosted, boost_meta
 
 
 def apply_surplus_boost(
@@ -3386,6 +3945,8 @@ def _select_candidate_unlocked(
     rotation_state: dict[str, Any] | None = None,
     active_counts: dict[str, int] | None = None,
     now: float | None = None,
+    radar: Any = _RADAR_UNSET,
+    deterministic: bool = False,
 ) -> tuple[dict[str, Any], list[dict[str, Any]], bool, bool, dict[str, Any]]:
     ts_now = time.time() if now is None else now
     if use_pacing is None:
@@ -3490,13 +4051,31 @@ def _select_candidate_unlocked(
             if (routing.quota(e, quota_provider_for_entry(e), quotas) or {}).get("quota_state") == "stale"
         ]
 
+    is_relaxed = family_relaxed or model_relaxed or bool(meta.get("low_quota_relaxed", False))
+    surge_map: dict[int, tuple[bool, int | None]] = {}
+    stage1_pool = pool_after_guard
+    active_radar = None
+    if not is_relaxed and use_quota and use_pacing and quotas:
+        active_radar = read_reset_radar(now=ts_now) if radar is _RADAR_UNSET else radar
+        if active_radar is not None:
+            for e in pool_after_guard:
+                prov_e = quota_provider_for_entry(e)
+                view_e = routing.quota(e, prov_e, quotas)
+                surge_map[id(e)] = _bucket_reset_surge(
+                    e, view_e, prov_e, quotas, active_radar, config, ts_now,
+                    use_pacing=use_pacing, cooldown=False, cooldowns=cooldowns, relaxed=False,
+                )
+            surge_entries = [e for e in pool_after_guard if surge_map.get(id(e), (False, None))[0]]
+            if surge_entries:
+                stage1_pool = surge_entries
+
     if use_rotation:
         rstate = (rotation_state or {}).get("roles", {}).get(role, {})
         window_sec = max(60.0, float(window_minutes) * 60.0)
         events = _prune_role_events(rstate, ts_now, window_sec)
         rows, latest = _rotation_rows(
             pools[role], events, active_counts or {}, quotas if use_quota else {},
-            ts_now, use_pacing, survivors=pool_after_guard,
+            ts_now, use_pacing, survivors=stage1_pool,
             cross_role_events=_other_role_window_events(rotation_state, role, ts_now, window_sec))
         last_bucket = latest[1] if latest else rstate.get("last_bucket_key")
         last_model = latest[2] if latest else rstate.get("last_candidate_key") or rstate.get("last_model")
@@ -3513,13 +4092,30 @@ def _select_candidate_unlocked(
         anti_repeat_applied = avoided_bucket or avoided_model
         chosen_base = chosen_row["entry"]
         chosen_qview = routing.quota(chosen_base, chosen_row["provider"], quotas) if (use_quota and quotas) else None
-        allowed_models = {
-            e["model"] for e in pools.get(role, ())
-            if e.get("enabled", True) and e.get("channel") == chosen_base.get("channel")
-        }
-        chosen, boost_meta = apply_surplus_boost(
-            chosen_base, chosen_qview, role, now=ts_now, allowed_models=allowed_models
-        ) if (use_pacing and chosen_qview) else (dict(chosen_base), None)
+        chosen_surge = surge_map.get(id(chosen_base), (False, None))
+        if chosen_surge[0]:
+            last_surge_m = _latest_surge_model(events, rstate)
+            chosen, boost_meta = apply_reset_surge(
+                chosen_base, pools, cooldowns, role=role,
+                orig_excl_models=excl_models, orig_excl_families=excl_families,
+                active_counts=active_counts or {}, events=events, last_model=last_surge_m,
+                surge_eta_sec=chosen_surge[1], deterministic=deterministic,
+            )
+        else:
+            if active_radar is not None and _target_cooled(cooldowns, str(chosen_base.get("channel") or ""), chosen_base["model"], chosen_base.get("resolved_account") or "default"):
+                chosen, boost_meta = dict(chosen_base), None
+            else:
+                allowed_models = {
+                    e["model"] for e in pools.get(role, ())
+                    if e.get("enabled", True) and e.get("channel") == chosen_base.get("channel")
+                }
+                chosen, boost_meta = apply_surplus_boost(
+                    chosen_base, chosen_qview, role, now=ts_now, allowed_models=allowed_models
+                ) if (use_pacing and chosen_qview) else (dict(chosen_base), None)
+        pacing_pub = _public_pacing(chosen_row["pacing"])
+        if chosen_surge[0] and isinstance(boost_meta, dict) and boost_meta.get("surge_24h"):
+            pacing_pub["surge_24h"] = True
+            pacing_pub["surge_eta_sec"] = chosen_surge[1]
         meta.update({
             "rotation_routing": True,
             "window_minutes": float(window_minutes),
@@ -3535,7 +4131,7 @@ def _select_candidate_unlocked(
             "chosen_score": round(chosen_row["score"], 3),
             **{key: chosen_row[key] for key in ("bucket_key", "bucket_active", "bucket_used")},
             "effective_weight": round(chosen_row["effective_weight"], 6),
-            "pacing": _public_pacing(chosen_row["pacing"]),
+            "pacing": pacing_pub,
             "pacing_boost": boost_meta,
             "anti_repeat_applied": anti_repeat_applied,
             "last_model": last_model or None,
@@ -3551,16 +4147,16 @@ def _select_candidate_unlocked(
                 for r in top_band
             ],
         })
-        return chosen, pool_after_guard, family_relaxed, model_relaxed, meta
+        return chosen, stage1_pool, family_relaxed, model_relaxed, meta
 
     if not use_quota or not quotas:
-        weights = [float(e.get("weight", 1)) for e in pool_after_guard]
-        chosen = rng.choices(pool_after_guard, weights=weights, k=1)[0]
-        return chosen, pool_after_guard, family_relaxed, model_relaxed, meta
+        weights = [float(e.get("weight", 1)) for e in stage1_pool]
+        chosen = rng.choices(stage1_pool, weights=weights, k=1)[0]
+        return chosen, stage1_pool, family_relaxed, model_relaxed, meta
 
     # Legacy (--no-rotate): weight tier draw + richest-quota top band
     tiers: dict[float, list[dict[str, Any]]] = {}
-    for e in pool_after_guard:
+    for e in stage1_pool:
         w = float(e.get("weight", 1))
         tiers.setdefault(w, []).append(e)
     tier_keys = list(tiers.keys())
@@ -3577,26 +4173,48 @@ def _select_candidate_unlocked(
     chosen_base, chosen_pct, chosen_score = rng.choice(top_band)
     chosen_prov = quota_provider_for_entry(chosen_base)
     chosen_qview = routing.quota(chosen_base, chosen_prov, quotas)
-    allowed_models = {
-        e["model"] for e in pools.get(role, ())
-        if e.get("enabled", True) and e.get("channel") == chosen_base.get("channel")
-    }
-    chosen, boost_meta = apply_surplus_boost(
-        chosen_base, chosen_qview, role, now=ts_now, use_pacing=use_pacing,
-        allowed_models=allowed_models,
-    )
+    chosen_surge = surge_map.get(id(chosen_base), (False, None))
+    if chosen_surge[0]:
+        rot_state = rotation_state if rotation_state is not None else _load_rotation_state()
+        rstate = (rot_state or {}).get("roles", {}).get(role, {})
+        window_sec = max(60.0, float(window_minutes) * 60.0)
+        surge_events = _prune_role_events(rstate, ts_now, window_sec)
+        last_surge_m = _latest_surge_model(surge_events, rstate)
+        surge_active = active_counts if active_counts is not None else _fetch_active_ao_counts()
+        chosen, boost_meta = apply_reset_surge(
+            chosen_base, pools, cooldowns, role=role,
+            orig_excl_models=excl_models, orig_excl_families=excl_families,
+            active_counts=surge_active, events=surge_events, last_model=last_surge_m,
+            surge_eta_sec=chosen_surge[1], deterministic=deterministic,
+        )
+    else:
+        if active_radar is not None and _target_cooled(cooldowns, str(chosen_base.get("channel") or ""), chosen_base["model"], chosen_base.get("resolved_account") or "default"):
+            chosen, boost_meta = dict(chosen_base), None
+        else:
+            allowed_models = {
+                e["model"] for e in pools.get(role, ())
+                if e.get("enabled", True) and e.get("channel") == chosen_base.get("channel")
+            }
+            chosen, boost_meta = apply_surplus_boost(
+                chosen_base, chosen_qview, role, now=ts_now, use_pacing=use_pacing,
+                allowed_models=allowed_models,
+            )
+    pacing_pub = _public_pacing(compute_pacing(chosen_qview, now=ts_now, provider=chosen_prov, use_pacing=use_pacing))
+    if chosen_surge[0] and isinstance(boost_meta, dict) and boost_meta.get("surge_24h"):
+        pacing_pub["surge_24h"] = True
+        pacing_pub["surge_eta_sec"] = chosen_surge[1]
     meta["base_model"] = chosen_base["model"]
     meta["chosen_weight_tier"] = chosen_tier_w
     meta["chosen_provider"] = chosen_prov
     meta["chosen_remaining_pct"] = chosen_pct
     meta["chosen_effective_pct"] = chosen_score
-    meta["pacing"] = _public_pacing(compute_pacing(chosen_qview, now=ts_now, provider=chosen_prov, use_pacing=use_pacing))
+    meta["pacing"] = pacing_pub
     meta["pacing_boost"] = boost_meta
     meta["tier_top_band"] = [
         {"model": e["model"], "provider": quota_provider_for_entry(e), "remaining_pct": pct}
         for e, pct, _ in top_band
     ]
-    return chosen, pool_after_guard, family_relaxed, model_relaxed, meta
+    return chosen, stage1_pool, family_relaxed, model_relaxed, meta
 
 
 def _all_auth_blocked_list(pools, role, cooldowns, quotas) -> list[dict[str, Any]] | None:
@@ -3644,7 +4262,7 @@ def select_candidate(
                 reason = "ACCOUNT_REBIND_REQUIRED"
             raise RuntimeError(json.dumps({"error": "NO_AVAILABLE_MODEL", "reason": reason, "role": role, "blocked": blocked}, ensure_ascii=False))
     if not use_rotation or rotation_state is not None:
-        act = active_counts if active_counts is not None else (_fetch_active_ao_counts() if use_rotation else {})
+        act = active_counts if (active_counts is not None or not use_rotation) else _fetch_active_ao_counts()
         return _select_candidate_unlocked(
             pools, role, excl_models, excl_families, cooldowns,
             quotas=quotas, use_quota=use_quota, use_pacing=use_pacing, use_rotation=use_rotation,
@@ -3669,7 +4287,11 @@ def select_candidate(
                 window_sec = max(60.0, float(window_minutes) * 60.0)
                 events = _prune_role_events(rstate, now, window_sec)
                 rot_model = str(meta.get("base_model") or chosen["model"])
-                _record_rotation(rstate, events, chosen, rot_model, round(now, 3))
+                surge_extra = {}
+                pb = meta.get("pacing_boost")
+                if isinstance(pb, dict) and pb.get("surge_24h") and chosen["model"] != rot_model:
+                    surge_extra["surge_target_key"] = f"{chosen.get('channel') or ''}|{chosen['model']}|{chosen.get('resolved_account') or 'default'}"
+                _record_rotation(rstate, events, chosen, rot_model, round(now, 3), **surge_extra)
                 rstate["events"] = events[-200:]
                 write_json_atomic(DEFAULT_ROTATION_PATH, state)
                 meta["rotation_committed"] = True
@@ -3723,6 +4345,8 @@ def cmd_list(args: argparse.Namespace) -> int:
     if use_quota and buckets:
         out["channel_accounts"] = routing.channel_accounts(buckets)
     eligible = Counter(key.split("::")[0] for key, view in buckets.items() if view["recommendation_eligible"])
+    pacing_config = load_pacing_config() if (not args.json and use_pacing) else None
+    item_guard_kinds: dict[tuple[str, int], str | None] = {}
     for r in roles:
         if r not in pools:
             print(f"Error: unknown role '{fp.redact_error(r)}' (available: {', '.join(pools.keys())})", file=sys.stderr)
@@ -3746,6 +4370,9 @@ def cmd_list(args: argparse.Namespace) -> int:
             qpct = qrec.get("remaining_pct") if qrec else None
             used, act = row["used_in_window"], row["active_running"]
             score = round(row["score"], 3)
+            if pacing_config is not None:
+                _, guard_kind = _monthly_budget_guard_detail(qrec, now, pacing_config, prov, use_pacing)
+                item_guard_kinds[(r, len(items))] = guard_kind
             items.append({
                 **routing.public_binding(entry),
                 "channel": entry.get("channel"),
@@ -3776,7 +4403,7 @@ def cmd_list(args: argparse.Namespace) -> int:
             _print_channel_accounts(out["channel_accounts"])
         for r, items in out["roles"].items():
             print(f"\n[{r}]")
-            for it in items:
+            for idx, it in enumerate(items):
                 qpct = it["quota_remaining_pct"]
                 q_str = f"quota={qpct:5.1f}%" if qpct is not None else "quota=    -"
                 if not it["enabled"]:
@@ -3788,7 +4415,8 @@ def cmd_list(args: argparse.Namespace) -> int:
                 elif qpct is not None and float(qpct) > QUOTA_LOW_THRESHOLD_PCT and it["skip_reason"] == "exhausted":
                     status = "exhausted(week=0%, auto-skip)"
                 elif qpct is not None and it["skip_reason"] == "low_quota":
-                    status = f"low-quota(week<={QUOTA_LOW_THRESHOLD_PCT:g}%, auto-skip)"
+                    bucket_lbl = "burst" if item_guard_kinds.get((r, idx)) == "short_low" else "week"
+                    status = f"low-quota({bucket_lbl}<={QUOTA_LOW_THRESHOLD_PCT:g}%, auto-skip)"
                 else:
                     status = it["skip_reason"] or "ready"
                 eff_val = f"{it['effort']}+fast" if (it["effort"] and it["fast"]) else (it["effort"] or ("fast" if it["fast"] else ""))
@@ -3986,6 +4614,7 @@ def cmd_spawn(args: argparse.Namespace, *, platform=None) -> int:
             pools, quotas, source = routing_inputs(path, use_quota=not args.no_quota,
                                                    role=effective_role, account=args.account, pool_data=(raw, pools))
             cooldowns = load_cooldowns(DEFAULT_COOLDOWN_PATH)
+            qmeta, family_relaxed, model_relaxed = {}, False, False
             try:
                 chosen, _, family_relaxed, model_relaxed, qmeta = select_candidate(
                     pools, effective_role, set(args.exclude_model or []), set(args.exclude_family or []),
@@ -4015,6 +4644,9 @@ def cmd_spawn(args: argparse.Namespace, *, platform=None) -> int:
                                      _account_member(channel, account))
             if effective_role != args.role:
                 record["requested_role"] = args.role
+            pb = qmeta.get("pacing_boost")
+            if isinstance(pb, dict) and pb.get("surge_24h") and chosen["model"] != base_model:
+                record["surge_target_key"] = f"{channel}|{chosen['model']}|{account}"
         provider = quota_provider_for_entry(chosen)
 
         def save(**changes):
@@ -4027,7 +4659,8 @@ def cmd_spawn(args: argparse.Namespace, *, platform=None) -> int:
                     events = _prune_role_events(role, now, args.window_min * 60)
                     existing = next((e for e in events if e.get("request_id") == key), None)
                     if existing is None:
-                        _record_rotation(role, events, chosen, base_model, now, request_id=key)
+                        surge_extra = {"surge_target_key": record["surge_target_key"]} if record.get("surge_target_key") else {}
+                        _record_rotation(role, events, chosen, base_model, now, request_id=key, **surge_extra)
                     else:
                         existing["bucket_key"] = _bucket_key(chosen)
                         if existing is events[-1]:
@@ -4075,7 +4708,15 @@ def cmd_spawn(args: argparse.Namespace, *, platform=None) -> int:
                     error = "ACCOUNT_MAPPING_CHANGED"
                 else:
                     view = routing.quota(dict(chosen, bucket_key=f"{provider}::{account}"), provider, current)
-                    skip = routing.skip_reason(view, routing.lookup(load_cooldowns(DEFAULT_COOLDOWN_PATH), chosen))
+                    cooldowns_now = load_cooldowns(DEFAULT_COOLDOWN_PATH)
+                    target_probe = {
+                        "channel": channel,
+                        "model": chosen["model"],
+                        "resolved_account": account,
+                        "candidate_key": f"{channel}|{chosen['model']}|{account}",
+                    }
+                    target_cd = routing.lookup(cooldowns_now, target_probe) or cooldowns_now.get(chosen["model"])
+                    skip = routing.skip_reason(view, routing.lookup(cooldowns_now, chosen) or target_cd)
                     if skip and skip != "low_quota":
                         error = skip.upper()
                     elif view.get("identity_version") != version:
@@ -4488,13 +5129,37 @@ def _spawn_auto(args, chosen, project_id, prompt_text, client_req_id, qmeta, fam
                     if target != startup or session_owner(harness, sid, 3) != startup or not conversation_empty(path):
                         raise ValueError("unverified startup")
 
+            def send(message_id):
+                result = request_ao_json("POST", f"{path}/steer-or-send", dict(
+                    text=prompt_text, clientMessageId=message_id, senderSessionId=parent_sid))
+                if result.get("outcome") != "sent" and result.get("duplicate") is not True:
+                    raise RuntimeError("delivery uncertain")
+
             settings = prepare_codex_fast(sid, effort, verify) if fast and ch == "ao-codex" else {}
-            verify()
+            delays = AGY_TURN0_CHECK_DELAYS
+            if ch == "ao-agy" and prepare_agy_ready(sid, model, verify) is None:
+                # No config API: already verified, and an empty conversation needs no wait.
+                delays = (0, *delays[1:])
+            else:
+                verify()
             sending = True
-            result = request_ao_json("POST", f"{path}/steer-or-send", dict(
-                text=prompt_text, clientMessageId=client_req_id, senderSessionId=parent_sid))
-            if result.get("outcome") != "sent" and result.get("duplicate") is not True:
-                raise RuntimeError("delivery uncertain")
+            send(client_req_id)
+            if ch == "ao-agy":
+                failed_id = _agy_failed_start(path, delays)
+                if failed_id is not None:
+                    def verify_owner():
+                        if startup and session_owner(harness, sid, 3) != startup:
+                            raise ValueError("unverified retry")
+
+                    prepare_agy_ready(sid, model, verify_owner, retry=True)
+                    send(f"{client_req_id}:agy-retry1")
+                    retry_id = _agy_failed_start(path, (AGY_TURN0_RETRY_CHECK_SEC,))
+                    # A delayed snapshot of Turn 0 is not a second failure.
+                    if retry_id is not None and (not retry_id or retry_id != failed_id):
+                        if fresh:
+                            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                                subprocess.run([AO_BIN, "session", "kill", sid], capture_output=True, timeout=5)
+                        return _dispatch_error("AO_SPAWN_FAILED", clientRequestId=dispatch.request_key(client_req_id))
         except (OSError, ValueError, KeyError, TypeError, AttributeError, RuntimeError, http.client.HTTPException):
             if startup and fresh and not sending:
                 with contextlib.suppress(OSError, ValueError, http.client.HTTPException, subprocess.SubprocessError):
@@ -4755,7 +5420,7 @@ def extract_failed_turn(
         return None
     last = turns[-1]
     state = str(last.get("state") or "").strip().lower()
-    if state not in ("failed", "error", "errored", "aborted"):
+    if state not in ("failed", "error", "errored", "aborted", "completed"):
         return None
     t_ts = (
         parse_iso_ts(last.get("completedAt"))
@@ -4764,6 +5429,15 @@ def extract_failed_turn(
     )
     if t_ts is not None and t_ts < since_ts:
         return None
+    if state == "completed":
+        turn_id = str(last.get("id") or "")
+        if not turn_id and len(turns) > 1:
+            return None
+        err = is_agy_executor_construct_error(worker_conv, turn_id or None)
+        if not err:
+            return None
+        return {"turn_id": turn_id, "state": "executor_error", "error": err[:360],
+                "is_rate_limit": False, "completed_ts": t_ts}
     err = str(last.get("errorMessage") or last.get("error") or "").strip()
     err_low = err.lower()
     is_rate_limit = any(kw in err_low for kw in RATE_LIMIT_ERROR_KEYWORDS)
@@ -6120,7 +6794,7 @@ def bucket_override(args, buckets):
 
 def default_bucket_view(provider, view):
     if not view["error_code"]:
-        result = _daemon_view(provider, view, time.time())
+        result = _daemon_view(provider, view, time.time(), include_surge_windows=False)
         # An unpaired default carries a reading, not a proven identity.
         result.update(identity_state="bound" if view["paired"] else "unverified", quota_state=view["quota_state"])
         if view["quota_state"] == "override":
@@ -6316,7 +6990,8 @@ def cmd_quota(args: argparse.Namespace) -> int:
         reverse=True,
     )
     if getattr(args, "json", False):
-        print(json.dumps({**public, "providers": ordered, "cache_file": str(DEFAULT_QUOTA_CACHE_V2_PATH), "low_threshold_pct": QUOTA_LOW_THRESHOLD_PCT, "tie_band_pct": QUOTA_TIE_BAND_PCT}, indent=2, ensure_ascii=False))
+        clean_ordered = [{k: v for k, v in rec.items() if k not in ("surge_windows", "_surge_v2_verified")} for rec in ordered]
+        print(json.dumps({**public, "providers": clean_ordered, "cache_file": str(DEFAULT_QUOTA_CACHE_V2_PATH), "low_threshold_pct": QUOTA_LOW_THRESHOLD_PCT, "tie_band_pct": QUOTA_TIE_BAND_PCT}, indent=2, ensure_ascii=False))
         return 0
 
     now = time.time()
@@ -6375,7 +7050,7 @@ def routing_inputs(path, *, dashboard=False, cache_only=False, use_quota=True, m
                       for row in rows if row.get("enabled", True) and row["binding_mode"] == "auto"}
             legacy = legacy.intersection(QUOTA_PROVIDERS).difference(routing.NATIVE)
             if legacy:
-                quotas.update(load_quotas(providers=sorted(legacy), cache_only=cache_only, non_native=True))
+                quotas.update(load_quotas(providers=sorted(legacy), cache_only=cache_only, non_native=True, include_surge_windows=True))
         quotas.update(buckets)
         for rows in pools.values():
             for row in rows:
@@ -6383,7 +7058,7 @@ def routing_inputs(path, *, dashboard=False, cache_only=False, use_quota=True, m
                     quotas[row["bucket_key"]] = dict(routing_effect="blocked", quota_state="blocked",
                                                      error_code="account_missing", remaining_pct=None)
     else:
-        quotas = load_quotas(cache_only=cache_only) if use_quota else {}
+        quotas = load_quotas(cache_only=cache_only, include_surge_windows=True) if use_quota else {}
     return pools, quotas, pool_source(path, raw)
 
 
@@ -6418,6 +7093,8 @@ def cmd_rotation(args: argparse.Namespace) -> int:
     active_counts = _fetch_active_ao_counts()
     now = time.time()
     window_sec = max(60.0, window_min * 60.0)
+    radar = read_reset_radar(now=now) if (use_quota and use_pacing and quotas) else None
+    pacing_cfg = load_pacing_config() if (use_quota and quotas) else None
 
     roles = [args.role] if getattr(args, "role", None) else list(pools.keys())
     out: dict[str, Any] = {
@@ -6440,6 +7117,12 @@ def cmd_rotation(args: argparse.Namespace) -> int:
         rows, _ = _rotation_rows(
             pools[r], rstate["events"], active_counts, quotas if use_quota else {}, now, use_pacing, cooldowns=cooldowns,
             cross_role_events=_other_role_window_events(sim_state, r, now, window_sec))
+        has_healthy_row = any(
+            row["entry"].get("enabled", True) and row["skip_reason"] is None
+            for row in rows
+        )
+        role_low_quota_relaxed = not has_healthy_row
+        last_surge_m = _latest_surge_model(rstate["events"], rstate)
         snap = []
         for row in rows:
             e = row["entry"]
@@ -6452,14 +7135,56 @@ def cmd_rotation(args: argparse.Namespace) -> int:
             skip = row["skip_reason"]
             w, u, a = row["weight"], row["used_in_window"], row["active_running"]
             pacing = _public_pacing(row["pacing"])
-            allowed_models = {
-                entry["model"] for entry in pools.get(r, ())
-                if entry.get("enabled", True) and entry.get("channel") == e.get("channel")
-            }
-            _, boost_meta = apply_surplus_boost(
-                e, qview, r, now=now, use_pacing=use_pacing, allowed_models=allowed_models
-            )
-            boost_preview = _boost_preview_tag(prov, e, boost_meta)
+            surge_flag, surge_eta = _bucket_reset_surge(
+                e, qview, prov, quotas, radar, pacing_cfg, now,
+                use_pacing=use_pacing, cooldown=(skip == "cooldown"), cooldowns=cooldowns, relaxed=role_low_quota_relaxed,
+            ) if (use_quota and use_pacing and quotas and radar and pacing_cfg) else (False, None)
+            if surge_flag:
+                _, boost_meta = apply_reset_surge(
+                    e, pools, cooldowns, role=r,
+                    orig_excl_models=set(), orig_excl_families=set(),
+                    active_counts=active_counts, events=rstate["events"],
+                    last_model=last_surge_m, surge_eta_sec=surge_eta, deterministic=True,
+                )
+                surge_flag = bool(isinstance(boost_meta, dict) and boost_meta.get("surge_24h"))
+            if surge_flag:
+                boost_preview = _surge_boost_preview_tag(prov, e, boost_meta)
+                pace_out = {
+                    "state": pacing["state"],
+                    "surplus_pct": pacing["surplus_pct"],
+                    "days_left": pacing["days_left"],
+                    "score_delta": pacing["score_delta"],
+                    **{key: pacing[key] for key in ("rho", "mult", "burst_mult")},
+                    "boost_preview": boost_preview,
+                    "deficit_guard_disabled": pacing["deficit_guard_disabled"],
+                    "surge_24h": True,
+                    "surge_eta_sec": surge_eta,
+                    **({"label": "免保护"} if "免保护" in pacing["label"] else {}),
+                }
+                pace_label = "🔥24h 满配" if boost_preview == "MAX" else "🔥24h ↑升档"
+            else:
+                if radar is not None and _target_cooled(cooldowns, str(e.get("channel") or ""), m, e.get("resolved_account") or "default"):
+                    boost_meta = None
+                else:
+                    allowed_models = {
+                        entry["model"] for entry in pools.get(r, ())
+                        if entry.get("enabled", True) and entry.get("channel") == e.get("channel")
+                    }
+                    _, boost_meta = apply_surplus_boost(
+                        e, qview, r, now=now, use_pacing=use_pacing, allowed_models=allowed_models
+                    )
+                boost_preview = _boost_preview_tag(prov, e, boost_meta)
+                pace_out = {
+                    "state": pacing["state"],
+                    "surplus_pct": pacing["surplus_pct"],
+                    "days_left": pacing["days_left"],
+                    "score_delta": pacing["score_delta"],
+                    **{key: pacing[key] for key in ("rho", "mult", "burst_mult")},
+                    "boost_preview": boost_preview,
+                    "deficit_guard_disabled": pacing["deficit_guard_disabled"],
+                    **({"label": "免保护"} if "免保护" in pacing["label"] else {}),
+                }
+                pace_label = pacing["label"].replace("盈余", "↑升档") if boost_preview else pacing["label"]
             raw_effort = e.get("effort")
             effort_val = raw_effort.strip() if isinstance(raw_effort, str) and raw_effort.strip() else None
             raw_channel = e.get("channel")
@@ -6483,17 +7208,8 @@ def cmd_rotation(args: argparse.Namespace) -> int:
                 "eligible": skip is None,
                 "recommendation_eligible": qview.get("recommendation_eligible", skip is None),
                 "skip_reason": skip,
-                "pacing": {
-                    "state": pacing["state"],
-                    "surplus_pct": pacing["surplus_pct"],
-                    "days_left": pacing["days_left"],
-                    "score_delta": pacing["score_delta"],
-                    **{key: pacing[key] for key in ("rho", "mult", "burst_mult")},
-                    "boost_preview": boost_preview,
-                    "deficit_guard_disabled": pacing["deficit_guard_disabled"],
-                    **({"label": "免保护"} if "免保护" in pacing["label"] else {}),
-                },
-                "_pace_label": pacing["label"].replace("盈余", "↑升档") if boost_preview else pacing["label"],
+                "pacing": pace_out,
+                "_pace_label": pace_label,
             })
 
         # Simulate next N picks without mutating disk state
@@ -6504,7 +7220,7 @@ def cmd_rotation(args: argparse.Namespace) -> int:
                     pools, r, set(), set(), cooldowns,
                     quotas=quotas, use_quota=use_quota, use_pacing=use_pacing, use_rotation=True,
                     window_minutes=window_min, rotation_state=sim_state,
-                    active_counts=active_counts, now=now,
+                    active_counts=active_counts, now=now, radar=radar, deterministic=True,
                 )
             except RuntimeError:
                 break
@@ -6522,7 +7238,11 @@ def cmd_rotation(args: argparse.Namespace) -> int:
                 "tie_band_size": len(meta.get("tier_top_band") or []),
             })
             rot_model = str(meta.get("base_model") or chosen["model"])
-            _record_rotation(rstate, rstate["events"], chosen, rot_model, round(now, 3))
+            surge_extra = {}
+            pb = meta.get("pacing_boost")
+            if isinstance(pb, dict) and pb.get("surge_24h") and chosen["model"] != rot_model:
+                surge_extra["surge_target_key"] = f"{chosen.get('channel') or ''}|{chosen['model']}|{chosen.get('resolved_account') or 'default'}"
+            _record_rotation(rstate, rstate["events"], chosen, rot_model, round(now, 3), **surge_extra)
 
         out["roles"][r] = {"current": [{k: v for k, v in item.items() if k != "_pace_label"} for item in snap], "next_picks": preview, "_snap_with_labels": snap}
 

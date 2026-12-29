@@ -1,19 +1,62 @@
 import AppKit
+import Combine
 import SwiftUI
 
 private final class FixtureBridge: URLProtocol {
     private static let lock = NSLock()
     private static var paths: [String] = []
+    private static var reply: Data?
+    private static var snapshotDelay: TimeInterval = 0
+    private static var snapshotStatus = 200
+    private static var snapshotsServed = 0
+    private static var okSnapshots = 0
+    private static var queue: [(Data?, TimeInterval, Int)] = []
     static var requests: [String] { lock.withLock { paths } }
+    static var snapshots: Int { lock.withLock { snapshotsServed } }
+    static var successful: Int { lock.withLock { okSnapshots } }
+    /// R1-P0-1 bridge script: body, delay and status for /v1/snapshot (/health always succeeds).
+    static func script(snapshot: String?, delay: TimeInterval = 0, status: Int = 200) {
+        script(queue: [(snapshot.map { Data($0.utf8) }, delay, status)])
+    }
+    /// Scripted replies consumed in request order; the last one repeats.
+    static func script(queue scripted: [(Data?, TimeInterval, Int)]) {
+        lock.withLock {
+            reply = scripted.last?.0
+            snapshotDelay = scripted.last?.1 ?? 0
+            snapshotStatus = scripted.last?.2 ?? 200
+            queue = scripted
+            snapshotsServed = 0
+            okSnapshots = 0
+            paths.removeAll()
+        }
+    }
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
         let path = request.url!.path
-        Self.lock.withLock { Self.paths.append(path) }
-        let code = ["/health", "/v1/snapshot"].contains(path) ? 200 : 404
+        let isSnapshot = path == "/v1/snapshot"
+        let (body, delay, status) = Self.lock.withLock { () -> (Data?, TimeInterval, Int) in
+            Self.paths.append(path)
+            if isSnapshot, !Self.queue.isEmpty {
+                let next = Self.queue.count > 1 ? Self.queue.removeFirst() : Self.queue[0]
+                return next
+            }
+            return (Self.reply, Self.snapshotDelay, Self.snapshotStatus)
+        }
+        if isSnapshot && delay > 0 { Thread.sleep(forTimeInterval: delay) }
+        let code = ["/health", "/v1/snapshot"].contains(path) ? (isSnapshot ? status : 200) : 404
         let reply = HTTPURLResponse(url: request.url!, statusCode: code, httpVersion: nil, headerFields: nil)!
         client?.urlProtocol(self, didReceive: reply, cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: Data(#"{"watchdog":{"state":"healthy"},"rotation":{"preview":[{"model":"gemini-helium-xhigh","quota_pct":6.2}]}}"#.utf8))
+        let payload = isSnapshot
+            ? (body ?? Data(#"{"watchdog":{"state":"healthy"},"rotation":{"preview":[{"model":"gemini-helium-xhigh","quota_pct":6.2}]}}"#.utf8))
+            : Data("{}".utf8)
+        client?.urlProtocol(self, didLoad: payload)
+        if isSnapshot {
+            Self.lock.withLock {
+                Self.snapshotsServed += 1
+                if (200..<300).contains(code) { Self.okSnapshots += 1 }
+            }
+        }
         client?.urlProtocolDidFinishLoading(self)
     }
     override func stopLoading() {}
@@ -980,6 +1023,384 @@ struct OverviewLayoutTests {
         }
     }
 
+    static func radarHeaderTests() async throws {
+        let now = Date()
+        var channel = ChannelQuota(id: "codex", name: "Codex", gauges: [
+            GaugeDatum(period: "周", remaining: 63, resetText: "12-30", resetStyle: .normal, periodID: "周")
+        ], subText: nil, detailTooltip: nil, isStale: false)
+        channel.radarEvent = RadarOfficialEvent(eventID: "openai:advance_notice:2099-01-01", kind: "advance_notice",
+                                                targetAt: now.addingTimeInterval(51720), occurredAt: nil)
+        channel.radarGeneratedAt = now
+        channel.radarExpiresAt = now.addingTimeInterval(600)
+        let sign = channel.radarSign(now: now, narrow: false)
+        check(sign?.text == "⚡ 14h22m" && sign?.detail == L10n.fmt("官方重置预告：{0}", "14h22m"),
+              "wide header shows the radar countdown")
+        check(channel.radarSign(now: now, narrow: true)?.text == "⚡", "narrow header collapses to the bolt")
+        channel.justResetUntil = now.addingTimeInterval(60)
+        check(channel.radarSign(now: now, narrow: false)?.text == L10n.tr("已重置"), "recent reset outranks the notice")
+        channel.justResetUntil = nil
+        channel.radarExpiresAt = now
+        check(channel.radarSign(now: now, narrow: false) == nil, "expired radar hides the sign")
+        channel.radarExpiresAt = now.addingTimeInterval(600)
+
+        func member(_ key: String, default isDefault: Bool) -> QuotaAccount {
+            QuotaAccount(id: key, name: AccountName(key, alias: key, organization: nil), claimDigest: nil,
+                         identityVerified: true, isDefault: isDefault, reading: channel, removed: false, updatedAt: nil, round: nil)
+        }
+        channel.accounts = [member("acc_a", default: true), member("acc_b", default: false)]
+        channel.selectedKey = "acc_a"
+        let width = OverviewPlan.card.width
+        func render(_ card: ChannelQuota) async throws -> [String] {
+            let view = ProviderCard(channel: card, alert: card.alert,
+                                    account: OverviewAccount(channel: card, directory: nil),
+                                    onCycle: { _ in }, radarNow: now)
+                .frame(width: width, height: OverviewPlan.card.height)
+                .environment(\.accessibilityEnabled, true)
+            let host = NSHostingView(rootView: view)
+            let panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
+                                backing: .buffered, defer: false)
+            panel.contentView = host
+            defer { panel.contentView = nil }
+            panel.setContentSize(host.fittingSize)
+            try await Task.sleep(for: .milliseconds(50))
+            host.layoutSubtreeIfNeeded()
+            let buttons = descendants(host).compactMap { $0 as? OverviewButton.Button }
+            check(buttons.count == 2 && buttons.allSatisfy { host.bounds.contains($0.convert($0.bounds, to: host)) },
+                  "radar bolt keeps both account arrows inside the narrow card")
+            return (host.accessibilityChildren() ?? []).compactMap { ($0 as AnyObject).accessibilityValue?() as String? }
+        }
+        let narrowTexts = try await render(channel)
+        check(narrowTexts.contains("⚡") && !narrowTexts.contains { $0.contains("14h22m") },
+              "multi-account narrow header shows only the bolt")
+        check(narrowTexts.contains { $0.hasPrefix("⚡") && $0.count == 1 }, "bolt is a single glyph")
+        var alerted = channel
+        alerted.alert = ChannelAlert(badge: "需重登", detail: "登录已失效，请重新连接账号", isError: true)
+        let alertTexts = try await render(alerted)
+        check(!alertTexts.contains("⚡") && (alertTexts.contains("!") || alertTexts.contains("需重登")),
+              "alert badge outranks the radar sign")
+        // R1-P1-2: a silent refill on the same narrow card also collapses to the single bolt.
+        var refilled = channel
+        refilled.radarEvent = nil
+        refilled.justResetUntil = now.addingTimeInterval(600)
+        let refilledTexts = try await render(refilled)
+        check(refilledTexts.contains("⚡") && !refilledTexts.contains(L10n.tr("已重置")),
+              "narrow header collapses 已重置 to the bolt")
+    }
+
+    static func radarMaskBeforeBridgeReplyTests() async throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        let radarURL = dir.appendingPathComponent("reset-radar.json")
+        let quotaURL = dir.appendingPathComponent("quota.json")
+        try Data(#"{"schema_version":2,"channels":[]}"#.utf8).write(to: quotaURL)
+        let now = Date()
+        let stamp = ISO8601DateFormatter()
+        func sidecar() throws -> Data {
+            try JSONSerialization.data(withJSONObject: [
+                "schema_version": 1, "generated_at": stamp.string(from: now.addingTimeInterval(-1)),
+                "expires_at": stamp.string(from: now.addingTimeInterval(600)), "channels": [:],
+                "ao_surge": ["quota_buckets": ["bailian::default": ["weekly": stamp.string(from: now.addingTimeInterval(72000))]]]
+            ])
+        }
+        let key = "ao-kimi|bailian/deepseek-v4.1-flash|default"
+        let surgeReply = """
+        {"watchdog":{"state":"healthy"},"rotation":{"candidates":[
+          {"model":"bailian/deepseek-v4.1-flash","provider":"bailian","quota_account_key":"default","candidate_key":"\(key)",
+           "score":3,"eligible":true,"pacing":{"state":"surplus","surge_24h":true,"surge_eta_sec":36000,"boost_preview":"bailian/glm-5.4"}}],
+          "preview":[{"model":"bailian/glm-5.4","provider":"bailian","quota_pct":75,"candidate_key":"\(key)"}]}}
+        """
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [FixtureBridge.self]
+        FixtureBridge.script(snapshot: surgeReply)
+        try sidecar().write(to: radarURL)
+        let loader = DataLoader(quotaURL: quotaURL, aoURL: URL(string: "http://fixture.invalid/v1/snapshot")!,
+                                pacingConfigURL: dir.appendingPathComponent("pacing.json"),
+                                injectedSession: URLSession(configuration: config), radarURL: radarURL)
+        loader.start()
+        defer {
+            loader.stop()
+            FixtureBridge.script(snapshot: nil)  // later fixtures reuse the shared protocol with its default reply
+        }
+        func waitFor(_ condition: () -> Bool, seconds: Double) async throws -> Bool {
+            let deadline = Date().addingTimeInterval(seconds)
+            while Date() < deadline {
+                if condition() { return true }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            return condition()
+        }
+        check(try await waitFor({ loader.ao?.nextBoostPreview == "bailian/glm-5.4" }, seconds: 3), "bridge reply with surge is shown")
+        // Deleting the sidecar must mask in memory within 1s while the next bridge reply is still pending.
+        FixtureBridge.script(snapshot: nil, delay: 1.5, status: 503)
+        try fm.removeItem(at: radarURL)
+        let maskedInTime = try await waitFor({ loader.ao?.hasSurge == false }, seconds: 1.0)
+        check(maskedInTime && loader.ao?.nextBoostPreview == nil && loader.ao?.nextModel == L10n.tr("刷新中…")
+              && loader.ao?.pool(for: "worker")?.candidates.first?.pacing?.surge24h == false,
+              "sidecar deletion masks card and role pool before the bridge replies")
+        check(FixtureBridge.snapshots == 0, "masking happened without waiting for the delayed bridge reply")
+        check(try await waitFor({ loader.ao == nil }, seconds: 3), "the failing bridge reply then clears the snapshot")
+        // Restoring the sidecar brings the surge back; an in-place corrupt write hides it again within 1s.
+        FixtureBridge.script(snapshot: surgeReply)
+        try sidecar().write(to: radarURL)
+        check(try await waitFor({ loader.ao?.hasSurge == true }, seconds: 3), "restored sidecar re-pulls the surge")
+        FixtureBridge.script(snapshot: nil, delay: 1.5, status: 503)
+        try Data("not json".utf8).write(to: radarURL)
+        let corruptedInTime = try await waitFor({ loader.ao?.hasSurge == false }, seconds: 1.0)
+        check(corruptedInTime && loader.ao?.nextBoostPreview == nil, "in-place corrupt sidecar write masks within 1s")
+        check(FixtureBridge.snapshots == 0, "corrupt write masked before the delayed bridge reply")
+        // Let the delayed protocol replies of this loader drain before other fixtures share the bridge.
+        try await Task.sleep(for: .milliseconds(1800))
+    }
+
+    /// R1-P0-3: a /v1/snapshot reply computed while the early window was open may land after that
+    /// window passed. It must be stamped with the request start and masked on arrival.
+    static func radarLateEarlyWindowReplyTests() async throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        let radarURL = dir.appendingPathComponent("reset-radar.json")
+        let quotaURL = dir.appendingPathComponent("quota.json")
+        try Data(#"{"schema_version":2,"channels":[]}"#.utf8).write(to: quotaURL)
+        let now = Date()
+        let stamp = ISO8601DateFormatter()
+        func sidecar() throws -> Data {
+            try JSONSerialization.data(withJSONObject: [
+                "schema_version": 1, "generated_at": stamp.string(from: now.addingTimeInterval(-1)),
+                "expires_at": stamp.string(from: now.addingTimeInterval(600)), "channels": [:],
+                "ao_surge": ["quota_buckets": ["bailian::default": [
+                    "weekly": stamp.string(from: now.addingTimeInterval(3)),
+                    "monthly": stamp.string(from: now.addingTimeInterval(8))]]]
+            ])
+        }
+        let key = "ao-kimi|bailian/deepseek-v4.1-flash|default"
+        func reply(eta: Int) -> String {
+            """
+            {"watchdog":{"state":"healthy"},"rotation":{"candidates":[
+              {"model":"bailian/deepseek-v4.1-flash","provider":"bailian","quota_account_key":"default","candidate_key":"\(key)",
+               "score":3,"eligible":true,"pacing":{"state":"surplus","surge_24h":true,"surge_eta_sec":\(eta),"boost_preview":"bailian/glm-5.4"}}],
+              "preview":[{"model":"bailian/glm-5.4","provider":"bailian","quota_pct":75,"candidate_key":"\(key)"}]}}
+            """
+        }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [FixtureBridge.self]
+        // The first request goes out at once; its early-window reply only lands 3.5s later, past the
+        // early target at +3s. The follow-up re-pull then fails with 503.
+        FixtureBridge.script(queue: [(Data(reply(eta: 3).utf8), 3.5, 200), (nil, 0, 503)])
+        try sidecar().write(to: radarURL)
+        let loader = DataLoader(quotaURL: quotaURL, aoURL: URL(string: "http://fixture.invalid/v1/snapshot")!,
+                                pacingConfigURL: dir.appendingPathComponent("pacing.json"),
+                                injectedSession: URLSession(configuration: config), radarURL: radarURL)
+        loader.start()
+        defer {
+            loader.stop()
+            FixtureBridge.script(snapshot: nil)
+        }
+        // Every published intermediate snapshot counts, however briefly it was visible.
+        var sawSurge = false
+        var observed: Set<String> = []
+        let publisher = loader.$ao.sink { snapshot in
+            observed.insert(snapshot.map { $0.hasSurge ? "surge" : "masked" } ?? "nil")
+            if snapshot?.hasSurge == true { sawSurge = true }
+        }
+        defer { publisher.cancel() }
+        let deadline = Date().addingTimeInterval(4.0)
+        while Date() < deadline {
+            if loader.ao == nil, Date().timeIntervalSince(now) > 3.6 { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        check(observed.contains("masked"), "the late early-window reply was published in its masked form")
+        check(FixtureBridge.successful == 1 && FixtureBridge.snapshots >= 2, "the early-window 200 landed and the 503 re-pull followed")
+        check(loader.ao == nil, "the late early-window reply was followed by the failing re-pull")
+        check(!sawSurge, "late early-window 200 never repaints an expired surge")
+        // Contrast: a real late-window 200 requested after the early target continues normally.
+        FixtureBridge.script(snapshot: reply(eta: 5))
+        loader.refresh()
+        var shown = false
+        for _ in 0..<150 {
+            if loader.ao?.hasSurge == true { shown = true; break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        check(shown && loader.ao?.nextBoostPreview == "bailian/glm-5.4", "a late-window 200 requested after the boundary is shown")
+        check((loader.ao?.aoFetchedAt ?? now) > now.addingTimeInterval(3), "the late-window snapshot is stamped with its request start")
+        // Let the delayed protocol replies drain before other fixtures share the bridge.
+        try await Task.sleep(for: .milliseconds(1800))
+    }
+
+    /// R3-P1-1: an absent or newly installed sidecar must not turn every masked reply into a re-pull.
+    static func radarMissingSidecarDoesNotSpinTests() async throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        let configDir = dir.appendingPathComponent("config")
+        let radarURL = configDir.appendingPathComponent("reset-radar.json")
+        let quotaURL = dir.appendingPathComponent("quota.json")
+        try Data(#"{"schema_version":2,"channels":[]}"#.utf8).write(to: quotaURL)
+        let now = Date()
+        let stamp = ISO8601DateFormatter()
+        let sidecar = try JSONSerialization.data(withJSONObject: [
+            "schema_version": 1, "generated_at": stamp.string(from: now),
+            "expires_at": stamp.string(from: now.addingTimeInterval(600)), "channels": [:],
+            "ao_surge": ["quota_buckets": ["bailian::default": [
+                "weekly": stamp.string(from: now.addingTimeInterval(72000))]]]
+        ])
+        let key = "ao-kimi|bailian/deepseek-v4.1-flash|default"
+        let surgeReply = """
+        {"watchdog":{"state":"healthy"},"rotation":{"candidates":[
+          {"model":"bailian/deepseek-v4.1-flash","provider":"bailian","quota_account_key":"default","candidate_key":"\(key)",
+           "score":3,"eligible":true,"pacing":{"state":"surplus","surge_24h":true,"surge_eta_sec":36000,"boost_preview":"bailian/glm-5.4"}}],
+          "preview":[{"model":"bailian/glm-5.4","provider":"bailian","quota_pct":75,"candidate_key":"\(key)"}]}}
+        """
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [FixtureBridge.self]
+        FixtureBridge.script(snapshot: surgeReply, delay: 0.025)
+        let loader = DataLoader(quotaURL: quotaURL, aoURL: URL(string: "http://fixture.invalid/v1/snapshot")!,
+                                pacingConfigURL: dir.appendingPathComponent("pacing.json"),
+                                injectedSession: URLSession(configuration: config), radarURL: radarURL)
+        loader.start()
+        defer {
+            loader.stop()
+            FixtureBridge.script(snapshot: nil)
+        }
+        func waitFor(_ condition: () -> Bool, seconds: Double) async throws -> Bool {
+            let deadline = Date().addingTimeInterval(seconds)
+            while Date() < deadline {
+                if condition() { return true }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            return condition()
+        }
+        check(try await waitFor({ loader.ao != nil }, seconds: 2), "missing sidecar publishes a masked snapshot")
+        try await Task.sleep(for: .milliseconds(1500))
+        check(loader.ao?.hasSurge == false && loader.ao?.nextBoostPreview == nil,
+              "missing sidecar keeps the surge masked")
+        check(FixtureBridge.snapshots <= 3,
+              "missing sidecar bounds snapshot requests (\(FixtureBridge.snapshots))")
+        loader.refresh()
+        try fm.createDirectory(at: configDir, withIntermediateDirectories: true)
+        try sidecar.write(to: radarURL, options: .atomic)
+        check(try await waitFor({ loader.radar != nil && loader.ao?.hasSurge == true }, seconds: 3),
+              "a reply landing after sidecar installation synchronizes the radar and shows the surge")
+        try await Task.sleep(for: .milliseconds(1500))
+        check(FixtureBridge.snapshots <= 3,
+              "late sidecar installation stays bounded (\(FixtureBridge.snapshots) snapshots)")
+    }
+
+    /// R5-P1-1: deletion observed by the file watch while a surge reply is in flight still re-pulls once.
+    static func radarDeletionDuringRequestTests() async throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        let radarURL = dir.appendingPathComponent("reset-radar.json")
+        let quotaURL = dir.appendingPathComponent("quota.json")
+        try Data(#"{"schema_version":2,"channels":[]}"#.utf8).write(to: quotaURL)
+        let now = Date()
+        let stamp = ISO8601DateFormatter()
+        let sidecar = try JSONSerialization.data(withJSONObject: [
+            "schema_version": 1, "generated_at": stamp.string(from: now),
+            "expires_at": stamp.string(from: now.addingTimeInterval(600)), "channels": [:],
+            "ao_surge": ["quota_buckets": ["bailian::default": [
+                "weekly": stamp.string(from: now.addingTimeInterval(72000))]]]
+        ])
+        try sidecar.write(to: radarURL, options: .atomic)
+        let key = "ao-kimi|bailian/deepseek-v4.1-flash|default"
+        let plainReply = """
+        {"watchdog":{"state":"healthy"},"rotation":{"candidates":[
+          {"model":"bailian/deepseek-v4.1-flash","provider":"bailian","quota_account_key":"default","candidate_key":"\(key)",
+           "score":3,"eligible":true,"pacing":{"state":"neutral"}}],
+          "preview":[{"model":"bailian/deepseek-v4.1-flash","provider":"bailian","quota_pct":75,"candidate_key":"\(key)"}]}}
+        """
+        let surgeReply = """
+        {"watchdog":{"state":"healthy"},"rotation":{"candidates":[
+          {"model":"bailian/deepseek-v4.1-flash","provider":"bailian","quota_account_key":"default","candidate_key":"\(key)",
+           "score":3,"eligible":true,"pacing":{"state":"surplus","surge_24h":true,"surge_eta_sec":36000,"boost_preview":"bailian/glm-5.4"}}],
+          "preview":[{"model":"bailian/glm-5.4","provider":"bailian","quota_pct":75,"candidate_key":"\(key)"}]}}
+        """
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [FixtureBridge.self]
+        FixtureBridge.script(queue: [(Data(plainReply.utf8), 0, 200), (Data(surgeReply.utf8), 0.3, 200),
+                                     (Data(plainReply.utf8), 0.025, 200)])
+        let loader = DataLoader(quotaURL: quotaURL, aoURL: URL(string: "http://fixture.invalid/v1/snapshot")!,
+                                pacingConfigURL: dir.appendingPathComponent("pacing.json"),
+                                injectedSession: URLSession(configuration: config), radarURL: radarURL)
+        var sawSurge = false
+        var sawMasked = false
+        let publisher = loader.$ao.sink { snapshot in
+            if snapshot?.hasSurge == true { sawSurge = true }
+            if snapshot?.nextModel == L10n.tr("刷新中…") { sawMasked = true }
+        }
+        defer {
+            publisher.cancel()
+            loader.stop()
+            FixtureBridge.script(snapshot: nil)
+        }
+        func waitFor(_ condition: () -> Bool, seconds: Double) async throws -> Bool {
+            let deadline = Date().addingTimeInterval(seconds)
+            while Date() < deadline {
+                if condition() { return true }
+                try await Task.sleep(for: .milliseconds(20))
+            }
+            return condition()
+        }
+        func snapshotStarts() -> Int { FixtureBridge.requests.filter { $0 == "/v1/snapshot" }.count }
+        loader.start()
+        check(try await waitFor({
+            loader.ao?.hasSurge == false && loader.ao?.nextModel == "deepseek-v4.1-flash" && snapshotStarts() == 2
+        }, seconds: 2), "plain cache is published and the delayed surge request is in flight")
+        try fm.removeItem(at: radarURL)
+        check(try await waitFor({ loader.radar == nil && FixtureBridge.snapshots == 1 }, seconds: 0.25),
+              "file watch observes deletion before the old surge reply arrives")
+        check(try await waitFor({
+            loader.ao?.hasSurge == false && loader.ao?.nextModel == "deepseek-v4.1-flash" && snapshotStarts() == 3
+        }, seconds: 1.5), "deletion during the request triggers one repair pull and restores the plain preview")
+        check(sawMasked && !sawSurge, "the delayed old surge is masked without flashing an upgrade")
+        try await Task.sleep(for: .milliseconds(1800))
+        check(snapshotStarts() == 3, "deletion repair stops after exactly one re-pull (\(snapshotStarts()) snapshots)")
+    }
+
+    /// R1-P1-3: a FIFO at the sidecar path must never block the main thread; a later atomic
+    /// replacement by a regular file is picked up by the directory watch.
+    static func radarFifoStartTests() async throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        let fifoURL = dir.appendingPathComponent("reset-radar.json")
+        let quotaURL = dir.appendingPathComponent("quota.json")
+        try Data(#"{"schema_version":2,"channels":[]}"#.utf8).write(to: quotaURL)
+        check(mkfifo(fifoURL.path, 0o600) == 0, "create FIFO sidecar fixture")
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [FixtureBridge.self]
+        FixtureBridge.script(snapshot: nil)
+        let loader = DataLoader(quotaURL: quotaURL, aoURL: URL(string: "http://fixture.invalid/v1/snapshot")!,
+                                pacingConfigURL: dir.appendingPathComponent("pacing.json"),
+                                injectedSession: URLSession(configuration: config), radarURL: fifoURL)
+        let started = Date()
+        loader.start()
+        let elapsed = Date().timeIntervalSince(started)
+        check(elapsed < 0.2, "start() does not block on a FIFO sidecar (\(elapsed)s)")
+        check(loader.radar == nil, "FIFO sidecar reads as absent")
+        defer { loader.stop() }
+        try fm.removeItem(at: fifoURL)
+        let now = Date()
+        let stamp = ISO8601DateFormatter()
+        let sidecar = try JSONSerialization.data(withJSONObject: [
+            "schema_version": 1, "generated_at": stamp.string(from: now), "expires_at": stamp.string(from: now.addingTimeInterval(600)),
+            "channels": [:], "ao_surge": [:]
+        ])
+        try sidecar.write(to: fifoURL, options: .atomic)
+        var loaded = false
+        for _ in 0..<75 {
+            if loader.radar != nil { loaded = true; break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        check(loaded, "directory watch takes over after an atomic replacement with a regular file")
+    }
+
     static func runTests() async throws {
         localizedGroupNames()
         try restartTest()
@@ -988,6 +1409,12 @@ struct OverviewLayoutTests {
         geometryTests()
         try preferenceTests()
         modelTests()
+        try await radarHeaderTests()
+        try await radarMaskBeforeBridgeReplyTests()
+        try await radarLateEarlyWindowReplyTests()
+        try await radarMissingSidecarDoesNotSpinTests()
+        try await radarDeletionDuringRequestTests()
+        try await radarFifoStartTests()
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }

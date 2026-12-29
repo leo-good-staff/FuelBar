@@ -7,7 +7,9 @@ import json
 import math
 import os
 import pathlib
+import stat
 import threading
+import time
 from typing import Any
 
 import account_routing as routing
@@ -71,6 +73,142 @@ def daemon_snapshot_path(home: pathlib.Path | None = None) -> pathlib.Path:
     root = os.environ.get("AI_QUOTA_HOME", "").strip()
     base = pathlib.Path(root).expanduser() if root else (home or pathlib.Path.home()) / ".config/ai-quota-hud"
     return base / "quota-snapshot.json"
+
+
+MAX_RESET_RADAR_BYTES = 256 * 1024
+
+
+def reset_radar_path(home: pathlib.Path | None = None) -> pathlib.Path:
+    override = os.environ.get("AI_QUOTA_RESET_RADAR_FILE", "").strip()
+    if override:
+        return pathlib.Path(override).expanduser()
+    root = os.environ.get("AI_QUOTA_HOME", "").strip()
+    base = pathlib.Path(root).expanduser() if root else (home or pathlib.Path.home()) / ".config/ai-quota-hud"
+    return base / "reset-radar.json"
+
+
+def parse_radar_iso(value: Any) -> float | None:
+    """Strictly parse a timezone-aware ISO-8601 timestamp with time component."""
+    if not isinstance(value, str):
+        return None
+    s = value.strip()
+    if not s or "T" not in s or s.startswith("1970-01-01"):
+        return None
+    try:
+        dt = datetime.datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            return None
+        ts = dt.timestamp()
+        return round(ts, 3) if math.isfinite(ts) and ts > 0 else None
+    except (ValueError, OverflowError, OSError):
+        return None
+
+
+def read_reset_radar(
+    path: pathlib.Path | None = None,
+    *,
+    now: float | None = None,
+    home: pathlib.Path | None = None,
+) -> dict[str, Any] | None:
+    """Safely read reset-radar.json via O_NOFOLLOW single handle, capped at 256 KiB."""
+    target = path if path is not None else reset_radar_path(home)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(str(target), flags)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_RESET_RADAR_BYTES:
+            return None
+        chunks: list[bytes] = []
+        total = 0
+        while total <= MAX_RESET_RADAR_BYTES:
+            chunk = os.read(fd, min(65536, MAX_RESET_RADAR_BYTES + 1 - total))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            total += len(chunk)
+        if total > MAX_RESET_RADAR_BYTES:
+            return None
+        raw = b"".join(chunks)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    if type(data.get("schema_version")) is not int or data["schema_version"] != 1:
+        return None
+    ts_now = time.time() if now is None else now
+    generated = parse_radar_iso(data.get("generated_at"))
+    expires = parse_radar_iso(data.get("expires_at"))
+    if generated is None or expires is None:
+        return None
+    if not (generated <= ts_now < expires <= generated + 7200.0):
+        return None
+    if "ao_surge" in data and not isinstance(data["ao_surge"], dict):
+        return None
+    return data
+
+
+def radar_next_boundary_ts(radar: dict[str, Any] | None, build_now: float) -> float | None:
+    """Earliest timestamp requiring snapshot rebuild (expiry, target end, or T-24h entry)."""
+    if not isinstance(radar, dict):
+        return None
+    expires_at = parse_radar_iso(radar.get("expires_at"))
+    if expires_at is None:
+        return None
+    boundaries: list[float] = [expires_at]
+    all_targets: list[float] = []
+    surge_targets: list[float] = []
+    channels = radar.get("channels")
+    if isinstance(channels, dict):
+        for ch in channels.values():
+            if not isinstance(ch, dict):
+                continue
+            ev = ch.get("official_event")
+            if isinstance(ev, dict):
+                t = parse_radar_iso(ev.get("target_at"))
+                if t is not None:
+                    all_targets.append(t)
+            accts = ch.get("accounts")
+            if isinstance(accts, dict):
+                for acc in accts.values():
+                    if not isinstance(acc, dict):
+                        continue
+                    gauges = acc.get("gauges")
+                    if isinstance(gauges, dict):
+                        for raw_t in gauges.values():
+                            t = parse_radar_iso(raw_t)
+                            if t is not None:
+                                all_targets.append(t)
+    ao_surge = radar.get("ao_surge")
+    if isinstance(ao_surge, dict):
+        provs = ao_surge.get("providers")
+        if isinstance(provs, dict):
+            for info in provs.values():
+                if isinstance(info, dict):
+                    t = parse_radar_iso(info.get("target_at"))
+                    if t is not None:
+                        all_targets.append(t)
+                        surge_targets.append(t)
+        buckets = ao_surge.get("quota_buckets")
+        if isinstance(buckets, dict):
+            for info in buckets.values():
+                if isinstance(info, dict):
+                    for period in ("weekly", "monthly"):
+                        t = parse_radar_iso(info.get(period))
+                        if t is not None:
+                            all_targets.append(t)
+                            surge_targets.append(t)
+    boundaries.extend(t for t in all_targets if t > build_now)
+    boundaries.extend(t - 86400.0 for t in surge_targets if t > build_now + 86400.0)
+    return min(boundaries)
 
 
 def snapshot_inputs(home: pathlib.Path) -> tuple[int | None, ...]:
@@ -178,6 +316,50 @@ def _gauge_view(row, key, gauges, updated):
                  or g.get("window_minutes") == 10080), None)
     month = next((g for g in gauges if g.get("period") == "月" or g.get("period_id") == "month"
                   or (type(g.get("window_minutes")) is int and g["window_minutes"] >= 40320)), None)
+    def short_surge(g):
+        minutes = g.get("window_minutes")
+        if g.get("period_id") == "5h" or g.get("period") == "5h" or str(g.get("period") or "").endswith("h"):
+            return True
+        return type(minutes) is int and 1 <= minutes <= 360
+
+    def excluded_for_surge(g):
+        if short_surge(g):
+            return True
+        minutes = g.get("window_minutes")
+        if g.get("period_id") == "day" or g.get("period") == "日":
+            return True
+        return type(minutes) is int and 1 <= minutes <= 1440
+
+    def is_surge_week(g):
+        if excluded_for_surge(g):
+            return False
+        minutes = g.get("window_minutes")
+        if type(minutes) is int:
+            return minutes == 10080
+        if minutes is None:
+            return g.get("period_id") == "week" or g.get("period") == "周"
+        return False
+
+    def is_surge_month(g):
+        if excluded_for_surge(g):
+            return False
+        minutes = g.get("window_minutes")
+        if type(minutes) is int:
+            return minutes >= 40320
+        if minutes is None:
+            return g.get("period_id") == "month" or g.get("period") == "月"
+        return False
+
+    surge_burst = min((g["remaining_pct"] for g in gauges if short_surge(g)), default=None)
+    surge_week = next((g for g in gauges if is_surge_week(g)), None)
+    surge_month = next((g for g in gauges if is_surge_month(g)), None)
+    surge_windows = {
+        "burst_remaining_pct": surge_burst,
+        "weekly_remaining_pct": surge_week["remaining_pct"] if surge_week else None,
+        "weekly_reset_at": to_epoch_sec(surge_week.get("resets_at")) if surge_week else None,
+        "monthly_remaining_pct": surge_month["remaining_pct"] if surge_month else None,
+        "monthly_reset_at": to_epoch_sec(surge_month.get("resets_at")) if surge_month else None,
+    }
     cycle = week or month or {}
     return {
         "remaining_pct": limiting["remaining_pct"],
@@ -190,6 +372,7 @@ def _gauge_view(row, key, gauges, updated):
         "weekly_reset_at": to_epoch_sec(week.get("resets_at")) if week else None,
         "monthly_remaining_pct": month["remaining_pct"] if month else None,
         "monthly_reset_at": to_epoch_sec(month.get("resets_at")) if month else None,
+        "surge_windows": surge_windows,
         "fetched_at": updated,
         **_credits(row.get("credits")),
     }

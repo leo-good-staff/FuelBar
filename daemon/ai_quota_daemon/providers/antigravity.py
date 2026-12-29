@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 from collections.abc import Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor, wait
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext
 from functools import cache
 import json
 import math
@@ -28,7 +28,8 @@ from ..account_registry import (
     resolve_locator_path,
 )
 from ..base import WEEK, FIVE_HOURS, Channel, ChannelResult, ProviderPlugin
-from ..credentials import find_executable, read_json_dict, sanitize_error_text
+from ..credentials import atomic_write_bytes, find_executable, read_json_dict, read_regular_file, sanitize_error_text
+from ..proxy_guard import ProxyBlockedError, ProxyRoute, cli_env, route_kwargs
 from ..schema import GaugeWindow, clamp_pct, to_utc_iso, utc_iso
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
@@ -306,8 +307,63 @@ def _no_browser_env(base_env: Mapping[str, str]) -> Iterator[dict[str, str]]:
         yield env
 
 
-def _run_agy_usage(command: list[str], env: Mapping[str, str], timeout: float) -> tuple[int, str, str] | None:
+@contextmanager
+def _staged_default_agy_runtime(source_gemini_dir: Path | None) -> Iterator[tuple[Path, Path]]:
+    """Keep the login keychain reachable without loading interactive plugins or MCP servers."""
+    with tempfile.TemporaryDirectory(prefix="ai-quota-agy-rt-") as directory:
+        root = Path(directory)
+        root.chmod(0o700)
+        cwd, gdir = root / "cwd", root / "gemini"
+        cwd.mkdir(mode=0o700)
+        gdir.mkdir(mode=0o700)
+        cfg = gdir / "config"
+        cfg.mkdir(mode=0o700)
+        atomic_write_bytes(cfg / ".migrated", b"")
+        atomic_write_bytes(cfg / "config.json", b"{}\n")
+        atomic_write_bytes(cfg / "mcp_config.json", b"{}\n")
+
+        if source_gemini_dir is not None and not source_gemini_dir.is_symlink() and source_gemini_dir.is_dir():
+            for rel in (
+                *_TOKEN_RELATIVE_PATHS,
+                Path("antigravity-cli/installation_id"),
+                Path("antigravity-cli/jetski_state.pbtxt"),
+            ):
+                src = source_gemini_dir / rel
+                if src.parent.is_symlink() or not src.parent.is_dir() or src.is_symlink() or not src.is_file():
+                    continue
+                try:
+                    data = read_regular_file(src, limit=262_144)
+                except (OSError, ValueError):
+                    continue
+                atomic_write_bytes(gdir / rel, data)
+        yield gdir, cwd
+
+
+@contextmanager
+def _agy_usage_runtime(
+    gemini_dir: Path | None, default_gemini_dir: Path | None,
+) -> Iterator[tuple[Path, Path | None, dict[str, str]]]:
+    # Only an explicit account slot forces file storage and persists refreshed tokens.
+    runtime = (
+        _staged_default_agy_runtime(default_gemini_dir) if gemini_dir is None
+        else nullcontext((gemini_dir, None))
+    )
+    with runtime as (gdir, cwd):
+        base_env = _agy_env(gemini_dir)
+        if gemini_dir is None:
+            base_env.update(GEMINI_CLI_HOME=str(gdir), GEMINI_HOME=str(gdir))
+        with _no_browser_env(base_env) as env:
+            yield gdir, cwd, env
+
+
+def _run_agy_usage(
+    command: list[str], env: Mapping[str, str], timeout: float, *,
+    proxy_route: ProxyRoute | None = None, cwd: Path | str | None = None,
+) -> tuple[int, str, str] | None:
     """Drain both pipes during the probe. A blocked browser request returns None."""
+    if cwd is None:
+        with tempfile.TemporaryDirectory(prefix="ai-quota-agy-cwd-") as clean_cwd:
+            return _run_agy_usage(command, env, timeout, proxy_route=proxy_route, cwd=clean_cwd)
     sentinel = Path(env["AI_QUOTA_BROWSER_BLOCKED"])
     sentinel.unlink(missing_ok=True)
     proc = subprocess.Popen(
@@ -316,8 +372,8 @@ def _run_agy_usage(command: list[str], env: Mapping[str, str], timeout: float) -
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
-        cwd="/tmp",
-        env=env,
+        cwd=str(cwd),
+        env=cli_env(env, proxy_route),
         start_new_session=True,
     )
     deadline = time.monotonic() + timeout
@@ -343,15 +399,13 @@ def _run_agy_usage(command: list[str], env: Mapping[str, str], timeout: float) -
 
 
 def _run_isolated_agy(
-    agy_bin: Path, gemini_dir: Path | None, timeout: float,
+    agy_bin: Path, gemini_dir: Path | None, timeout: float, *, proxy_route: ProxyRoute | None = None,
+    default_gemini_dir: Path | None = None,
 ) -> dict[str, Any]:
     fd, raw_log = tempfile.mkstemp(prefix="ai-quota-agy-", suffix=".log")
     os.close(fd)
     log_path = Path(raw_log)
     os.chmod(log_path, 0o600)
-    command = [str(agy_bin)]
-    if gemini_dir is not None:
-        command.append(f"--gemini_dir={gemini_dir}")
     extra_logfile = ["--log-file", str(log_path)]
     extra_vmodule = [*extra_logfile, "--vmodule=http_helpers=2"]
     attempts = (
@@ -362,9 +416,11 @@ def _run_isolated_agy(
         ["--print", "/usage"],
     )
     try:
-        with _no_browser_env(_agy_env(gemini_dir)) as env:
+        with _agy_usage_runtime(gemini_dir, default_gemini_dir) as (gdir, cwd, env):
+            command = [str(agy_bin), f"--gemini_dir={gdir}"]
+            token_file = _find_token_file(gdir)
             for args in attempts:
-                result = _run_agy_usage([*command, *args], env, timeout)
+                result = _run_agy_usage([*command, *args], env, timeout, proxy_route=proxy_route, cwd=cwd)
                 if result is None:
                     break
                 rc, out, combined = result
@@ -372,25 +428,27 @@ def _run_isolated_agy(
                     break
             else:
                 return {"error_code": "source_unavailable"}
-        log_text = ""
-        try:
-            if log_path.is_file():
-                log_text = log_path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            pass
-        if result is None:
-            return {"error_code": "auth_blocked", "log_text": log_text}
-        if rc != 0:
-            if any(keyword in combined for keyword in _AUTH_KEYWORDS):
+            log_text = ""
+            try:
+                if log_path.is_file():
+                    log_text = log_path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                pass
+            if result is None:
                 return {"error_code": "auth_blocked", "log_text": log_text}
-            return {"error_code": "network", "log_text": log_text}
+            if rc != 0:
+                if any(keyword in combined for keyword in _AUTH_KEYWORDS):
+                    return {"error_code": "auth_blocked", "log_text": log_text}
+                return {"error_code": "network", "log_text": log_text}
+            # Verify the same token the CLI saw before the default runtime is removed.
+            identity = _canonical_agy_identity(token_file, log_text)
         payload = _extract_json_payload(out)
         buckets = _extract_buckets(payload) if payload is not None else None
         if buckets is None and payload is not None and isinstance(payload.get("response"), str):
             buckets = _parse_text_fallback(payload["response"])
         if buckets is None:
             buckets = _parse_text_fallback(out) or None
-        return {"payload": payload, "buckets": buckets, "log_text": log_text, "error_code": None}
+        return {"payload": payload, "buckets": buckets, "log_text": log_text, "identity": identity, "error_code": None}
     except subprocess.TimeoutExpired:
         return {"error_code": "timeout"}
     except OSError:
@@ -402,14 +460,17 @@ def _run_isolated_agy(
             pass
 
 
-def _probe_gemini_dir(agy_bin: Path, gemini_dir: Path, timeout: float, *, default_login: bool = False) -> dict[str, Any]:
-    token_file = _find_token_file(gemini_dir)
-    if token_file is None and not default_login:
+def _probe_gemini_dir(agy_bin: Path, gemini_dir: Path, timeout: float, *, default_login: bool = False,
+                      proxy_route: ProxyRoute | None = None) -> dict[str, Any]:
+    if not default_login and _find_token_file(gemini_dir) is None:
         return {"consistent_identity": False, "error_code": "auth_blocked"}
-    result = _run_isolated_agy(agy_bin, None if default_login else gemini_dir, timeout)
+    result = _run_isolated_agy(
+        agy_bin, None if default_login else gemini_dir, timeout, proxy_route=proxy_route,
+        default_gemini_dir=gemini_dir if default_login else None,
+    )
     if result.get("error_code"):
         return {"consistent_identity": False, "error_code": result["error_code"]}
-    canonical_id, canonical_org, conflict = _canonical_agy_identity(token_file, result.get("log_text") or "")
+    canonical_id, canonical_org, conflict = result["identity"]
     if conflict or canonical_id is None:
         return {"consistent_identity": False, "error_code": "identity_unknown"}
     buckets = result.get("buckets")
@@ -449,12 +510,15 @@ def _await_probe_future(fut) -> dict[str, Any]:
         return fut.result()
     except (TimeoutError, subprocess.TimeoutExpired):
         return {"consistent_identity": False, "error_code": "timeout"}
+    except ProxyBlockedError:
+        raise
     except Exception:
         return {"consistent_identity": False, "error_code": "source_unavailable"}
 
 
 class AntigravityAccountAdapter:
-    def check_isolation_canary(self, timeout: float, home: Path | None = None) -> tuple[bool, str | None]:
+    def check_isolation_canary(self, timeout: float, home: Path | None = None,
+                               *, proxy_route: ProxyRoute | None = None) -> tuple[bool, str | None]:
         if home is None:
             return False, "source_unavailable"
         agy_bin = find_executable("agy", home, env_var="AGY_BIN")
@@ -464,7 +528,7 @@ class AntigravityAccountAdapter:
             with tempfile.TemporaryDirectory(prefix="agy-canary-") as tmp_dir:
                 canary_dir = Path(tmp_dir)
                 os.chmod(canary_dir, 0o700)
-                result = _run_isolated_agy(agy_bin, canary_dir, min(max(0.5, timeout), 5.0))
+                result = _run_isolated_agy(agy_bin, canary_dir, min(max(0.5, timeout), 5.0), proxy_route=proxy_route)
         except OSError:
             return False, "source_unavailable"
         payload = result.get("payload")
@@ -474,13 +538,15 @@ class AntigravityAccountAdapter:
             return True, None
         return False, result.get("error_code") or "isolation_unverified"
 
-    def inspect_account(self, entry: dict[str, Any], home: Path, timeout: float) -> dict[str, Any]:
-        return self.fetch_account(entry, home, timeout)
+    def inspect_account(self, entry: dict[str, Any], home: Path, timeout: float,
+                        *, proxy_route: ProxyRoute | None = None) -> dict[str, Any]:
+        return self.fetch_account(entry, home, timeout, **route_kwargs(self.fetch_account, proxy_route))
 
     def remove_account_cache(self, home: Path, locator: dict[str, Any]) -> None:
         remove_managed_slot(home, "antigravity", locator)
 
-    def fetch_account(self, entry: dict[str, Any], home: Path, timeout: float) -> dict[str, Any]:
+    def fetch_account(self, entry: dict[str, Any], home: Path, timeout: float,
+                        *, proxy_route: ProxyRoute | None = None) -> dict[str, Any]:
         target_dir = resolve_locator_path(entry["locator"], home)
         if target_dir is None or not target_dir.is_dir():
             return {"consistent_identity": False, "error_code": "identity_unknown"}
@@ -490,10 +556,13 @@ class AntigravityAccountAdapter:
         agy_bin = find_executable("agy", home, env_var="AGY_BIN")
         if agy_bin is None:
             return {"consistent_identity": False, "error_code": "source_missing"}
-        return _probe_gemini_dir(agy_bin, target_dir, timeout, default_login=default_login)
+        # Preserve the original path so staging can reject a symlinked default root.
+        source_dir = home / ".gemini" if default_login else target_dir
+        return _probe_gemini_dir(agy_bin, source_dir, timeout, default_login=default_login, proxy_route=proxy_route)
 
     def prepare_add(
         self, home: Path, spec: dict[str, Any], members: list[dict[str, Any]], timeout: float,
+        *, proxy_route: ProxyRoute | None = None,
     ) -> tuple[list[dict[str, Any]], str | None, bool, str | None]:
         raw_dir = spec.get("gemini_dir")
         if not isinstance(raw_dir, str) or not raw_dir.strip():
@@ -507,7 +576,8 @@ class AntigravityAccountAdapter:
         if agy_bin is None:
             return [], "source_missing", False, "未找到 agy CLI"
 
-        default_path = (home / ".gemini").resolve(strict=False)
+        default_dir = home / ".gemini"
+        default_path = default_dir.resolve(strict=False)
         existing_active = [m for m in members if m.get("state") != "account_missing"]
         existing_paths = {resolve_locator_path(m["locator"], home) for m in existing_active}
         need_default_probe = (
@@ -517,28 +587,29 @@ class AntigravityAccountAdapter:
             and not is_forbidden_ao_path(default_path, home)
         )
         with ThreadPoolExecutor(max_workers=3 if need_default_probe else 2) as pool:
-            canary_fut = pool.submit(self.check_isolation_canary, timeout, home=home)
+            canary_fut = pool.submit(self.check_isolation_canary, timeout, home=home,
+                                     **route_kwargs(self.check_isolation_canary, proxy_route))
             target_fut = pool.submit(
-                _probe_gemini_dir, agy_bin, target_path, timeout,
-                default_login=(target_path == default_path),
+                _probe_gemini_dir, agy_bin, default_dir if target_path == default_path else target_path, timeout,
+                default_login=(target_path == default_path), proxy_route=proxy_route,
             )
             default_fut = (
-                pool.submit(_probe_gemini_dir, agy_bin, default_path, timeout, default_login=True)
+                pool.submit(_probe_gemini_dir, agy_bin, default_dir, timeout, default_login=True, proxy_route=proxy_route)
                 if need_default_probe
                 else None
             )
             try:
                 iso_ok, canary_err = canary_fut.result()
+            except ProxyBlockedError:
+                raise
             except (TimeoutError, subprocess.TimeoutExpired):
                 iso_ok, canary_err = False, "timeout"
             except Exception:
                 iso_ok, canary_err = False, "source_unavailable"
             if not iso_ok:
-                with suppress(Exception):
-                    target_fut.result()
+                _await_probe_future(target_fut)
                 if default_fut is not None:
-                    with suppress(Exception):
-                        default_fut.result()
+                    _await_probe_future(default_fut)
                 return [], canary_err or "isolation_unverified", False, "空 Gemini 目录隔离哨兵未通过"
             probed = _await_probe_future(target_fut)
             default_probe = _await_probe_future(default_fut) if default_fut is not None else None
@@ -656,17 +727,17 @@ class AntigravityProvider(ProviderPlugin):
             for cid in self.channel_ids
         ]
 
-    def fetch(self, home: Path, timeout: float) -> list[ChannelResult]:
+    def fetch(self, home: Path, timeout: float, *, proxy_route: ProxyRoute | None = None) -> list[ChannelResult]:
         agy_bin = find_executable("agy", home, env_var="AGY_BIN")
         if agy_bin is None:
             return [ChannelResult.not_configured(cid) for cid in self.channel_ids]
 
         try:
-            with _no_browser_env(os.environ) as env:
-                env["AGY_CLI_DISABLE_AUTO_UPDATE"] = "true"
-                result = _run_agy_usage([str(agy_bin), "usage"], env, timeout)
+            with _agy_usage_runtime(None, home / ".gemini") as (gdir, cwd, env):
+                command = [str(agy_bin), f"--gemini_dir={gdir}"]
+                result = _run_agy_usage([*command, "usage"], env, timeout, proxy_route=proxy_route, cwd=cwd)
                 if result and result[0] != 0 and any(keyword in result[2] for keyword in _UNKNOWN_FLAG_KEYWORDS):
-                    result = _run_agy_usage([str(agy_bin), "-p", "/usage"], env, timeout)
+                    result = _run_agy_usage([*command, "-p", "/usage"], env, timeout, proxy_route=proxy_route, cwd=cwd)
 
             if result is None:
                 return self._pair_failure("auth_required", "auth_required")
@@ -693,5 +764,7 @@ class AntigravityProvider(ProviderPlugin):
             ]
         except subprocess.TimeoutExpired:
             return self._pair_failure("timeout", "timeout")
+        except ProxyBlockedError:
+            raise
         except Exception as exc:
             return self._pair_failure("error", "network", detail=sanitize_error_text(str(exc)))

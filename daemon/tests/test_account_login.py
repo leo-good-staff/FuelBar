@@ -238,7 +238,8 @@ def _write_agy_login_stub(path: Path, state_file: Path) -> Path:
             Path({str(state_file)!r}).write_text(json.dumps(STATE), encoding="utf-8")
             raise SystemExit(0)
 
-        profile_key = str(Path(gemini_dir).resolve()) if gemini_dir else STATE.get("default_dir", "")
+        force_file = os.environ.get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
+        profile_key = str(Path(gemini_dir).resolve()) if gemini_dir and force_file == "true" else STATE.get("default_dir", "")
         prof = STATE.get("profiles", {{}}).get(profile_key)
         if "--log-file" in args and prof is not None:
             Path(args[args.index("--log-file") + 1]).write_text("applyAuthResult: email=" + prof["email"], encoding="utf-8")

@@ -15,6 +15,7 @@ import threading
 import time
 from typing import TextIO
 
+from . import proxy_guard
 from .account_registry import active_index, read_local_members
 from .account_runtime import AccountBatch, RevocationError
 from .base import ChannelResult, ProviderPlugin
@@ -152,9 +153,13 @@ def _emit_ndjson(stream: TextIO | None, payload: dict) -> None:
     stream.flush()
 
 
-def _fetch_once(plugin: ProviderPlugin, home: Path, timeout: float, batch: AccountBatch | None) -> list[ChannelResult]:
+def _fetch_once(plugin: ProviderPlugin, home: Path, timeout: float, batch: AccountBatch | None,
+                *, proxy_route: proxy_guard.ProxyRoute | None = None) -> list[ChannelResult]:
     try:
-        results = batch.fetch(plugin, timeout) if batch else plugin.fetch(home, timeout)
+        if batch:
+            results = batch.fetch(plugin, timeout, proxy_route=proxy_route)
+        else:
+            results = plugin.fetch(home, timeout, **proxy_guard.route_kwargs(plugin.fetch, proxy_route))
         # A fetch cannot publish data under another provider's ID. Missing
         # children fail independently and retain their own last good sample.
         if plugin.channels:
@@ -182,7 +187,7 @@ def _fetch_once(plugin: ProviderPlugin, home: Path, timeout: float, batch: Accou
                 for cid in plugin.channel_ids
             ]
         return results
-    except RevocationError:
+    except (RevocationError, proxy_guard.ProxyBlockedError):
         raise
     except Exception as exc:
         msg = sanitize_error_text(str(exc))
@@ -210,18 +215,19 @@ def _run_plugin(
     timeout: float,
     retries: int,
     batch: AccountBatch | None = None,
+    proxy_route: proxy_guard.ProxyRoute | None = None,
     retry_delay_sec: float = DEFAULT_RETRY_DELAY_SEC,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> tuple[list[ChannelResult], PluginRunStats]:
     """Fetch one provider, retrying with backoff while the provider keeps timing out."""
     started = time.monotonic()
     retried = 0
-    results = _fetch_once(plugin, home, timeout, batch)
+    results = _fetch_once(plugin, home, timeout, batch, proxy_route=proxy_route)
     while _is_timeout(results) and retried < max(0, retries):
         retried += 1
         if retry_delay_sec > 0:
             sleep_fn(retry_delay_sec)
-        results = _fetch_once(plugin, home, timeout, batch)
+        results = _fetch_once(plugin, home, timeout, batch, proxy_route=proxy_route)
     stats = PluginRunStats(
         provider_id=plugin.provider_id,
         timeout_sec=timeout,
@@ -230,6 +236,24 @@ def _run_plugin(
         timed_out=_is_timeout(results),
     )
     return results, stats
+
+
+def _preflight(plugins, policy, managed):
+    routes = {p.provider_id: policy.route_for(p.provider_id) for p in plugins}
+    blocked = {pid for pid, route in routes.items() if route.blocked}
+    for p in plugins:
+        pid = p.provider_id
+        if not routes[pid].enabled or pid in blocked:
+            continue
+        adapter = p.account_adapter
+        targets = ((adapter.check_isolation_canary, adapter.fetch_account)
+                   if pid in managed else (p.fetch,))
+        if not all(proxy_guard.accepts_proxy_route(fn) for fn in targets):
+            blocked.add(pid)
+    unavailable = {port for port in policy.active_ports(routes.keys() - blocked)
+                   if not proxy_guard.probe(port)}
+    blocked.update(pid for pid, route in routes.items() if route.enabled and route.port in unavailable)
+    return routes, blocked
 
 
 def run_refresh(
@@ -264,16 +288,27 @@ def run_refresh(
         if scheduled and not allowed:
             _update_auto_refresh_metadata(home, enabled=auto_enabled, screen_locked=screen_locked)
             return None
-        active_config = config or load_daemon_config(home, plugins=all_registered)
+        candidates = {p.provider_id: p for p in (*all_registered, *selected)}
+        active_config = config or load_daemon_config(home, plugins=list(candidates.values()))
 
         write_lock = threading.Lock()
         batch = AccountBatch(resolved_home, refresh=not scheduled, account=account, snapshot_lock=write_lock)
         selected = batch.select(selected, active_config)
-        managed = {p.provider_id for p in selected if batch.enabled(p)}
+        managed = {p.provider_id for p in candidates.values() if batch.enabled(p)}
+        routes, blocked_ids = _preflight(candidates.values(), active_config.proxy, managed)
         detected_map: dict[str, bool] = {}
+
+        def mark_blocked(pid):
+            detected_map[pid] = batch.previous_detected(pid)
+            append_daemon_log(f"{_safe_log_channel_id(pid)} {proxy_guard.blocked_detail(routes[pid])}", home)
+
+        for pid in blocked_ids:
+            mark_blocked(pid)
         detected_plugins: list[ProviderPlugin] = []
         undetected_results: list[ChannelResult] = []
         for plugin in selected:
+            if plugin.provider_id in blocked_ids:
+                continue
             is_det = False
             try:
                 is_det = plugin.provider_id in managed or bool(plugin.detect(resolved_home))
@@ -334,7 +369,9 @@ def run_refresh(
                 {
                     "event": "start", **progress(),
                     "providers": [p.provider_id for p in detected_plugins],
-                    "skipped": [p.provider_id for p in selected if p not in detected_plugins],
+                    "skipped": [p.provider_id for p in selected
+                                if p.provider_id not in blocked_ids and p not in detected_plugins],
+                    "blocked": [p.provider_id for p in selected if p.provider_id in blocked_ids],
                     "ts": utc_iso(),
                 },
             )
@@ -365,6 +402,7 @@ def run_refresh(
                         plugin,
                         resolved_home,
                         batch=batch if plugin.provider_id in managed else None,
+                        proxy_route=routes[plugin.provider_id],
                         timeout=active_config.timeout_for(
                             plugin.provider_id, default_timeout=plugin.default_timeout
                         ),
@@ -382,6 +420,9 @@ def run_refresh(
                         res_list, stats = future.result()
                     except RevocationError:
                         raise
+                    except proxy_guard.ProxyBlockedError:
+                        mark_blocked(plugin.provider_id)
+                        res_list, stats = [], None
                     except Exception as exc:
                         res_list = [
                             ChannelResult.failure(
@@ -404,7 +445,7 @@ def run_refresh(
                             retried=0,
                             timed_out=False,
                         )
-                    if stats_out is not None:
+                    if stats_out is not None and stats is not None:
                         stats_out[plugin.provider_id] = stats.summary()
                     if account is not None and provider_filter:
                         channel = provider_filter.strip().casefold()

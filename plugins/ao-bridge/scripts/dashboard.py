@@ -16,7 +16,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from ao_widget_snapshot import snapshot_inputs as account_inputs, file_stamps
+from ao_widget_snapshot import (
+    snapshot_inputs as account_inputs,
+    file_stamps,
+    radar_next_boundary_ts,
+    read_reset_radar,
+    reset_radar_path,
+)
 
 VALID_PROVIDERS = {
     "codex",
@@ -204,6 +210,11 @@ def _project_rotation_role(
                 pace["score_delta"] = 0.0
             if raw_pacing.get("label") == "免保护":
                 cand_item["pacing"]["label"] = "免保护"
+            if raw_pacing.get("surge_24h") is True:
+                raw_eta = raw_pacing.get("surge_eta_sec")
+                if type(raw_eta) is int and 1 <= raw_eta <= 86400:
+                    pace["surge_24h"] = True
+                    pace["surge_eta_sec"] = raw_eta
         cands.append(cand_item)
     cands.sort(
         key=lambda x: (
@@ -430,25 +441,32 @@ def snapshot_inputs(home):
         Path(os.environ.get("AO_POOL_PACING_CONFIG") or state / "quota-pacing.json").expanduser(),
         Path(os.environ.get("AO_POOL_WATCHDOG_DIR") or state / "watchdogs").expanduser() / "_global.json",
         Path(os.environ.get("AO_POOL_ROTATION_FILE") or state / "model-pool-rotation.json").expanduser(),
+        reset_radar_path(home),
     )
     return account_inputs(home) + file_stamps(paths)
 
 
 # Indices in snapshot_inputs(): 0=daemon snapshot, 2=account-links.json (also modified externally by
-# `ao-pool accounts link/unlink`), 3..8=pools/cooldown/overrides/pacing/watchdog/rotation.
+# `ao-pool accounts link/unlink`), 3..8=pools/cooldown/overrides/pacing/watchdog/rotation, 9=reset-radar.json.
 # Index 1 (ao-accounts.json) is self-written by ao-pool during snapshot builds.
-_EXTERNAL_INPUT_INDICES = (0, 2, 3, 4, 5, 6, 7, 8)
+_EXTERNAL_INPUT_INDICES = (0, 2, 3, 4, 5, 6, 7, 8, 9)
 
 
 class Dashboard(ThreadingHTTPServer):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._refresh_lock = threading.Lock()
+        self._radar_next_boundary_ts: float | None = None
 
     def refresh(self, *, periodic=False):
         with self._refresh_lock:
             inputs = snapshot_inputs(Path.home())
-            if periodic and inputs == self._inputs and time.monotonic() < self.next_refresh:
+            wall_now = time.time()
+            boundary_crossed = (
+                self._radar_next_boundary_ts is not None
+                and wall_now >= self._radar_next_boundary_ts
+            )
+            if periodic and not boundary_crossed and inputs == self._inputs and time.monotonic() < self.next_refresh:
                 return self.payload
             payload = self._build_snapshot()
             after = snapshot_inputs(Path.home())
@@ -461,6 +479,9 @@ class Dashboard(ThreadingHTTPServer):
             return payload
 
     def _build_snapshot(self):
+        wall_now = time.time()
+        radar = read_reset_radar(reset_radar_path(Path.home()), now=wall_now)
+        self._radar_next_boundary_ts = radar_next_boundary_ts(radar, wall_now)
         try:
             self.payload = json.dumps(snapshot(), allow_nan=False).encode()
         except (OSError, ValueError, KeyError, TypeError, AttributeError):

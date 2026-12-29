@@ -171,11 +171,33 @@ final class DataLoader: ObservableObject {
 
     private var fileSource: DispatchSourceFileSystemObject?
     private var manualFileSource: DispatchSourceFileSystemObject?
+    private var radarDirectorySource: DispatchSourceFileSystemObject?
+    private var radarFileSource: DispatchSourceFileSystemObject?
     private var refreshing = false
     private var aoHealth = AOBridgeHealthTracker()
     private var loadingAOSnapshot = false
     private var needsAOSnapshotReload = false
     private var needsPacingRefresh = false
+    // Reset radar: live clock for countdowns, the sidecar and the boundary already re-pulled.
+    @Published private(set) var radarNow = Date()
+    private(set) var radar: ResetRadarSnapshot?
+    private var radarSignature: FileSignature?
+    private var handledRadarBoundary: Date?
+    private var radarMark: Date?
+    let radarURL: URL
+
+    private struct FileSignature: Equatable {
+        let inode: ino_t
+        let size: off_t
+        let modified: Int
+    }
+
+    private static func fileSignature(at url: URL) -> FileSignature? {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else { return nil }
+        return FileSignature(inode: info.st_ino, size: info.st_size,
+                             modified: info.st_mtimespec.tv_sec * 1_000_000_000 + Int(info.st_mtimespec.tv_nsec))
+    }
 
     init(
         quotaURL: URL = AccountViewStore.snapshotURL,
@@ -184,10 +206,12 @@ final class DataLoader: ObservableObject {
         aoURL: URL = URL(string: "http://127.0.0.1:17786/v1/snapshot")!,
         pacingConfigURL: URL = PacingConfigStore.defaultURL,
         injectedSession: URLSession? = nil,
-        accountTool: String = DataLoader.daemonPath
+        accountTool: String = DataLoader.daemonPath,
+        radarURL: URL = ResetRadarSnapshot.defaultURL
     ) {
         self.quotaURL = quotaURL
         self.accountTool = accountTool
+        self.radarURL = radarURL
         accountViews = AccountViewStore(root: quotaURL.deletingLastPathComponent())
         self.snapshotURL = snapshotURL
         let legacyBridge = !FileManager.default.isExecutableFile(atPath: Self.daemonPath) &&
@@ -211,6 +235,9 @@ final class DataLoader: ObservableObject {
     func start() {
         startPollingTimer() // Local reads and health probes continue while collection is paused.
         startFileWatch()
+        startRadarWatch()
+        reloadRadar()
+        tickRadarClock()
         refresh()
     }
 
@@ -220,14 +247,128 @@ final class DataLoader: ObservableObject {
         fileSource = nil
         manualFileSource?.cancel()
         manualFileSource = nil
+        radarDirectorySource?.cancel()
+        radarDirectorySource = nil
+        radarFileSource?.cancel()
+        radarFileSource = nil
     }
 
     private func startPollingTimer() {
         guard timer == nil else { return }
         timer = Timer.scheduledTimer(withTimeInterval: 10, repeats: true) { [weak self] _ in
             MainActor.assumeIsolated { self?.prefs?.checkForChanges() }
+            self?.tickRadarClock()
             self?.refresh()
         }
+    }
+
+    // MARK: - Reset radar
+
+    /// Sidecar add/remove/edit (directory entry or in-place write): re-overlay the widget, mask the
+    /// cached bridge snapshot in memory first, then pull a fresh one past the poll cadence.
+    private func reloadRadar() {
+        let previous = radar
+        radarSignature = Self.fileSignature(at: radarURL)
+        radar = ResetRadarSnapshot.load(from: radarURL, now: Date())
+        guard radar != previous else { return }
+        radarMark = radarNow
+        if let current = widget {
+            let updated = current.applyingRadar(radar, now: Date())
+            if updated != current { widget = updated }
+        }
+        // Synchronous mask on the main thread: a slow or failing bridge reply never keeps 🔥 alive.
+        let hadSurge = ao?.hasSurge == true
+        enforceRadarBoundaries(refreshBridge: false)
+        if radar != nil || hadSurge || loadingAOSnapshot { loadAOSnapshot() }
+    }
+
+    /// 10s local clock: drives live countdowns, expires cached surge and honours the radar boundary.
+    private func tickRadarClock() {
+        radarNow = Date()
+        if radarSignature != Self.fileSignature(at: radarURL) { reloadRadar() }
+        if radarDirectorySource == nil { startRadarWatch() }
+        enforceRadarBoundaries(refreshBridge: true)
+    }
+
+    private func enforceRadarBoundaries(refreshBridge: Bool) {
+        guard let snapshot = ao else { return }
+        let masked = snapshot.maskingExpiredSurge(now: radarNow, radar: radar)
+        if masked != snapshot {
+            ao = masked
+            if refreshBridge && snapshot.hasSurge { loadAOSnapshot() }
+        }
+        guard refreshBridge else { return }
+        // Silent crossings computed from the sidecar itself: expiry, a target passing, a target
+        // entering its 24h window. A bridge-reported boundary only adds a cap and fires once.
+        if let radar, radar.isValid(at: radarNow), let mark = radarMark, radarNow >= radar.nextBoundary(after: mark) {
+            radarMark = radarNow
+            loadAOSnapshot()
+        }
+        if let boundary = snapshot.radarNextBoundaryTs, radarNow >= boundary, handledRadarBoundary != boundary {
+            handledRadarBoundary = boundary
+            loadAOSnapshot()
+        }
+    }
+
+    private func startRadarWatch() {
+        radarDirectorySource?.cancel()
+        radarDirectorySource = watchDirectory(radarURL.deletingLastPathComponent())
+        rearmRadarFileWatch()
+    }
+
+    /// The sidecar itself: in-place write/extend/attrib and atomic replacement. Re-armed on every
+    /// event; a deleted file is picked up again by the directory watch when it is recreated.
+    private func rearmRadarFileWatch() {
+        radarFileSource?.cancel()
+        radarFileSource = nil
+        // Non-blocking and symlink-free: a FIFO at the path is rejected by fstat instead of
+        // parking the main thread until a writer appears.
+        let fd = open(radarURL.path, O_EVTONLY | O_NONBLOCK | O_NOFOLLOW)
+        guard fd >= 0 else { return }
+        var info = stat()
+        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG else {
+            close(fd)
+            return
+        }
+        let source = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: fd,
+            eventMask: [.write, .extend, .attrib, .delete, .rename],
+            queue: .main
+        )
+        source.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.radarNow = Date()
+            self.reloadRadar()
+            self.rearmRadarFileWatch()
+        }
+        source.setCancelHandler { close(fd) }
+        source.resume()
+        radarFileSource = source
+    }
+
+    /// Watches the sidecar's directory so plugin install (file creation) and uninstall (deletion) both arrive.
+    private func watchDirectory(_ url: URL) -> DispatchSourceFileSystemObject? {
+        let fd = open(url.path, O_EVTONLY | O_NONBLOCK)
+        guard fd >= 0 else { return nil }
+        var info = stat()
+        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFDIR else {
+            close(fd)
+            return nil
+        }
+        let source = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: fd,
+            eventMask: [.write, .rename, .delete, .extend],
+            queue: .main
+        )
+        source.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.radarNow = Date()
+            self.reloadRadar()
+            self.startRadarWatch()
+        }
+        source.setCancelHandler { close(fd) }
+        source.resume()
+        return source
     }
 
     private func stopPollingTimer() {
@@ -319,7 +460,7 @@ final class DataLoader: ObservableObject {
                 let parsed = self.accountViews.project(QuotaSnapshotV2Parser.parse(root))
                 DispatchQueue.main.async {
                     if self.widget?.autoRefreshEnabled == nil { self.startFileWatch() }
-                    self.widget = parsed
+                    self.widget = parsed.applyingRadar(self.radar, now: Date())
                     if !self.togglingAutoRefresh { self.autoRefreshEnabled = parsed.autoRefreshEnabled ?? true }
                     self.lastUpdated = Date()
                 }
@@ -341,6 +482,7 @@ final class DataLoader: ObservableObject {
                 ? roots.dropFirst().first.map { WidgetSnapshotParser.parse($0) } : nil
             DispatchQueue.main.async {
                 self.widget = self.accountViews.project(parsed.preservingAntigravity(from: other, previous: self.widget))
+                    .applyingRadar(self.radar, now: Date())
                 self.lastUpdated = Date()
             }
         }
@@ -959,7 +1101,7 @@ final class DataLoader: ObservableObject {
             let snapshot = QuotaSnapshotV2Parser.parse(root)
             guard snapshot.channels.first(where: { $0.id == channel })?.accounts.contains(where: { $0.id == key && !$0.removed }) == true
             else { throw CocoaError(.fileReadCorruptFile) }
-            widget = accountViews.project(snapshot)
+            widget = accountViews.project(snapshot).applyingRadar(radar, now: Date())
             accountErrors[channel, default: [:]][key] = nil
             lastUpdated = Date()
         } catch {
@@ -1159,14 +1301,40 @@ final class DataLoader: ObservableObject {
                 self.aoAvailable = true
                 let settings = PacingConfigStore.read(from: self.pacingConfigURL)
                 if self.pacingSettings != settings { self.pacingSettings = settings }
+                // Stamp the snapshot with the request start: that is when the bridge computed the
+                // surge, so a reply landing after a radar boundary is still judged against it.
+                let requestStartedAt = Date()
+                let radarAtRequestStart = self.radar
                 let (data, response) = try await self.session.data(from: self.aoURL)
                 guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
                     throw URLError(.badServerResponse)
                 }
                 let obj = try JSONSerialization.jsonObject(with: data)
                 guard let root = obj as? [String: Any] else { throw URLError(.cannotParseResponse) }
-                let parsed = AOSnapshotParser.parse(root)
-                let projected = parsed.applyingAccountDirectories(self.cachedAccountDirectories)
+                let parsed = AOSnapshotParser.parse(root, now: requestStartedAt)
+                let unmasked = parsed.applyingAccountDirectories(self.cachedAccountDirectories)
+                let arrivalNow = Date()
+                var radarChanged = false
+                if unmasked.hasSurge {
+                    let signature = Self.fileSignature(at: self.radarURL)
+                    if signature != self.radarSignature {
+                        let previousRadar = self.radar
+                        self.radarSignature = signature
+                        self.radar = ResetRadarSnapshot.load(from: self.radarURL, now: arrivalNow)
+                        if self.radar != nil && self.radarDirectorySource == nil { self.startRadarWatch() }
+                        if self.radar != previousRadar {
+                            radarChanged = true
+                            self.radarMark = arrivalNow
+                            if let current = self.widget {
+                                let updated = current.applyingRadar(self.radar, now: arrivalNow)
+                                if updated != current { self.widget = updated }
+                            }
+                        }
+                    }
+                }
+                let maskedAtStart = unmasked.maskingExpiredSurge(now: requestStartedAt, radar: radarAtRequestStart)
+                let projected = unmasked.maskingExpiredSurge(now: arrivalNow, radar: self.radar)
+                if projected != maskedAtStart || radarChanged { self.needsAOSnapshotReload = true }
                 self.ao = projected
                 self.prewarmRoutingDirectoriesIfNeeded(ao: projected, pools: self.pools)
                 self.recordAOResult(success: true)

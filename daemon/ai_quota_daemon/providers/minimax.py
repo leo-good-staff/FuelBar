@@ -11,6 +11,7 @@ import urllib.request
 
 from ..base import WEEK, FIVE_HOURS, Channel, ChannelResult, ProviderPlugin
 from ..credentials import resolve_minimax_key, sanitize_error_text
+from ..proxy_guard import ProxyBlockedError, ProxyRoute, request_via_tunnel
 from ..schema import GaugeWindow, clamp_pct, to_utc_iso
 
 MINIMAX_REMAINS_URL = "https://www.minimaxi.com/v1/api/openplatform/coding_plan/remains"
@@ -55,7 +56,7 @@ class MiniMaxProvider(ProviderPlugin):
         key, _label = resolve_minimax_key(home)
         return key is not None
 
-    def fetch(self, home: Path, timeout: float) -> list[ChannelResult]:
+    def fetch(self, home: Path, timeout: float, *, proxy_route: ProxyRoute | None = None) -> list[ChannelResult]:
         try:
             key, _label = resolve_minimax_key(home)
             if not key:
@@ -70,7 +71,7 @@ class MiniMaxProvider(ProviderPlugin):
                 },
                 method="GET",
             )
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with request_via_tunnel(req, proxy_route, timeout=timeout) as resp:
                 data = json.load(resp)
 
             if not isinstance(data, dict):
@@ -125,6 +126,8 @@ class MiniMaxProvider(ProviderPlugin):
             return [ChannelResult.failure("minimax", "error", "network", detected=True)]
         except (ValueError, TypeError):
             return [ChannelResult.failure("minimax", "error", "parse", detected=True)]
+        except ProxyBlockedError:
+            raise
         except Exception as exc:
             return [
                 ChannelResult.failure(

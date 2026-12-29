@@ -67,6 +67,13 @@ CANDIDATE = closed({
                     {"type": "string", "maxLength": 24, "not": {"pattern": "[0-9a-fA-F]{16}|[\\r\\n]"}},
                 ]
             },
+            "surge_24h": {"type": "boolean"},
+            "surge_eta_sec": {
+                "anyOf": [
+                    {"type": "null"},
+                    {"type": "integer", "minimum": 1, "maximum": 86400},
+                ]
+            },
         },
     },
 }, optional=["pacing", "quota_account_key"])
@@ -231,3 +238,83 @@ def test_binding_forwards_only_valid_quota_account_key(monkeypatch):
     assert valid["quota_account_key"] == "acc_0123456789ab"
     for bad in (None, "", "acc_a", "aoa_0123456789ab", "user" + "@example.invalid", "acc_" + "a" * 16):
         assert "quota_account_key" not in bridge._binding({**base, "quota_account_key": bad}, {model})
+
+
+def test_pacing_surge_schema_and_radar_boundary_invalidation(tmp_path, monkeypatch):
+    import datetime
+
+    config = ROOT / "MODEL-POOLS.example.json"
+    monkeypatch.setenv("AI_QUOTA_POOLS", str(config))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("AI_QUOTA_HOME", str(tmp_path / ".config/ai-quota-hud"))
+    model = json.loads(config.read_text())["pools"]["worker"][0]["model"]
+    monkeypatch.setattr(bridge, "alignment", lambda: "unknown")
+
+    # Positive surge case + invalid surge_eta_sec dropped in projection
+    pacing_in = {"state": "surplus_urgent", "surge_24h": True, "surge_eta_sec": 43200, "boost_preview": "astra/ultra+fast"}
+    monkeypatch.setattr(bridge, "pool", lambda *args: {
+        "roles": {"worker": {"current": [{"model": model, "candidate_key": f"ao-codex|{model}|default", "provider": "codex", "eligible": True, "quota_pct": 80, "quota_state": "measured", "pacing": pacing_in}], "next_picks": []}}
+    } if args[0] == "rotation" else {})
+    data = bridge.snapshot()
+    jsonschema.validate(data, DASHBOARD_SCHEMA)
+    pace = data["rotation"]["candidates"][0]["pacing"]
+    assert pace["surge_24h"] is True and pace["surge_eta_sec"] == 43200 and pace["boost_preview"] == "astra/ultra+fast"
+
+    # Negative schema checks: bool impersonating int, 0, 86401, unknown key, 16-hex, non-bool surge_24h
+    for bad_key, bad_val in (
+        ("surge_eta_sec", True),
+        ("surge_eta_sec", 0),
+        ("surge_eta_sec", 86401),
+        ("surge_eta_sec", 12.5),
+        ("surge_24h", "true"),
+        ("extra_unknown", 1),
+        ("boost_preview", "0123456789abcdef"),
+    ):
+        bad = copy.deepcopy(data)
+        bad["rotation"]["candidates"][0]["pacing"][bad_key] = bad_val
+        with pytest.raises(jsonschema.ValidationError):
+            jsonschema.validate(bad, DASHBOARD_SCHEMA)
+
+    # Projection omits surge keys when surge_eta_sec is bool/0/86401
+    for bad_eta in (True, 0, 86401):
+        proj = bridge._project_rotation_role("worker", {"current": [{"model": model, "provider": "codex", "pacing": {"state": "neutral", "surge_24h": True, "surge_eta_sec": bad_eta}}]}, 60, {model})
+        assert "surge_24h" not in proj["candidates"][0]["pacing"]
+        assert "surge_eta_sec" not in proj["candidates"][0]["pacing"]
+
+    # Index 9 in _EXTERNAL_INPUT_INDICES and silent boundary invalidation (enter 24h & expire)
+    assert 9 in bridge._EXTERNAL_INPUT_INDICES
+    t0 = datetime.datetime(2026, 12, 29, 6, 0, 0, tzinfo=datetime.timezone.utc).timestamp()
+
+    def iso(ts):
+        return datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    radar_path = tmp_path / ".config/ai-quota-hud/reset-radar.json"
+    radar_path.parent.mkdir(parents=True, exist_ok=True)
+    radar_path.write_text(json.dumps({
+        "schema_version": 1, "generated_at": iso(t0), "expires_at": iso(t0 + 900),
+        "ao_surge": {"providers": {"codex": {"target_at": iso(t0 + 86401), "kind": "advance_notice"}}, "quota_buckets": {}},
+    }), encoding="utf-8")
+    calls = []
+    cur_wall = [t0]
+    monkeypatch.setattr(bridge.time, "time", lambda: cur_wall[0])
+    monkeypatch.setattr(bridge, "snapshot", lambda: calls.append(cur_wall[0]) or {"rotation": {"state": "unavailable"}})
+    with bridge.server(0) as srv:
+        assert len(calls) == 1
+        assert srv._radar_next_boundary_ts == pytest.approx(t0 + 1.0)
+        srv.service_actions()
+        assert len(calls) == 1
+        # Cross enter-24h boundary (86401s -> 86400s) WITHOUT touching file
+        cur_wall[0] = t0 + 1.0
+        srv.service_actions()
+        assert len(calls) == 2
+        assert srv._radar_next_boundary_ts == pytest.approx(t0 + 900.0)
+        # Cross expires_at WITHOUT touching file
+        cur_wall[0] = t0 + 900.0
+        srv.service_actions()
+        assert len(calls) == 3
+        assert srv._radar_next_boundary_ts is None
+        # File touch at index 9 invalidates immediately
+        radar_path.write_text("{}", encoding="utf-8")
+        os.utime(radar_path, (t0 + 10, t0 + 10))
+        srv.service_actions()
+        assert len(calls) == 4

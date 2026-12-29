@@ -5,8 +5,12 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import pwd
 import re
 import shutil
+import stat
+import subprocess
+import sys
 import tempfile
 import tomllib
 from typing import Any
@@ -66,6 +70,21 @@ def atomic_write_bytes(path: Path, payload: bytes, mode: int = 0o600) -> Path:
 def atomic_write_json(path: Path, data: Any, mode: int = 0o600) -> Path:
     encoded = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     return atomic_write_bytes(path, encoded, mode=mode)
+
+
+def read_regular_file(path: Path, limit: int) -> bytes:
+    """Open once, without following links or waiting for a pipe writer."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= limit:
+            raise ValueError("invalid file size or type")
+        data = os.read(fd, limit + 1)
+        if not 0 < len(data) <= limit:
+            raise ValueError("invalid file size")
+        return data
+    finally:
+        os.close(fd)
 
 
 def read_json_dict(path: Path) -> dict[str, Any] | None:
@@ -232,3 +251,110 @@ def resolve_workbuddy_session(
             return c_val, b_val, u_val, label
 
     return None, None, None, "missing"
+
+
+def _is_real_user_home(home: Path | None) -> bool:
+    try:
+        account_home = Path(pwd.getpwuid(os.getuid()).pw_dir).expanduser().resolve()
+        return resolve_home(home).expanduser().resolve() == Path.home().expanduser().resolve() == account_home
+    except (KeyError, OSError, RuntimeError):
+        return False
+
+
+def get_claude_credentials_path(home: Path | None = None) -> Path:
+    override = os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
+    if override and _is_real_user_home(home):
+        return Path(override).expanduser() / ".credentials.json"
+    return resolve_home(home) / ".claude" / ".credentials.json"
+
+
+def _allow_macos_keychain(home: Path | None) -> bool:
+    return (sys.platform == "darwin"
+            and os.environ.get("AI_QUOTA_CLAUDE_KEYCHAIN", "").strip().lower() not in {"0", "false", "no"}
+            and not os.environ.get("CLAUDE_CONFIG_DIR", "").strip()
+            and _is_real_user_home(home))
+
+
+# Interaction policy is process-wide. Keep it local to a short-lived child.
+_KEYCHAIN_SCRIPT = """
+import ctypes as ct
+import sys
+
+security = ct.CDLL("/System/Library/Frameworks/Security.framework/Security")
+if security.SecKeychainSetUserInteractionAllowed(0) != 0:
+    sys.exit(1)
+service = b"Claude Code-credentials"
+read = sys.argv[1] == "read"
+size, ptr = ct.c_uint32(), ct.c_void_p()
+status = security.SecKeychainFindGenericPassword(
+    None, len(service), service, 0, None,
+    ct.byref(size) if read else None, ct.byref(ptr) if read else None, None)
+if status:
+    sys.exit(2 if status == -25300 else 1)
+if read:
+    try:
+        if not ptr.value or not 0 < size.value <= 65536:
+            sys.exit(1)
+        sys.stdout.buffer.write(ct.string_at(ptr, size.value))
+    finally:
+        security.SecKeychainItemFreeContent(None, ptr)
+"""
+
+
+def run_claude_keychain(mode: str, timeout: float) -> tuple[int, bytes]:
+    """Only the read mode can return data, through the parent's private pipe."""
+    child = subprocess.run([sys.executable, "-c", _KEYCHAIN_SCRIPT, mode], stdin=subprocess.DEVNULL,
+                           capture_output=True, timeout=min(3.0, timeout))
+    status = -25300 if child.returncode == 2 else child.returncode
+    return status, child.stdout if mode == "read" and status == 0 else b""
+
+
+def _claude_oauth(data: bytes) -> dict:
+    if not 0 < len(data) <= 65536:
+        raise ValueError("invalid profile size")
+    payload = json.loads(data)
+    oauth = payload.get("claudeAiOauth") if isinstance(payload, dict) else None
+    token = oauth.get("accessToken") if isinstance(oauth, dict) else None
+    if not isinstance(token, str) or not token.strip():
+        raise ValueError("invalid profile")
+    return oauth
+
+
+class ClaudeCredentials:
+    """Absence is distinct from a configured but unreadable local profile."""
+
+    def __init__(self, keychain_runner, monotonic):
+        self._run = keychain_runner
+        self._monotonic = monotonic
+        self._keychain_backoff_until = 0.0
+
+    def _lookup(self, home: Path | None, *, probe: bool, timeout: float) -> dict | None:
+        path = get_claude_credentials_path(home)
+        if os.path.lexists(path):
+            self._keychain_backoff_until = 0.0
+            return {} if probe else _claude_oauth(read_regular_file(path, 65536))
+        if not _allow_macos_keychain(home):
+            return None
+        if self._monotonic() < self._keychain_backoff_until:
+            raise ValueError("keychain unavailable")
+        try:
+            status, data = self._run("probe" if probe else "read", min(timeout, 3.0))
+            if status == -25300:
+                return None
+            if status != 0:
+                raise ValueError("unreadable keychain item")
+            result = {} if probe else _claude_oauth(data)
+        except (OSError, ValueError, RecursionError, subprocess.SubprocessError) as exc:
+            self._keychain_backoff_until = self._monotonic() + 1800.0
+            raise ValueError("keychain unavailable") from exc
+        self._keychain_backoff_until = 0.0
+        return result
+
+    def detect(self, home: Path | None) -> bool:
+        try:
+            return self._lookup(home, probe=True, timeout=3.0) is not None
+        except ValueError:
+            return True  # Configured, surface auth_required via fetch().
+
+    def read(self, home: Path | None, timeout: float) -> dict | None:
+        return self._lookup(home, probe=False, timeout=timeout)

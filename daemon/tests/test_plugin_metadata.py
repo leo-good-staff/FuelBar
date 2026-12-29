@@ -28,7 +28,7 @@ def demo(home):
     assert original == snapshot
     assert snapshot["auto_refresh"]["enabled"] is False
     registry = snapshot["provider_registry"]
-    assert len(registry) == 7 and registry[0]["id"] == "orbit"
+    assert len(registry) == 8 and registry[0]["id"] == "orbit"
     assert registry[0]["aliases"] == ["orb"]
     a, b = registry[0]["channels"]
     assert a["icon"] != b["icon"] and a["symbol"] == "△"

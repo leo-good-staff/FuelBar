@@ -24,6 +24,7 @@ from .config import (
     update_daemon_config,
 )
 from .credentials import get_config_dir, resolve_home
+from .proxy_guard import ProxyBlockedError
 from .runner import default_plugins, filter_plugins, run_daemon, run_refresh, update_auto_refresh_metadata
 from .scheduler import is_auto_refresh_enabled, is_screen_locked, set_auto_refresh_enabled
 from .store import RefreshLockedError, acquire_refresh_lock, daemon_log_path, load_snapshot, snapshot_path
@@ -196,6 +197,8 @@ def _cmd_accounts(args: argparse.Namespace) -> int:
                     codex_home=args.codex_home,
                     gemini_dir=args.gemini_dir,
                 )
+    except ProxyBlockedError:
+        result = {"accounts": [], "accounts_error": "source_unavailable", "message": "本地代理不可用"}
     except RefreshLockedError:
         result = {"accounts": [], "accounts_error": "locked"}
     except (ValueError, TypeError, OSError) as exc:

@@ -1,11 +1,11 @@
 <div align="center">
 
-# AIQuotaHUD · mac-ai-quota-widget
+# FuelBar · AIQuotaHUD
 
-**在 macOS 菜单栏看 AI 余量。悬停查看重置时间，切换账号，对比各渠道的剩余额度。**
+**FuelBar 是 Mac 菜单栏里的原生 AI 额度燃油表，可选装重置雷达和多模型配速路由，查看重置倒计时，按余量分配任务。**
 
-[![GitHub Stars](https://img.shields.io/github/stars/leo-good-staff/mac-ai-quota-widget?style=flat-square&logo=github&label=Stars&color=F59E0B)](https://github.com/leo-good-staff/mac-ai-quota-widget)
-[![最新发布版本](https://img.shields.io/github/v/release/leo-good-staff/mac-ai-quota-widget?style=flat-square&color=2563EB)](https://github.com/leo-good-staff/mac-ai-quota-widget/releases)
+[![GitHub Stars](https://img.shields.io/github/stars/leo-good-staff/FuelBar?style=flat-square&logo=github&label=Stars&color=F59E0B)](https://github.com/leo-good-staff/FuelBar)
+[![最新发布版本](https://img.shields.io/github/v/release/leo-good-staff/FuelBar?style=flat-square&color=2563EB)](https://github.com/leo-good-staff/FuelBar/releases)
 ![macOS 14+](https://img.shields.io/badge/macOS-14%2B-111827?style=flat-square&logo=apple&logoColor=white)
 ![Architecture](https://img.shields.io/badge/Arch-Apple%20Silicon%20%26%20Intel-2563EB?style=flat-square)
 ![Stack](https://img.shields.io/badge/Stack-SwiftUI%20%2B%20Python%203.11%2B-0EA5E9?style=flat-square)
@@ -15,7 +15,7 @@
 
 [English](README.md) | **简体中文**
 
-[快速开始](#快速开始) · [读懂余量](#读懂余量) · [语言包](#外置-json-语言包热插拔) · [周期配色](#周期配色) · [采集通道](#自定义采集通道) · [布局与图标](#布局与图标) · [支持渠道](#支持渠道一览) · [多账号与稳定性更新](#多账号与稳定性更新) · [工具箱与 MCP](#可扩展工具箱与-ai-原生工作流) · [架构](#架构与插件生态) · [快捷键](#交互快捷键)
+[快速开始](#快速开始) · [重置雷达](#热插拔重置雷达与-24h-临期拉满及纯月包防急烧) · [读懂余量](#读懂余量) · [语言包](#外置-json-语言包热插拔) · [周期配色](#周期配色) · [采集通道](#自定义采集通道) · [布局与图标](#布局与图标) · [支持渠道](#支持渠道一览) · [本地代理](#分渠道本地代理守卫) · [多账号与稳定性更新](#多账号与稳定性更新) · [工具箱与 MCP](#可扩展工具箱与-ai-原生工作流) · [架构](#架构与插件生态) · [快捷键](#交互快捷键)
 
 <p align="center">
 <picture>
@@ -33,16 +33,16 @@
 
 <sub>明暗两套展示图均用原生浮窗和合成数据生成。Antigravity 把 Gemini 和 Claude 并排显示，外层切号同时切换两栏。</sub>
 
-如果 AIQuotaHUD 帮你提前发现 5 小时或每周额度快用完了，欢迎[在 GitHub 点颗 ★](https://github.com/leo-good-staff/mac-ai-quota-widget)，让更多 Mac 开发者找到它。
+如果 FuelBar 帮你提前发现 5 小时或每周额度快用完了，欢迎[在 GitHub 点颗 ★](https://github.com/leo-good-staff/FuelBar)，让更多 Mac 开发者找到它。
 
 </div>
 
-## 为什么选择 AIQuotaHUD？
+## 为什么选择 FuelBar？
 
 | 功能 | 能帮你做什么 |
 |---|---|
 | 原生 macOS 浮窗 | 菜单栏小组件使用 SwiftUI，省去加载 Electron 运行时的内存开销。 |
-| 一屏查看七组余量 | 同心环展示 Codex、Gemini、Claude、Kimi、百炼、MiniMax 和 WorkBuddy 的余量，悬停可看重置时间。 |
+| 七个内置采集插件 | 同心环显示 Codex、Claude Code、Antigravity、Kimi、百炼、MiniMax 和 WorkBuddy 的余量。悬停可看重置时间。 |
 | 多账号隔离 | Codex 和 Antigravity 的 OAuth 登录资料按账号分目录保存。切换展示账号不会改变命令行工具的默认登录。 |
 | 本地存储 | 余量快照只保存在本机，文件仅本人可读写（`0600`）。应用不发送遥测数据。 |
 | 工具与语言扩展 | 可选装零依赖的模型上下文协议（MCP）服务和 Agent Skill 来添加工具。增删 JSON 语言包无需重启。 |
@@ -56,14 +56,13 @@
 首次安装可用一行命令将源码放在 `~/.local/src` 下并运行安装脚本。
 
 ```bash
-git clone --depth 1 https://github.com/leo-good-staff/mac-ai-quota-widget.git ~/.local/src/mac-ai-quota-widget && ~/.local/src/mac-ai-quota-widget/install.sh
+git clone --depth 1 https://github.com/leo-good-staff/FuelBar.git ~/.local/src/fuelbar && ~/.local/src/fuelbar/install.sh
 ```
 
 也可以在当前目录分步下载和安装。
 
 ```bash
-git clone https://github.com/leo-good-staff/mac-ai-quota-widget.git
-cd mac-ai-quota-widget
+git clone https://github.com/leo-good-staff/FuelBar.git && cd FuelBar
 ./install.sh
 ```
 
@@ -73,7 +72,7 @@ cd mac-ai-quota-widget
 2. 点右上角的 **上箭头** 折叠成同心圆胶囊。悬停圆环看明细，点右侧刷新按钮直接原地更新，点下箭头展开。
 3. 点 **编辑布局** 整理首页；从右键菜单或工具箱进入 **采集设置**，可自定义周期配色、渠道图标与采集通道。终端用户可运行 `ai-quota-tui --once` 查看同一份本地快照。
 
-**从旧版升级**时，先进入已有源码目录（一行安装的用户可运行 `cd ~/.local/src/mac-ai-quota-widget`），再执行 `git pull --ff-only && ./install.sh`。使用 MCP 的用户请加 `--with-mcp`。重新打开终端面板并重启已连接的 MCP 进程，再刷新一次，让各端读到新的渠道声明。
+**从旧版升级**时，先进入已有源码目录（按上方一行命令安装的用户可运行 `cd ~/.local/src/fuelbar`，旧版用户沿用原目录即可），再执行 `git pull --ff-only && ./install.sh`。使用 MCP 的用户请加 `--with-mcp`。重新打开终端面板并重启已连接的 MCP 进程，再刷新一次，让各端读到新的渠道声明。
 
 <details>
 <summary>安装选项与卸载</summary>
@@ -85,6 +84,7 @@ cd mac-ai-quota-widget
 | `--with-skill` | 安装开放式 Agent Skill 至 `~/.agents/skills/mac-ai-quota-widget`（可用 `--skill-dir` 指定路径） |
 | `--all` | 安装核心三件套 + MCP + Agent Skill |
 | `--with-ao-bridge` | 安装可选的多模型路由插件（需本机另行配置模型池） |
+| `--with-reset-radar` | 安装可选的[重置雷达](plugins/reset-radar/README.md)插件，`--all` 不包含此项 |
 | `--dry-run` | 仅预览安装步骤与路径，不修改本机系统与配置 |
 
 ```bash
@@ -98,6 +98,34 @@ cd mac-ai-quota-widget
 `--purge-config` 额外清理的范围限于上述配置目录。自定义图标、周期配色和布局偏好单独保存在本机。
 
 </details>
+
+## 热插拔重置雷达与 24h 临期拉满及纯月包防急烧
+
+首次安装可运行 `./install.sh --with-reset-radar`。
+已在使用 FuelBar 的用户可在仓库根目录运行 `./plugins/reset-radar/install.sh`，只安装雷达插件。
+浮窗和终端无需重启即可显示倒计时。
+
+**在哪里看**
+
+- 展开菜单栏浮窗（HUD），有重置时间的仪表下方会显示 `2d14h`、`42m` 等倒计时。在 `ai-quota-tui` 中，倒计时位于余量百分比右侧。尚未启用的 5 小时窗口显示「待激活」。
+- 卡片顶栏的 `⚡` 提示官方重置预告或兑换截止时间。`banked` 重置卡只提醒兑换倒计时，不会触发自动排空。
+
+插件默认把重置时间写入仅本人可读写的 `~/.config/ai-quota-hud/reset-radar.json`（权限 `0600`）。连续 15 分钟没有更新，界面和路由自动恢复常规模式。
+运行 `./plugins/reset-radar/install.sh --uninstall` 即可停用插件并清除它的全部文件，免重启恢复原有显示和路由。
+
+**24h 临期拉满如何生效**
+
+在可选的 [Agent Orchestrator（AO）桥接插件](plugins/ao-bridge/README.md)中开启配速后，AO 会在周或月额度重置前的最后 24 小时内，优先把新任务分给符合条件的临期账号。
+官方预告若给出精确的重置时刻和时区，也能在该时段触发升档。日窗和 5 小时窗重置本身不触发升档。
+
+- 总余量、对应周或月余量以及适用的折算周预算余量均须 `>5%`。如果有 `5h` 窗口，该窗口余量还须 `≥20%`。
+- AO 优先选择同一账号已授权且可用的旗舰模型，并调到模型支持的最高思考档。没有可用旗舰时，只把当前模型的思考档调到最高。
+
+**纯月包如何防止月初急烧**
+
+百炼 Token Plan、WorkBuddy 等没有原生周窗口的月包，即使未装雷达也能使用 AO 配速保护。
+开启渠道保护后，AO 同时看整月进度、按月总额 `25%` 折算的滚动周预算和 `8%` 的短窗预算。
+短窗预算只剩 `5%` 或更少时，AO 会优先把新任务分给其他账号。这是软避让，所有候选余量都低时仍可回退使用该账号，除非其滚动周预算已耗尽。
 
 ## 外置 JSON 语言包热插拔
 
@@ -160,16 +188,19 @@ JSON
 
 ## 支持渠道一览
 
-`ai-quota-daemon` 按本机已有登录状态或命令行工具探测渠道。下表列出六个内置采集插件，实际显示的周期以服务返回为准。
+`ai-quota-daemon` 按本机已有登录状态或命令行工具探测渠道。七个内置采集插件最多显示八个额度渠道。Antigravity 在同一张卡上分栏显示 Gemini 和第三方 Claude，原生 Claude Code 单独成卡。实际周期以服务返回为准。
 
-| 渠道 | 自动探测来源 | 展示周期与余额信息 |
+| 采集插件 | 自动探测来源 | 展示周期与余额信息 |
 |---|---|---|
 | **Codex** | `~/.codex/auth.json` | 通常为 5h / 周，也可识别日或月周期 |
+| **Claude Code**（Anthropic 原生） | 已登录 Claude Code 的 Claude.ai Pro、Max 或 Team 订阅（OAuth） | 只读采集 5 小时（`5h`）和周（`7d`）余量，未检测到账号时自动隐藏 |
 | **Antigravity (Gemini / Claude)** | `agy` CLI（`$AGY_BIN` / `PATH` / `~/.local/bin/agy`） | Gemini 与 Claude 双栏合卡，分别显示 5h 和周余量 |
 | **Kimi** | `~/.kimi/credentials/kimi-code.json`（支持静默续期） | 共享月总量 / 周 / 日 / 5h 余量与各自的重置时间 |
 | **阿里云百炼 (Token Plan)** | `bl` CLI（`$BL_BIN` / `PATH` / `~/.local/bin/bl`） | 月 / 周 / 5h 余量与积分余额（视返回字段而定） |
 | **MiniMax** | `$MINIMAX_CODING_API_KEY` / `~/.config/ai-quota-hud/minimax.json` / `~/.kimi/config.toml` | 周 / 5h 双周期额度与重置时间 |
 | **WorkBuddy** | 右键「连接 WorkBuddy」或工具箱内「WorkBuddy 账号连接」 | 月周期积分余量（剩余/总额）与重置日 |
+
+**原生 Claude Code**（`claude-code`）只读取已有登录信息，不会刷新或改写凭据。看到「需重登」时，请在 Claude Code 中重新登录。仅当本机已检测到原生账号时，重置雷达才会将 `@ClaudeDevs` 的公告显示在这张卡上。Antigravity 的第三方 Claude（`agy-claude`）使用独立额度，不受这些公告影响。
 
 Kimi 的「月」取自 `/coding/v1/usages` 的 `usages.limit_month_total`，余量为 `(1 - used_ratio) × 100%`。共享月总只取该项的 `reset_time`，缺失或无效时重置时间留空。总量已包含 Kimi 和 Kimi Code 的用量。`limit_month_code` 仅用于解释构成，不再单独扣减或参与最低余量计算。
 
@@ -262,40 +293,17 @@ command = "$HOME/.local/bin/ai-quota-mcp" # 请替换为 bash mcp/install.sh 打
 
 SwiftUI 浮窗、Rich 终端面板和 MCP 服务共用本地快照。采集服务在锁屏时暂停自动刷新，采集失败时可保留上次读数并标记过期。可选路由桥在线时，首页可显示独立的路由卡片，不占用折叠条的渠道位置。
 
-```mermaid
-flowchart TB
-    subgraph Providers["采集插件（自动探测 · 未配置隐藏）"]
-        P1["Codex"]
-        P2["Antigravity<br/>(Gemini / Claude)"]
-        P3["Kimi"]
-        P4["阿里云百炼"]
-        P5["MiniMax"]
-        P6["WorkBuddy"]
-        P7["自定义插件（可选）"]
-    end
-
-    Daemon["ai-quota-daemon<br/>并发调度 · 防抖防降级 · 锁屏暂停"]
-    Snap["~/.config/ai-quota-hud/quota-snapshot.json<br/>(v2 原子快照 · 0600 权限)"]
-
-    subgraph Views["原生双端视图 & AI 接口"]
-        HUD["AIQuotaHUD.app<br/>SwiftUI 菜单栏浮窗 · 工具箱"]
-        TUI["ai-quota-tui<br/>Rich 终端仪表盘"]
-        MCP["ai-quota-mcp<br/>stdio MCP 服务"]
-    end
-
-    Bridge["plugins/ao-bridge<br/>（可选路由预览插件）"]
-
-    Providers --> Daemon --> Snap
-    Snap --> HUD
-    Snap --> TUI
-    Snap --> MCP
-    Bridge -. "可选 /v1/snapshot" .-> HUD
-    Bridge -. "可选 /v1/snapshot" .-> TUI
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/zh-Hans/architecture-dark.png">
+  <source media="(prefers-color-scheme: light)" srcset="docs/assets/zh-Hans/architecture-light.png">
+  <img src="docs/assets/zh-Hans/architecture-light.png" alt="FuelBar 的七个内置插件经分渠道代理守卫和采集服务生成本地快照，浮窗、终端和 MCP 共用读数。重置雷达与路由桥可选装。">
+</picture>
 
 ### 添加采集插件
 
 在 [providers](daemon/ai_quota_daemon/providers/) 包内新增一个经过审查的 Python 文件，就能接入自定义服务。采集服务启动时自动发现同级模块。插件以采集服务的权限运行，只安装可信代码。
+
+开启代理守卫后，插件必须显式声明并使用 `proxy_route`。采集服务会跳过未声明该参数的旧插件，保留上次读数。
 
 一个插件可提供多个渠道，分别声明名称、有序周期和默认图标。采集服务将声明写入快照的 `provider_registry`，浮窗和终端据此展示，MCP 也能识别自定义周期。各端升级后，再添加插件只需安装模块、重启采集服务并刷新，无需重编浮窗。详见[贡献指南](CONTRIBUTING.md)和[双渠道示例](daemon/tests/fixtures/orbit.py)。
 
@@ -323,21 +331,37 @@ flowchart TB
 - `ai-quota-tui`：启动实时交互面板（`--once` 输出单帧退出、`--compact` 紧凑视图）
 - `r`：重载本地快照 &nbsp;|&nbsp; `R`：触发全渠道并发探测 &nbsp;|&nbsp; `p`：暂停/恢复自动刷新
 - `,` / `.` 切换展示账号，`s` 后按 `g` 切换语言，`/` 轮换角色池。
-- `s`：打开 / 关闭「采集设置」面板（`↑`/`↓` 或 `j`/`k` 选行，`-`/`+` 或 `[`/`]` 调整，`l`/`空格` 循环切换服务商的采集通道，`r`/`0` 恢复默认，`s`/`Esc` 返回）
+- `s`：打开 / 关闭「采集设置」面板（`↑`/`↓` 或 `j`/`k` 选行，`-`/`+` 或 `[`/`]` 调整，`l`/`空格` 在通道行切换采集通道，在[代理行](#分渠道本地代理守卫)开关代理，`r` 恢复默认，`0` 在代理行输入数字、在其他行恢复默认，`s`/`Esc` 返回）
 - `v`：切换完整/紧凑模式 &nbsp;|&nbsp; `Tab` / `[` / `]`：切换底部扩展面板或角色池（仅可选插件运行时生效） &nbsp;|&nbsp; `q` / `Esc`：退出
 
 </details>
 
 ## 采集热配置（`~/.config/ai-quota-hud/daemon-config.json`）
 
-采集通道及间隔（`polling_lanes`）、服务商的通道分配（`provider_lanes`）、超时与重试集中在一个可热加载的配置文件里；守护进程在快照 `provider_registry` 中动态同步所有已注册插件并在轮询间隙重读配置，**修改采集参数无需重启 LaunchAgent**。
+采集通道及间隔（`polling_lanes`）、服务商的通道分配（`provider_lanes`）、本地代理（`proxy`）、超时与重试集中在一个可热加载的配置文件里；守护进程在快照 `provider_registry` 中动态同步所有已注册插件并在轮询间隙重读配置，**修改采集参数无需重启 LaunchAgent**。
+
+### 分渠道本地代理守卫
+
+每个服务商都有独立开关和端口，默认关闭，沿用系统网络。开启后，采集服务通过 `127.0.0.1:<port>` 建立 HTTP `CONNECT` 隧道，并为命令行工具设置同一回环代理。**端口不通时，采集服务会跳过使用该端口的渠道，保留上次读数，绝不回退到直连。** 其他端口的渠道照常刷新。
+
+- **菜单栏浮窗** — 右键打开 **采集设置 → 渠道设置**，输入端口或点「读取系统代理」填入当前系统的本地 HTTP 或 HTTPS 代理端口。读取只填草稿。打开该服务商的开关，再点 **保存采集设置**。
+- **终端** — 在 `ai-quota-tui` 按 `s`，选中服务商的本地代理行。输入端口或按 `p` 读取系统代理端口，按 `Enter` 保存，再按 `空格` 或 `l` 开启。移到别行或退出会丢弃未确认的端口。
+- **配置文件** — 将下面的 `proxy` 配置合并到 `~/.config/ai-quota-hud/daemon-config.json`，保留其他设置。端口须为 `1` 到 `65535` 的整数，省略时默认 `7890`。修改在下轮采集生效。
+
+```json
+{
+  "proxy": {"codex": {"enabled": true, "port": 7892}}
+}
+```
+
+若代理软件已将不同监听端口绑定到不同地区的固定出口 IP，可让 Codex 使用 `7892`，再为 `claude-code` 指定 `7893`。同一服务商的所有账号共用端口，Antigravity 的两栏也共用一个端口。重置雷达不使用账号凭据，没有代理开关。
 
 ### 自定义采集通道
 
 - **默认值与范围**。默认提供 `fast`（快通道，300s / 5 分钟）与 `slow`（慢通道，600s / 10 分钟）；Antigravity 默认归属慢通道（超时 75s、重试 1 次），Codex 默认归属快通道（超时 30s、重试 1 次），百炼默认归属快通道（超时 30s、不重试），其余内置服务商归属快通道（超时 15s、不重试）。所有通道间隔均支持 **1–120 分钟（60–7200 秒）**，服务商超时 **5–180 秒**，重试 **0–3 次**。浮窗手动刷新截止时间按当前生效配置动态计算（`90s–360s`）。
 - **在浮窗中增删改与改派**。打开 **采集设置**，点 **+ 新增通道** 创建自定义通道；点铅笔图标改名（1–24 个可打印字符）或选择预设（`1`、`5`、`10`、`20`、`60` 分钟），用 `−` / `+` 调整分钟数。删除未占用的通道会立即移除；删除仍有服务商占用的通道时，会展开行内 **改派至** 下拉栏，选定目标通道后点 **确认删除**（至少保留一条通道）。
 - **按服务商下拉分配与保存**。在 **渠道设置** 中通过每个服务商的 **通道** 下拉菜单分配通道，完成后点 **保存采集设置** 热生效。绑定键稳定为 `provider_id` + `lane.id`，同一服务商的多个渠道（如 Antigravity 的 Gemini 与 Claude）共用一个采集计划。**恢复采集默认值** 会暂存重置为快、慢两条通道，保存后生效。
-- **保留 TUI 与 CLI**。在终端按 `s` 可调整已有通道间隔（1–120 分钟）、超时与重试，按 `l` / `空格` 在已有通道间循环分配（`r` / `0` 恢复为快、慢通道）。命令行先用 `ai-quota-daemon config get` 查看通道 ID，再用 `--lane PROVIDER=LANE_ID` 分配已有通道。新增、改名和删除自定义通道在浮窗「采集设置」中完成。
+- **保留 TUI 与 CLI**。在终端按 `s` 可调整已有通道间隔（1–120 分钟）、超时与重试，在通道行按 `l` / `空格` 循环分配已有通道。恢复采集默认值时也会关闭所有服务商的代理守卫。命令行先用 `ai-quota-daemon config get` 查看通道 ID，再用 `--lane PROVIDER=LANE_ID` 分配已有通道。新增、改名和删除自定义通道在浮窗「采集设置」中完成。
 - **锁与独立性**。三端共用 `daemon-config.json.lock` 文件锁，保留未知字段，不会覆盖损坏的 JSON；`fast` / `slow` 存在时继续兼容输出 `fast_interval_sec` / `slow_interval_sec`。周期配色（`period-colors.json`）与自定义图标同采集参数相互独立，手动刷新与自动刷新暂停状态也相互独立。
 
 ```bash
@@ -345,7 +369,7 @@ ai-quota-daemon config get                                   # 合并后的有�
 ai-quota-daemon config set --fast-interval 240 \
     --timeout antigravity=50 --retry kimi=2 \
     --lane bailian=slow                                      # 校验后原子写入（目录 0700 / 文件 0600）
-ai-quota-daemon config reset                                 # 恢复为默认快、慢两条通道
+ai-quota-daemon config reset                                 # 恢复默认快、慢通道并关闭代理守卫
 ```
 
 服务商支持 `agy` / `bailian` / `codebuddy` / `kimi-code` 等别名及合法自定义插件 ID。`--fast-interval` / `--slow-interval` 在 `fast` / `slow` 通道存在时可用。
@@ -359,9 +383,9 @@ ai-quota-daemon config reset                                 # 恢复为默认�
 
 ## 支持与参与
 
-想支持项目，欢迎在[仓库首页](https://github.com/leo-good-staff/mac-ai-quota-widget)点 **★ Star**。右键点击浮窗或菜单栏图标、打开工具箱，或在终端按 `s` 后按大写 `G`，都能找到仓库入口。应用只打开页面，是否点 Star 由你决定。
+想支持项目，欢迎在[仓库首页](https://github.com/leo-good-staff/FuelBar)点 **★ Star**。右键点击浮窗或菜单栏图标、打开工具箱，或在终端按 `s` 后按大写 `G`，都能找到仓库入口。应用只打开页面，是否点 Star 由你决定。
 
-希望支持新渠道，欢迎[提交 Issue](https://github.com/leo-good-staff/mac-ai-quota-widget/issues/new)，写明服务名称和想看的额度周期。也欢迎按[语言包说明](#外置-json-语言包热插拔)提交 `locales/<code>.json`，分享你的翻译。
+希望支持新渠道，欢迎[提交 Issue](https://github.com/leo-good-staff/FuelBar/issues/new)，写明服务名称和想看的额度周期。也欢迎按[语言包说明](#外置-json-语言包热插拔)提交 `locales/<code>.json`，分享你的翻译。
 
 ## License
 

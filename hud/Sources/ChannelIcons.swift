@@ -111,7 +111,8 @@ struct ChannelIcon: View {
         "kimi": ["#2563EB", "#06B6D4"],
         "alibabatokenplan": ["#6366F1", "#8B5CF6"],
         "minimax": ["#FF4D6D", "#FF758F"],
-        "workbuddy": ["#10B981", "#0EA5E9"]
+        "workbuddy": ["#10B981", "#0EA5E9"],
+        "claude-code": ["#D97757", "#B85A3A"]
     ].mapValues { $0.compactMap { PeriodRGB(hex: $0)?.color } }
 
     var body: some View {

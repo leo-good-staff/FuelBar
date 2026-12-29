@@ -162,3 +162,11 @@ python3 scripts/ao-pool.py pacing --show
 两种方式共用 `~/.ao/state/quota-pacing.json` 的 `deficit_guard_disabled_providers` 数组，缺省为空。可用 ID 为 `codex`、`agy-gemini`、`agy-claude`、`kimi-code`、`bailian`、`minimax`、`codebuddy`（WorkBuddy）。免保护会取消赤字扣分与纯月包滚动周预算限制，真实窗口的低余量判断和正常盈余升档仍生效。Kimi 月额触发护栏时，免保护后得分保持中性，周额盈余也不会触发升档。
 
 HUD 保存后调用本机 `POST /v1/snapshot/refresh` 立即重算，响应中的 `rotation_roles` 含更新后的候选分和 `pacing.deficit_guard_disabled`。命令行修改也可等下一次定时刷新。
+
+## 可选重置雷达 24h 临期拉满联动
+
+本插件可在未安装重置雷达时保持现有基线行为不变；检测到有效侧车 `${AI_QUOTA_HOME:-~/.config/ai-quota-hud}/reset-radar.json`（可用 `AI_QUOTA_RESET_RADAR_FILE` 覆盖，`O_NOFOLLOW` 单句柄限读 `<= 256 KiB`，要求 `schema_version == 1` 且 `generated_at <= now < expires_at <= generated_at + 7200`）时启用 24h 临期拉满：
+
+- **统一准入（放宽前判定）**：仅在未触发 `family_relaxed`、`model_relaxed` 与 `low_quota_relaxed` 时评估；须 `use_pacing` 与全局配速开启、`routing_effect == "normal"`、`quota_state in ("measured", "override")`、身份谓词已证（受管多号须配对绑定，未纳管单号须 `bound` / `daemon_snapshot` / `codebuddy` `widget_snapshot`）、总余量 `> 5.0%`、原始 `gauges` 冲突排除后的 `surge_windows` 短窗无读数或 `>= 20.0%`、存在未过期 `weekly`/`monthly` `> 5.0%` 且折算周预算 `> 5.0%`（不受免保护豁免）。
+- **零硬编码统一算子**：一段选桶收敛至临期桶子集沿用 D'Hondt 分流；二段从实时 `MODEL-POOLS.json` 跨四角色动态筛选同渠道本账号授权、未命中原始排除集且目标冷却核验通过的 `tier == "top"` 旗舰（`ao-agy` 同档优先 `-xhigh` 后缀并移除 `effort`），按二段 D'Hondt 选模并由 `model_capability` 自动取最高思考档与 `supports_fast`；`cmd_spawn` 严格锁发前复查同步校验升级目标冷却。
+- **桥接契约与时钟边界失效**：未命中或未装插件时 `pacing` 省略 `surge_24h` 与 `surge_eta_sec`；命中时增投 `surge_24h: true` 与 `surge_eta_sec: 1..86400`。`dashboard.py` 在 `snapshot_inputs()` 末尾追加索引 `9` 并跟踪 `radar_next_boundary_ts`（覆盖到期与 `target_at - 86400` 入窗边界），跨边界无文件变动亦重算。

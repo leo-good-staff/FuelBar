@@ -152,13 +152,17 @@ def test_compute_pacing_weekly_urgent_and_moderate_and_deficit(pool):
 
 
 def test_compute_pacing_monthly_bailian_deficit_severe_and_end_surplus(pool):
-    for days, rem, state, tier in [(20, 4.9, "deficit_severe", None), (15, 35, "deficit", None),
-                                   (4, 35, "surplus_urgent", "urgent")]:
+    for days, rem, state, tier, mult in [
+        (20, 4.9, "deficit_severe", None, 0.25),
+        (15, 35, "deficit_severe", None, 0.25),
+        (15, 47, "deficit", None, 0.625),
+        (4, 35, "surplus_urgent", "urgent", 1.0),
+    ]:
         rec = _view("bailian", rem, period="monthly", reset_at=NOW+days*DAY, cycle_pct=rem)
         p = pool.compute_pacing(rec, NOW)
         assert (p["state"], p["boost_tier"], p["days_left"]) == (state, tier, days)
         assert p["score_delta"] == 0 and p["surplus_pct"] == round(rem-days/30*100, 1)
-        assert p["mult"] == pytest.approx(max(0.25, min(1, rem/100*30/days)))
+        assert p["mult"] == pytest.approx(mult)
 
 
 def test_apply_surplus_boost_all_providers_and_immutability(pool):
@@ -780,10 +784,22 @@ def test_runway_calendar_and_week_equivalence(pool, date, days):
     from datetime import datetime
     end = datetime.fromisoformat(date+"T00:00:00+00:00").timestamp()
     assert pool._calendar_month_duration_sec(end) == days*DAY
-    for period, duration in (("weekly", 7), ("monthly", days)):
-        row = {period+"_remaining_pct": 30, period+"_reset_at": end}
-        p = pool.compute_pacing(row, end-duration*DAY/2)
-        assert p["rho"] == pytest.approx(0.6, abs=1e-6)
+    p_wk_surp = pool.compute_pacing({"weekly_remaining_pct": 60, "weekly_reset_at": end}, end - 7 * DAY / 2)
+    p_mo_surp = pool.compute_pacing({"monthly_remaining_pct": 60, "monthly_reset_at": end}, end - days * DAY / 2)
+    assert p_wk_surp["rho"] == pytest.approx(1.2, abs=1e-6)
+    assert p_mo_surp["rho"] == pytest.approx(1.2, abs=1e-6)
+    assert abs(p_wk_surp["rho"] - p_mo_surp["rho"]) <= 1e-6
+    ts_half = end - days * DAY / 2
+    p_wk_def = pool.compute_pacing({"weekly_remaining_pct": 30, "weekly_reset_at": end}, end - 7 * DAY / 2)
+    p_dual_def = pool.compute_pacing(
+        {"weekly_remaining_pct": 30, "weekly_reset_at": ts_half + 7 * DAY / 2,
+         "monthly_remaining_pct": 30, "monthly_reset_at": end},
+        ts_half,
+    )
+    assert p_wk_def["rho"] == pytest.approx(0.6, abs=1e-6)
+    assert abs(p_wk_def["rho"] - p_dual_def["rho"]) <= 1e-6
+    p_mo_def = pool.compute_pacing({"monthly_remaining_pct": 30, "monthly_reset_at": end}, ts_half)
+    assert p_mo_def["rho"] == 0.0
 
 
 def test_runway_burst_expiry_and_kimi(pool, monkeypatch):
@@ -899,7 +915,8 @@ def test_guard_settings_and_cli(pool, tmp_path, monkeypatch):
 
 @pytest.mark.parametrize("provider,period,days,pct,monthly,state", [
     ("codex", "weekly", 5, 30, None, "deficit_severe"),
-    ("bailian", "monthly", 15, 35, None, "deficit"),
+    ("bailian", "monthly", 15, 35, None, "deficit_severe"),
+    ("bailian", "monthly", 15, 47, None, "deficit"),
     ("bailian", "monthly", 20, 20, None, "deficit_severe"),
     ("kimi-code", "weekly", 1, 95, 20, "deficit"),
     ("kimi-code", "weekly", 1, 95, 10, "deficit_severe"),
@@ -1032,9 +1049,9 @@ def test_bucket_replay(pool, monkeypatch, role, weights):
             for p,w in zip(providers,weights):
                 assert abs(shares[p]-w/sum(weights)) <= 0.04
         elif cap == 1:
-            assert shares["codebuddy"] <= 0.235
+            assert shares["codebuddy"] == 0.0
         else:
-            assert 0.14 <= shares["codebuddy"] <= 0.21
+            assert shares["codebuddy"] == 0.0
     cfg["rho_max"] = 1
     for seed in range(10):
         assert replay(False,[2],seed) == replay(False,[2,2],seed) == replay(False,[2,2,1],seed)
@@ -1096,15 +1113,19 @@ def test_monthly_week_guard_selection_and_fallback(pool, budget_pool):
     assert [chosen] == candidates == budget_pool["worker"][1:]
     assert meta["low_quota_skipped"] == [{"provider": "codebuddy", "model": "cb", "remaining_pct": 26.0}]
     assert not meta["low_quota_relaxed"]
-    for pct in (4, 0):
-        quotas["codex"]["remaining_pct"] = pct
-        chosen, _, _, _, meta = pool.select_candidate(*args, quotas=quotas, active_counts={})
-        assert chosen["model"] == "cb" and meta["low_quota_relaxed"]
-        assert meta["chosen_remaining_pct"] == 26.0
-        assert all(item["provider"] != "codebuddy" for item in meta["low_quota_skipped"])
+    quotas["codex"]["remaining_pct"] = 4
+    chosen, _, _, _, meta = pool.select_candidate(*args, quotas=quotas, active_counts={})
+    assert chosen["model"] == "gpt" and meta["low_quota_relaxed"]
+    assert meta["chosen_remaining_pct"] == 4
+    assert all(item["provider"] != "codebuddy" for item in meta["low_quota_skipped"])
+    quotas["codex"]["remaining_pct"] = 0
+    chosen, _, _, _, meta = pool.select_candidate(*args, quotas=quotas, active_counts={})
+    assert chosen["model"] == "cb" and meta["low_quota_relaxed"]
+    assert meta["chosen_remaining_pct"] == 26.0
+    assert all(item["provider"] != "codebuddy" for item in meta["low_quota_skipped"])
     pacing = meta["pacing"]
     assert pacing["label"].endswith("·周额耗尽")
-    assert pacing["rho"] == pacing["mult"] == pytest.approx(0.26 * 30 / 15, abs=1e-6)
+    assert pacing["rho"] == 0.0 and pacing["mult"] == 0.25
 
 
 def test_monthly_week_exhausted_never_leaks_via_exclude_family(pool, monkeypatch):
@@ -1180,7 +1201,9 @@ def test_monthly_week_budget(pool, budget_pool, days, pct, equiv):
     quotas = {"codebuddy": rec, "codex": {"remaining_pct": 58}}
     _, candidates, *_ = pool.select_candidate(budget_pool, "worker", set(), set(), {},
                                               quotas=quotas, active_counts={})
-    assert (budget_pool["worker"][0] in candidates) == (equiv > 5)
+    assert (budget_pool["worker"][0] in candidates) == (
+        equiv > 5 and round(pool.monthly_short_equiv_pct(rec, NOW), 9) > 5
+    )
 
 
 @pytest.mark.parametrize("mode", ["exempt", "disabled", "no_pacing", "native_week"])
@@ -1357,3 +1380,303 @@ def test_surplus_boost_pool_boundary_guard(pool, tmp_path, monkeypatch):
     rot = json.loads(buf.getvalue())["roles"]["worker"]
     assert rot["current"][0]["pacing"]["boost_preview"] is None
     assert [p["model"] for p in rot["next_picks"]] == ["gemini-helium-xhigh", "gemini-helium-xhigh"]
+
+
+def test_subhorizon_constants_and_math_invariants(pool):
+    import random
+    from datetime import datetime
+
+    assert pool.MONTHLY_WEEKLY_BUDGET_PCT == 25.0
+    assert pool.MONTHLY_SHORT_BUDGET_PCT == 8.0
+
+    end30 = datetime.fromisoformat("2026-12-19T00:00:00+00:00").timestamp()
+    end31 = datetime.fromisoformat("2027-01-29T00:00:00+00:00").timestamp()
+    assert pool._calendar_month_duration_sec(end30) == 30 * DAY
+    assert pool._calendar_month_duration_sec(end31) == 31 * DAY
+
+    valid_rec = {"remaining_pct": 80.0, "monthly_remaining_pct": 80.0, "monthly_reset_at": end30}
+    ts_half = end30 - 15 * DAY
+    for bad_rec in (None, [], "bad", 42):
+        assert pool.monthly_subhorizon_equiv_pct(bad_rec, ts_half, 8.0) is None
+    for bad_h in (None, True, False, 0, 0.0, -5.0, 100.1, float("nan"), float("inf"), "8"):
+        assert pool.monthly_subhorizon_equiv_pct(valid_rec, ts_half, bad_h) is None
+
+    def _old_wk_equiv(rem: float, left: float) -> float:
+        t_pct = left * 100.0
+        floor_pct = max(0.0, t_pct - 25.0)
+        span_pct = max(1e-6, min(25.0, t_pct))
+        return max(0.0, min(100.0, (float(rem) - floor_pct) / span_pct * 100.0))
+
+    # 1. 30d 月包整秒等进度线 1000 点：直返区间 IEEE-754 逐位恒等（0 ULP）
+    direct_count = 0
+    for i in range(1, 1001):
+        rem = i / 10.0
+        secs = 2592 * i
+        ts = end30 - secs
+        left = min(1.0, secs / (30 * DAY))
+        t_pct = left * 100.0
+        rho_mo = min(3.0, (rem / 100.0) / max(left, pool.TL_FLOOR))
+        rec = {"remaining_pct": rem, "monthly_remaining_pct": rem, "monthly_reset_at": end30}
+        p = pool.compute_pacing(rec, ts)
+        if float(rem) >= t_pct or t_pct <= 8.0:
+            direct_count += 1
+            assert p["rho"].hex() == rho_mo.hex()
+        else:
+            assert p["rho"] <= rho_mo
+        assert pool.monthly_weekly_equiv_pct(rec, ts).hex() == _old_wk_equiv(rem, left).hex()
+        assert pool.monthly_short_equiv_pct(rec, ts) == pool.monthly_subhorizon_equiv_pct(rec, ts, 8.0)
+    assert direct_count > 0
+
+    # 2. >= 10000 点网格 + 随机样本：0 ULP 直返、无假升档、固定 t_pct 下随 rem 单调不降
+    samples: list[tuple[float, float]] = []
+    for t_idx in range(1, 101):
+        left = t_idx / 100.0
+        for r_idx in range(0, 101, 2):
+            samples.append((left, float(r_idx)))
+    rng = random.Random(14)
+    for _ in range(6000):
+        samples.append((rng.uniform(1e-4, 1.0), rng.uniform(0.0, 100.0)))
+    assert len(samples) >= 10000
+    for left, rem in samples:
+        ts = end30 - left * 30 * DAY
+        left_eff = min(1.0, (end30 - ts) / (30 * DAY))
+        t_pct = left_eff * 100.0
+        rho_mo = min(3.0, (rem / 100.0) / max(left_eff, pool.TL_FLOOR))
+        rec = {"remaining_pct": rem, "monthly_remaining_pct": rem, "monthly_reset_at": end30}
+        p = pool.compute_pacing(rec, ts)
+        if float(rem) >= t_pct or t_pct <= 8.0:
+            assert p["rho"].hex() == rho_mo.hex()
+        else:
+            assert p["rho"] <= rho_mo
+            assert p["rho"] <= 1.0 + 1e-12
+            assert p["boost_tier"] is None
+        if rem <= 99.99:
+            rec_hi = {"remaining_pct": rem + 0.01, "monthly_remaining_pct": rem + 0.01, "monthly_reset_at": end30}
+            p_hi = pool.compute_pacing(rec_hi, ts)
+            assert p_hi["rho"] >= p["rho"]
+        assert pool.monthly_weekly_equiv_pct(rec, ts) == pool.monthly_subhorizon_equiv_pct(rec, ts, 25.0)
+
+    # 3. 拼接点 t_pct in {25.0, 8.0} 左右极限差 <= 1e-9（C0 连续）
+    eps = 1e-10
+    for stitch in (25.0, 8.0):
+        ts_lo = end30 - ((stitch - eps) / 100.0) * 30 * DAY
+        ts_hi = end30 - ((stitch + eps) / 100.0) * 30 * DAY
+        for r_idx in range(0, 1001):
+            rem = r_idx / 10.0
+            rec = {"remaining_pct": rem, "monthly_remaining_pct": rem, "monthly_reset_at": end30}
+            rho_lo = pool.compute_pacing(rec, ts_lo)["rho"]
+            rho_hi = pool.compute_pacing(rec, ts_hi)["rho"]
+            assert abs(rho_hi - rho_lo) <= 1e-9
+
+    # 4. t_pct=98.06% 与月初急烧场景（30.4/31, 86.84%）
+    ts_9806 = end31 - 0.9806 * 31 * DAY
+    p_330 = pool.compute_pacing(_view("bailian", 96.70, period="monthly", reset_at=end31, cycle_pct=96.70), ts_9806)
+    assert p_330["rho"] == pytest.approx(0.830, abs=1e-6)
+    assert p_330["state"] == "deficit"
+
+    p_600 = pool.compute_pacing(_view("bailian", 94.00, period="monthly", reset_at=end31, cycle_pct=94.00), ts_9806)
+    assert p_600["rho"] == pytest.approx(0.4925, abs=1e-6)
+    assert p_600["state"] == "deficit_severe"
+
+    ts_issue7 = end31 - 30.4 * DAY
+    rec_issue7 = _view("bailian", 86.84, period="monthly", reset_at=end31, cycle_pct=86.84)
+    p_issue7 = pool.compute_pacing(rec_issue7, ts_issue7)
+    assert p_issue7["rho"] == 0.0
+    assert p_issue7["mult"] == 0.25
+    assert p_issue7["state"] == "deficit_severe"
+    assert p_issue7["surplus_pct"] == -11.2
+    assert p_issue7["label"].endswith("·短窗透支")
+    cfg = pool.load_pacing_config()
+    assert pool._monthly_budget_guard_detail(rec_issue7, ts_issue7, cfg, "bailian", True) == ("low_quota", "short_low")
+    assert pool._weekly_budget_skip(rec_issue7, ts_issue7, cfg, "bailian", True) == "low_quota"
+
+
+def test_monthly_short_budget_calendars_boundary_healing_and_relaxed(pool, budget_pool, pools_file, monkeypatch, capsys):
+    from argparse import Namespace
+    from datetime import datetime
+
+    cfg = pool.load_pacing_config()
+    # 1. 四种日历月 28/29/30/31d 在 t_pct=98.06% 下：90.46% 4/4 必拦，90.47% 全放行
+    for date, days in (("2026-03-01", 28), ("2026-03-29", 29), ("2026-12-19", 30), ("2027-01-29", 31)):
+        end = datetime.fromisoformat(date + "T00:00:00+00:00").timestamp()
+        assert pool._calendar_month_duration_sec(end) == days * DAY
+        ts = end - 0.9806 * days * DAY
+        monkeypatch.setattr(time, "time", lambda t=ts: t)
+
+        rec_block = _view("codebuddy", 90.46, period="monthly", reset_at=end, cycle_pct=90.46)
+        assert round(pool.monthly_short_equiv_pct(rec_block, ts), 9) == 5.0
+        assert pool._monthly_budget_guard_detail(rec_block, ts, cfg, "codebuddy", True) == ("low_quota", "short_low")
+        p_block = pool.compute_pacing(rec_block, ts, provider="codebuddy")
+        assert p_block["label"].endswith("·短窗透支")
+
+        quotas_block = {"codebuddy": rec_block, "codex": {"remaining_pct": 58}}
+        _, cands_b, _, _, meta_b = pool.select_candidate(
+            budget_pool, "worker", set(), set(), {}, quotas=quotas_block, active_counts={},
+        )
+        assert cands_b == budget_pool["worker"][1:]
+        assert meta_b["low_quota_skipped"] == [{"model": "cb", "provider": "codebuddy", "remaining_pct": 90.46}]
+
+        monkeypatch.setattr(pool, "routing_inputs", lambda *a, q=quotas_block, **kw: (budget_pool, q, {}))
+        args_txt = Namespace(pools=str(pools_file), role="worker", json=False, dashboard=True, cache_only=True)
+        assert pool.cmd_list(args_txt) == 0
+        out_txt = capsys.readouterr().out
+        assert "low-quota(burst<=5%, auto-skip)" in out_txt
+        assert "low-quota(week<=5%, auto-skip)" not in out_txt
+
+        args_json = Namespace(pools=str(pools_file), role="worker", json=True, dashboard=True, cache_only=True)
+        assert pool.cmd_list(args_json) == 0
+        cb_json = json.loads(capsys.readouterr().out)["roles"]["worker"][0]
+        assert set(cb_json.keys()) == {
+            "resolved_account", "channel", "provider", "model", "effort", "fast", "family", "weight",
+            "used_in_window", "active_running", "rotation_score", "bucket_used", "skip_reason",
+            "enabled", "quota_remaining_pct", "quota_reset_local", "cooldown_remaining_sec", "cooldown_reason",
+        }
+        assert cb_json["skip_reason"] == "low_quota"
+
+        rec_pass = _view("codebuddy", 90.47, period="monthly", reset_at=end, cycle_pct=90.47)
+        assert pool.monthly_short_equiv_pct(rec_pass, ts) == pytest.approx(5.125, abs=1e-6)
+        assert pool._monthly_budget_guard_detail(rec_pass, ts, cfg, "codebuddy", True) == (None, None)
+        _, cands_p, _, _, meta_p = pool.select_candidate(
+            budget_pool, "worker", set(), set(), {}, quotas={"codebuddy": rec_pass, "codex": {"remaining_pct": 58}},
+            active_counts={},
+        )
+        assert budget_pool["worker"][0] in cands_p and not meta_p["low_quota_skipped"]
+
+    # 2. 基于 30.4/31 未舍入时钟静置 27.0h 免状态自动恢复
+    end31 = datetime.fromisoformat("2027-01-29T00:00:00+00:00").timestamp()
+    ts_start = end31 - 30.4 * DAY
+    rec_heal = _view("bailian", 86.84, period="monthly", reset_at=end31, cycle_pct=86.84)
+    assert pool.monthly_short_equiv_pct(rec_heal, ts_start) == 0.0
+    assert pool._monthly_budget_guard_detail(rec_heal, ts_start, cfg, "bailian", True) == ("low_quota", "short_low")
+    ts_healed = ts_start + 27.0 * 3600.0
+    assert pool.monthly_short_equiv_pct(rec_heal, ts_healed) == pytest.approx(5.0564516129, abs=1e-6)
+    assert pool._monthly_budget_guard_detail(rec_heal, ts_healed, cfg, "bailian", True) == (None, None)
+    p_healed = pool.compute_pacing(rec_heal, ts_healed, provider="bailian")
+    assert p_healed["state"] == "deficit_severe" and p_healed["mult"] == 0.25
+    assert "·短窗透支" not in p_healed["label"]
+
+    # 3. 保留 week_low / week_exhausted 标签与硬耗尽语义，且短窗透支在全池 <=5% 时走 low_quota_relaxed
+    monkeypatch.setattr(time, "time", lambda: NOW)
+    rec_wk_low = _view("codebuddy", 26.0, period="monthly", reset_at=NOW + 15 * DAY, cycle_pct=26.0)
+    assert pool._monthly_budget_guard_detail(rec_wk_low, NOW, cfg, "codebuddy", True) == ("low_quota", "week_low")
+    assert pool.compute_pacing(rec_wk_low, NOW, provider="codebuddy")["label"].endswith("·周额耗尽")
+    rec_wk_ex = _view("codebuddy", 63.6, period="monthly", reset_at=NOW + 28.9 * DAY, cycle_pct=63.6)
+    assert pool._monthly_budget_guard_detail(rec_wk_ex, NOW, cfg, "codebuddy", True) == ("exhausted", "week_exhausted")
+    assert pool.compute_pacing(rec_wk_ex, NOW, provider="codebuddy")["label"].endswith("·周额耗尽")
+
+    monkeypatch.setattr(time, "time", lambda: ts_start)
+    quotas_all_low = {"codebuddy": _view("codebuddy", 86.84, period="monthly", reset_at=end31, cycle_pct=86.84),
+                      "codex": {"remaining_pct": 4}}
+    chosen, _, _, _, meta_rel = pool.select_candidate(
+        budget_pool, "worker", set(), set(), {}, quotas=quotas_all_low, active_counts={},
+    )
+    assert meta_rel["low_quota_relaxed"] is True
+    assert chosen["model"] == "gpt"
+    assert all(item["provider"] != "codebuddy" for item in meta_rel["low_quota_skipped"])
+    heavy_pool = {"worker": [
+        {"channel": "codebuddy-cli", "model": "cb", "weight": 5, "resolved_account": "default"},
+        {"channel": "ao-codex", "model": "gpt", "weight": 1, "resolved_account": "default"},
+    ]}
+    chosen_h, _, _, _, meta_h = pool.select_candidate(
+        heavy_pool, "worker", set(), set(), {}, quotas=quotas_all_low, active_counts={},
+    )
+    assert meta_h["low_quota_relaxed"] is True and chosen_h["model"] == "cb"
+    quotas_all_low["codex"]["remaining_pct"] = 0
+    chosen_0, _, _, _, meta_0 = pool.select_candidate(
+        budget_pool, "worker", set(), set(), {}, quotas=quotas_all_low, active_counts={},
+    )
+    assert meta_0["low_quota_relaxed"] is True and chosen_0["model"] == "cb"
+
+    # 4. 6 组 test_monthly_week_budget 存活向量为 [False, False, True, False, False, True]
+    monkeypatch.setattr(time, "time", lambda: NOW)
+    survivors = []
+    for days, pct in ((28.9, 63.6), (30.1, 85.9), (2.9, 6), (15, 26.25), (15, 26.26), (1, 95)):
+        rec = {"remaining_pct": pct, "monthly_remaining_pct": pct, "monthly_reset_at": NOW + days * DAY}
+        _, cands, *_ = pool.select_candidate(
+            budget_pool, "worker", set(), set(), {}, quotas={"codebuddy": rec, "codex": {"remaining_pct": 58}},
+            active_counts={},
+        )
+        survivors.append(budget_pool["worker"][0] in cands)
+    assert survivors == [False, False, True, False, False, True]
+
+
+def test_subhorizon_native_week_isolation_and_cr013_surge_compat(pool):
+    from datetime import datetime, timezone
+
+    def _iso(ts: float) -> str:
+        return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    end31 = datetime.fromisoformat("2027-01-29T00:00:00+00:00").timestamp()
+    end28 = datetime.fromisoformat("2026-03-01T00:00:00+00:00").timestamp()
+    cfg = pool.load_pacing_config()
+
+    # 1. 含有效原生 weekly 窗时 0 影响；weekly_reset_at <= ts 过期时回落纯月包保护
+    ts = end31 - 30.4 * DAY
+    rec_dual = {
+        "provider": "kimi-code",
+        "remaining_pct": 86.84,
+        "weekly_remaining_pct": 95.0,
+        "weekly_reset_at": ts + 5 * DAY,
+        "monthly_remaining_pct": 86.84,
+        "monthly_reset_at": end31,
+    }
+    assert pool.monthly_weekly_equiv_pct(rec_dual, ts) is None
+    assert pool.monthly_short_equiv_pct(rec_dual, ts) is None
+    assert pool._monthly_budget_guard_detail(rec_dual, ts, cfg, "kimi-code", True) == (None, None)
+    p_dual = pool.compute_pacing(rec_dual, ts, provider="kimi-code")
+    raw_rho_mo = (86.84 / 100.0) / (30.4 / 31.0)
+    assert p_dual["rho"] == pytest.approx(raw_rho_mo, abs=1e-9)
+
+    rec_expired_wk = dict(rec_dual, weekly_reset_at=ts)
+    assert pool.monthly_short_equiv_pct(rec_expired_wk, ts) == 0.0
+    assert pool._monthly_budget_guard_detail(rec_expired_wk, ts, cfg, "kimi-code", True) == ("low_quota", "short_low")
+    p_exp = pool.compute_pacing(rec_expired_wk, ts, provider="kimi-code")
+    assert p_exp["rho"] == 0.0 and p_exp["state"] == "deficit_severe"
+
+    # 2. 月末 <=24h 联动 24h 临期冲刺 surge_24h=True 100% 放行（10h/31d 75% 与 20h/28d 5.1%）
+    pools = {"worker": [
+        {"channel": "ao-kimi", "harness": "kimi", "model": "bailian/qwen4-max", "effort": "on", "family": "qwen", "weight": 3, "enabled": True, "resolved_account": "default"},
+        {"channel": "ao-codex", "harness": "codex", "model": "gpt-6.2-sol", "effort": "high", "family": "openai", "weight": 2, "enabled": True, "resolved_account": "default"},
+    ]}
+    for end, eta_h, rem, exp_rho in (
+        (end31, 10.0, 75.0, 3.0),
+        (end28, 20.0, 5.1, (5.1 / 100.0) / (20.0 / (28.0 * 24.0))),
+    ):
+        ts_surge = end - eta_h * 3600.0
+        bl_view = {
+            "provider": "bailian",
+            "routing_effect": "normal",
+            "quota_state": "measured",
+            "identity_state": "bound",
+            "remaining_pct": rem,
+            "monthly_remaining_pct": rem,
+            "monthly_reset_at": end,
+            "cycle_period": "monthly",
+            "cycle_reset_at": end,
+            "cycle_remaining_pct": rem,
+        }
+        assert pool.monthly_short_equiv_pct(bl_view, ts_surge) == 100.0
+        assert pool.monthly_weekly_equiv_pct(bl_view, ts_surge) == 100.0
+        assert pool._monthly_budget_guard_detail(bl_view, ts_surge, cfg, "bailian", True) == (None, None)
+        p_s = pool.compute_pacing(bl_view, ts_surge, provider="bailian")
+        assert p_s["rho"] == pytest.approx(exp_rho, abs=1e-9)
+        radar = {
+            "schema_version": 1,
+            "generated_at": _iso(ts_surge),
+            "expires_at": _iso(ts_surge + 900.0),
+            "external_status": "ok",
+            "channels": {},
+            "ao_surge": {"providers": {}, "quota_buckets": {"bailian::default": {"monthly": _iso(end)}}},
+        }
+        quotas = {"bailian": bl_view, "codex": {"provider": "codex", "remaining_pct": 50.0, "routing_effect": "normal", "quota_state": "measured"}}
+        ok, eta_sec = pool._bucket_reset_surge(
+            pools["worker"][0], bl_view, "bailian", quotas, radar, cfg, ts_surge, use_pacing=True,
+        )
+        assert ok is True and eta_sec == int(eta_h * 3600.0)
+        _, _, _, _, meta = pool._select_candidate_unlocked(
+            pools, "worker", set(), set(), {}, quotas=quotas, use_quota=True, use_pacing=True,
+            use_rotation=True, active_counts={}, now=ts_surge, radar=radar, deterministic=True,
+        )
+        assert meta["chosen_provider"] == "bailian"
+        assert meta["pacing"]["surge_24h"] is True
+        assert meta["pacing"]["surge_eta_sec"] == int(eta_h * 3600.0)

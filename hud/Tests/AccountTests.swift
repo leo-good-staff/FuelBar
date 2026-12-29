@@ -99,7 +99,7 @@ struct AccountTests {
         precondition(source.contains(#"selected ? L10n.tr("当前显示") : L10n.tr("设为显示")"#))
         precondition(source.contains(".help(L10n.tr(\"\(help)\"))"))
         precondition(L10n.tr("当前显示") == "Showing" && L10n.tr("设为显示") == "Show in HUD")
-        precondition(HUDContextMenu.githubURL.absoluteString == "https://github.com/leo-good-staff/mac-ai-quota-widget")
+        precondition(HUDContextMenu.githubURL.absoluteString == "https://github.com/leo-good-staff/FuelBar")
         precondition(L10n.tr("★ 在 GitHub 点 Star…") == "★ Star on GitHub…")
         precondition(L10n.tr("觉得好用？去 GitHub 点颗 Star 支持开源") == "Enjoying AIQuotaHUD? Star on GitHub")
         precondition(L10n.tr(help) == "Only changes which account's quota the HUD shows. The CLI default login is unchanged.")

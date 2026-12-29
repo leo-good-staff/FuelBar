@@ -392,6 +392,19 @@ struct L10nTests {
                 }
             }
         }
+        // Reset-radar keys ship in both consumer shards with byte-identical English.
+        let radarKeys = ["待激活": "Ready", "已重置": "Reset", "🔥 24h冲刺": "🔥 24h Surge",
+                         "🔥 24h冲刺 ↑{0}": "🔥 24h Surge ↑{0}", "🔥24h ↑升档": "🔥24h ↑Max",
+                         "🔥24h 满配": "🔥24h Max", "官方重置预告：{0}": "Official reset in {0}",
+                         "重置卡截止：{0}": "Banked reset expires in {0}"]
+        for name in ["core.json", "tui.json"] {
+            let shard = try JSONSerialization.jsonObject(with: Data(contentsOf: directory.appendingPathComponent(name)))
+                as! [String: Any]
+            let messages = shard["messages"] as! [String: String]
+            for (key, value) in radarKeys {
+                check(messages[key] == value, "\(name) carries \(key)")
+            }
+        }
         let english = catalog.packs["en"]!.messages
         let sources = try fm.contentsOfDirectory(at: URL(fileURLWithPath: "Sources"), includingPropertiesForKeys: nil)
         var count = 0

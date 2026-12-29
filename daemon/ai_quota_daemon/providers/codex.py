@@ -45,6 +45,7 @@ from ..credentials import (
     resolve_home,
     sanitize_error_text,
 )
+from ..proxy_guard import ProxyBlockedError, ProxyRoute, cli_env, request_via_tunnel, route_kwargs
 from ..schema import GaugeWindow, clamp_pct, parse_iso_or_epoch, sort_and_dedupe_gauges, to_utc_iso, utc_iso
 
 WHAM_USAGE_URL = "https://chatgpt.com/backend-api/wham/usage"
@@ -114,7 +115,8 @@ def _parse_wham_window(
     )
 
 
-def _fetch_wham_direct(auth: dict[str, str], timeout: float) -> tuple[list[GaugeWindow] | None, str | None, str | None]:
+def _fetch_wham_direct(auth: dict[str, str], timeout: float, *,
+                       proxy_route: ProxyRoute | None = None) -> tuple[list[GaugeWindow] | None, str | None, str | None]:
     """Return (gauges, failure_status, error_code)."""
     headers = {
         "Authorization": f"Bearer {auth['access_token']}",
@@ -125,7 +127,7 @@ def _fetch_wham_direct(auth: dict[str, str], timeout: float) -> tuple[list[Gauge
         headers["ChatGPT-Account-Id"] = auth["account_id"]
     req = urllib.request.Request(WHAM_USAGE_URL, headers=headers, method="GET")
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with request_via_tunnel(req, proxy_route, timeout=timeout) as resp:
             payload = json.load(resp)
     except urllib.error.HTTPError as exc:
         if exc.code in (401, 403):
@@ -200,7 +202,8 @@ def _reap_proc(proc: subprocess.Popen[str]) -> None:
 class _AppServerSession:
     """Short-lived stdio JSON-RPC session against `codex app-server`."""
 
-    def __init__(self, codex_bin: Path, codex_home: Path, timeout: float, sqlite_home: Path | None = None) -> None:
+    def __init__(self, codex_bin: Path, codex_home: Path, timeout: float, sqlite_home: Path | None = None,
+                 *, proxy_route: ProxyRoute | None = None) -> None:
         self.deadline = time.monotonic() + max(0.5, float(timeout))
         self.next_id = 1
         self.last_rpc_error: dict[str, Any] | None = None
@@ -225,7 +228,7 @@ class _AppServerSession:
                 text=True,
                 bufsize=1,
                 cwd="/tmp",
-                env=_codex_env(codex_home, sqlite_home),
+                env=cli_env(_codex_env(codex_home, sqlite_home), proxy_route),
                 start_new_session=True,
             )
         except Exception:
@@ -584,11 +587,11 @@ def _call_with_retry(
 
 def _probe_codex_home(
     codex_bin: Path, codex_home: Path, timeout: float, sqlite_home: Path | None = None,
-    *, expected_claim: str | None = None,
+    *, expected_claim: str | None = None, proxy_route: ProxyRoute | None = None,
 ) -> dict[str, Any]:
     """Run same-process pre account/read -> rateLimits/read -> post account/read."""
     try:
-        session = _AppServerSession(codex_bin, codex_home, timeout, sqlite_home)
+        session = _AppServerSession(codex_bin, codex_home, timeout, sqlite_home, proxy_route=proxy_route)
     except OSError:
         return {"consistent_identity": False, "error_code": "source_unavailable"}
     with session:
@@ -690,6 +693,8 @@ def _await_probe_future(fut) -> dict[str, Any]:
         return fut.result()
     except (TimeoutError, subprocess.TimeoutExpired):
         return {"consistent_identity": False, "error_code": "timeout"}
+    except ProxyBlockedError:
+        raise
     except Exception:
         return {"consistent_identity": False, "error_code": "source_unavailable"}
 
@@ -723,12 +728,14 @@ class CodexAccountAdapter:
         shutil.rmtree(stale)
 
     def _probe_with_cache(
-        self, codex_bin: Path, home: Path, codex_home: Path, timeout: float, *, expected_claim: str | None = None,
+        self, codex_bin: Path, home: Path, codex_home: Path, timeout: float,
+        *, expected_claim: str | None = None, proxy_route: ProxyRoute | None = None,
     ) -> dict[str, Any]:
         sqlite_home, cold = self._cache_state(home, codex_home)
         effective_timeout = max(float(timeout), _COLD_MIGRATION_TIMEOUT) if cold else timeout
         try:
-            result = _probe_codex_home(codex_bin, codex_home, effective_timeout, sqlite_home, expected_claim=expected_claim)
+            result = _probe_codex_home(codex_bin, codex_home, effective_timeout, sqlite_home,
+                                       expected_claim=expected_claim, proxy_route=proxy_route)
         except Exception:
             if cold and sqlite_home is not None:
                 self._discard_cold_cache(sqlite_home)
@@ -756,7 +763,8 @@ class CodexAccountAdapter:
                 shutil.rmtree(cache)
         remove_managed_slot(home, "codex", locator)
 
-    def check_isolation_canary(self, timeout: float, home: Path | None = None) -> tuple[bool, str | None]:
+    def check_isolation_canary(self, timeout: float, home: Path | None = None,
+                               *, proxy_route: ProxyRoute | None = None) -> tuple[bool, str | None]:
         codex_bin = find_executable("codex", home, env_var="CODEX_BIN")
         if codex_bin is None:
             return False, "source_missing"
@@ -776,7 +784,8 @@ class CodexAccountAdapter:
             with tempfile.TemporaryDirectory(prefix="codex-canary-") as tmp_dir:
                 canary_dir = Path(tmp_dir)
                 os.chmod(canary_dir, 0o700)
-                with _AppServerSession(codex_bin, canary_dir, timeout, sqlite_home=canary_sqlite) as session:
+                with _AppServerSession(codex_bin, canary_dir, timeout, sqlite_home=canary_sqlite,
+                                       proxy_route=proxy_route) as session:
                     init_err = session.initialize(canary_dir)
                     if init_err:
                         err_code = init_err
@@ -811,10 +820,12 @@ class CodexAccountAdapter:
                     self._discard_cold_cache(canary_sqlite)
             return False, "source_unavailable"
 
-    def inspect_account(self, entry: dict[str, Any], home: Path, timeout: float) -> dict[str, Any]:
-        return self.fetch_account(entry, home, timeout)
+    def inspect_account(self, entry: dict[str, Any], home: Path, timeout: float,
+                        *, proxy_route: ProxyRoute | None = None) -> dict[str, Any]:
+        return self.fetch_account(entry, home, timeout, **route_kwargs(self.fetch_account, proxy_route))
 
-    def fetch_account(self, entry: dict[str, Any], home: Path, timeout: float) -> dict[str, Any]:
+    def fetch_account(self, entry: dict[str, Any], home: Path, timeout: float,
+                        *, proxy_route: ProxyRoute | None = None) -> dict[str, Any]:
         codex_bin = find_executable("codex", home, env_var="CODEX_BIN")
         if codex_bin is None:
             return {"consistent_identity": False, "error_code": "source_missing"}
@@ -822,7 +833,8 @@ class CodexAccountAdapter:
         if target_dir is None or not target_dir.is_dir():
             return {"consistent_identity": False, "error_code": "identity_unknown"}
         expected_claim = _nonempty_str(entry.get("claim_digest"))
-        return self._probe_with_cache(codex_bin, home, target_dir, timeout, expected_claim=expected_claim)
+        return self._probe_with_cache(codex_bin, home, target_dir, timeout,
+                                      expected_claim=expected_claim, proxy_route=proxy_route)
 
     def prepare_add(
         self,
@@ -830,6 +842,7 @@ class CodexAccountAdapter:
         spec: dict[str, Any],
         members: list[dict[str, Any]],
         timeout: float,
+        *, proxy_route: ProxyRoute | None = None,
     ) -> tuple[list[dict[str, Any]], str | None, bool, str | None]:
         raw_dir = spec.get("codex_home")
         if not isinstance(raw_dir, str) or not raw_dir.strip():
@@ -854,25 +867,26 @@ class CodexAccountAdapter:
             and not is_forbidden_ao_path(default_path, home)
         )
         with ThreadPoolExecutor(max_workers=3 if need_default_probe else 2) as pool:
-            canary_fut = pool.submit(self.check_isolation_canary, timeout, home=home)
-            target_fut = pool.submit(self._probe_with_cache, codex_bin, home, target_path, timeout)
+            canary_fut = pool.submit(self.check_isolation_canary, timeout, home=home,
+                                     **route_kwargs(self.check_isolation_canary, proxy_route))
+            target_fut = pool.submit(self._probe_with_cache, codex_bin, home, target_path, timeout, proxy_route=proxy_route)
             default_fut = (
-                pool.submit(self._probe_with_cache, codex_bin, home, default_path, timeout)
+                pool.submit(self._probe_with_cache, codex_bin, home, default_path, timeout, proxy_route=proxy_route)
                 if need_default_probe
                 else None
             )
             try:
                 iso_ok, canary_err = canary_fut.result()
+            except ProxyBlockedError:
+                raise
             except (TimeoutError, subprocess.TimeoutExpired):
                 iso_ok, canary_err = False, "timeout"
             except Exception:
                 iso_ok, canary_err = False, "source_unavailable"
             if not iso_ok:
-                with suppress(Exception):
-                    target_fut.result()
+                _await_probe_future(target_fut)
                 if default_fut is not None:
-                    with suppress(Exception):
-                        default_fut.result()
+                    _await_probe_future(default_fut)
                 return [], canary_err or "isolation_unverified", False, "空 CODEX_HOME 隔离哨兵未通过"
             probed = _await_probe_future(target_fut)
             def_probe = _await_probe_future(default_fut) if default_fut is not None else None
@@ -1007,15 +1021,17 @@ class CodexProvider(ProviderPlugin):
     def detect(self, home: Path) -> bool:
         return codex_auth_path(home).is_file() or local_registry_path(home, self.provider_id).exists()
 
-    def fetch(self, home: Path, timeout: float) -> list[ChannelResult]:
+    def fetch(self, home: Path, timeout: float, *, proxy_route: ProxyRoute | None = None) -> list[ChannelResult]:
         try:
             auth = read_codex_auth(home)
             if auth is not None:
-                gauges, status, code = _fetch_wham_direct(auth, timeout)
+                gauges, status, code = _fetch_wham_direct(auth, timeout, proxy_route=proxy_route)
                 if gauges:
                     return [ChannelResult.ok("codex", gauges)]
                 return [ChannelResult.failure("codex", status or "error", code or "network", detected=True)]
             return [ChannelResult.failure("codex", "auth_required", "auth_required", detected=True)]
+        except ProxyBlockedError:
+            raise
         except Exception as exc:
             return [
                 ChannelResult.failure(

@@ -14,6 +14,10 @@ final class DaemonSettingsModel: ObservableObject {
     private var baseline = DaemonSettings.defaults
     private var reassignments: [String:String] = [:]
     private var isResetDraft = false
+    private var confirmedProxyProviders: Set<String> = []
+    @Published private(set) var proxyEnabled: [String: Bool] = [:]
+    @Published private(set) var proxyPorts: [String: String] = [:]
+    @Published private(set) var proxyWarning: String?
     @Published var timeouts: [String: Double] = DaemonSettings.defaultTimeouts
     @Published var retries: [String: Int] = DaemonSettings.defaultRetries
     @Published var providerLanes: [String: String] = DaemonSettings.defaultLanes
@@ -52,6 +56,7 @@ final class DaemonSettingsModel: ObservableObject {
             loadError = nil
         } catch {
             providers = baseRegistry
+            apply(.defaults(for: baseRegistry))
             loadError = (error as? LocalizedError)?.errorDescription ?? L10n.tr("无法读取采集配置文件。")
         }
     }
@@ -68,6 +73,31 @@ final class DaemonSettingsModel: ObservableObject {
         timeouts = settings.timeouts
         retries = settings.retries
         providerLanes = settings.providerLanes
+        confirmedProxyProviders.removeAll()
+        proxyEnabled = settings.proxy.mapValues(\.enabled)
+        proxyPorts = settings.proxy.mapValues { String($0.port) }
+        proxyWarning = settings.proxyWarning
+    }
+
+    func setProxyPort(_ id: String, to text: String) {
+        proxyPorts[id] = text
+        confirmedProxyProviders.insert(id)
+        message = nil
+    }
+
+    func setProxyEnabled(_ id: String, to enabled: Bool) {
+        proxyEnabled[id] = enabled
+        confirmedProxyProviders.insert(id)
+        message = nil
+    }
+
+    func readSystemProxy(_ detect: () -> Int?) {
+        guard let port = detect() else {
+            message = L10n.tr("未找到可用的本地系统代理")
+            return
+        }
+        for provider in providers { setProxyPort(provider.id, to: String(port)) }
+        message = L10n.tr("已填入各渠道端口，开关不变，保存后生效")
     }
 
     func lane(for providerID: String) -> String {
@@ -183,10 +213,19 @@ final class DaemonSettingsModel: ObservableObject {
         }
         do {
             guard commitRename() else { return false }
-            let draft = DaemonSettings(pollingLanes: pollingLanes, timeouts: timeouts,
+            var draft = DaemonSettings(pollingLanes: pollingLanes, timeouts: timeouts,
                                        retries: retries, providerLanes: providerLanes)
+            for id in confirmedProxyProviders {
+                guard let port = ProviderProxySetting.parsePort(proxyPorts[id] ?? ""),
+                      let enabled = proxyEnabled[id] else {
+                    message = L10n.tr("请检查代理开关和端口（1–65535）")
+                    return false
+                }
+                draft.proxy[id] = ProviderProxySetting(enabled: enabled, port: port)
+            }
             apply(try store.save(draft, registry: providers, baseline: baseline,
-                                 reassignments: reassignments, reset: isResetDraft))
+                                 reassignments: reassignments, reset: isResetDraft,
+                                 confirmedProxyProviders: confirmedProxyProviders))
             loadError = nil
             message = Self.savedHint
             return true
@@ -197,6 +236,7 @@ final class DaemonSettingsModel: ObservableObject {
     }
 
     func restoreDefaults() {
+        guard loadError == nil else { return }
         apply(DaemonSettings.defaults(for: providers), reset: true)
         message = L10n.tr("已恢复默认值，点击「保存采集设置」生效")
     }
@@ -266,13 +306,15 @@ struct DaemonSettingsView: View {
     var maxScalePct = CapsuleScale.maximum
     @State private var showPeriodChannels = false
     @State private var iconError: String?
+    @State private var readingProxy = false
+    @State private var showProxies = false
     let onBack: () -> Void
     let onLayoutChange: () -> Void
     var localeRevision: UInt64 = 0
 
     private var providerHeight: CGFloat {
         if showPeriodChannels { return 86 }
-        if model.loadError != nil || model.message != nil { return 180 }
+        if model.loadError != nil || model.proxyWarning != nil || model.message != nil { return 180 }
         // Reserve 8pt for the scale row after tightening section spacing.
         let editing = model.renaming != nil || model.deleting != nil
         let rows = model.pollingLanes.count > 3 ? 3 : model.pollingLanes.count + (editing ? 1 : 0)
@@ -287,7 +329,7 @@ struct DaemonSettingsView: View {
             intervalSection
             ViewThatFits(in: .vertical) {
                 providerSection.fixedSize(horizontal: false, vertical: true)
-                ScrollView { providerSection }.frame(height: showPeriodChannels ? 86 : 180)
+                ScrollView { providerSection }.frame(height: providerHeight)
             }
             .frame(maxHeight: providerHeight)
             PeriodColorSettings(providers: model.providers, icons: icons, colors: periodColors,
@@ -313,6 +355,18 @@ struct DaemonSettingsView: View {
             }
             Text(L10n.tr("采集设置")).font(.system(size: 13, weight: .semibold))
             Spacer()
+            Button(L10n.tr("读取系统代理")) {
+                showProxies = true
+                readingProxy = true
+                Task {
+                    let port = await Task.detached { DaemonConfigStore.detectSystemProxyPort() }.value
+                    model.readSystemProxy { port }
+                    readingProxy = false
+                }
+            }
+            .font(.system(size: 11))
+            .foregroundStyle(Color.accentColor)
+            .disabled(readingProxy || model.loadError != nil)
             Button {
                 model.openConfigFile()
             } label: {
@@ -450,6 +504,13 @@ struct DaemonSettingsView: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
                 sectionTitle(L10n.tr("渠道设置"))
+                Button {
+                    showProxies.toggle()
+                } label: {
+                    Label(L10n.tr("本地代理"), systemImage: showProxies ? "chevron.up" : "chevron.down")
+                        .font(.system(size: 11)).foregroundStyle(Color.accentColor)
+                }
+                .buttonStyle(.plain)
                 Spacer()
                 Text(L10n.tr("点图标更换 · 仅本机即时生效"))
                     .font(.system(size: 10)).foregroundStyle(.secondary)
@@ -458,7 +519,7 @@ struct DaemonSettingsView: View {
                 Text(iconError).font(.system(size: 11)).foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            VStack(spacing: 6) {
+            VStack(spacing: showProxies ? 6 : 2) {
                 HStack(spacing: 4) {
                     Text(L10n.tr("渠道"))
                         .font(.system(size: 10))
@@ -478,13 +539,37 @@ struct DaemonSettingsView: View {
                         .frame(width: 76)
                 }
                 ForEach(model.providers) { provider in
-                    providerRow(provider)
+                    VStack(spacing: 3) {
+                        providerRow(provider)
+                        if showProxies { proxyRow(provider) }
+                    }
                 }
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
             .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         }
+    }
+
+    private func proxyRow(_ provider: DaemonProviderMeta) -> some View {
+        let id = provider.id
+        let port = Binding(get: { model.proxyPorts[id] ?? "7890" },
+                           set: { model.setProxyPort(id, to: $0) })
+        return HStack(spacing: 6) {
+            Toggle(L10n.tr("本地代理"), isOn: Binding(
+                get: { model.proxyEnabled[id] ?? false },
+                set: { model.setProxyEnabled(id, to: $0) }
+            ))
+            .toggleStyle(.switch)
+            Spacer()
+            Text("127.0.0.1 :").foregroundStyle(.secondary)
+            TextField("7890", text: port)
+                .multilineTextAlignment(.trailing)
+                .frame(width: 58)
+                .onSubmit { model.setProxyPort(id, to: port.wrappedValue) }
+        }
+        .font(.system(size: 11).monospacedDigit())
+        .disabled(model.loadError != nil)
     }
 
     private func providerRow(_ provider: DaemonProviderMeta) -> some View {
@@ -529,7 +614,7 @@ struct DaemonSettingsView: View {
                         .frame(width: 24, height: 24)
                         .background(Color.primary.opacity(0.07), in: RoundedRectangle(cornerRadius: 6))
                     Text(title).font(.system(size: 11, weight: .medium)).lineLimit(1)
-                        .truncationMode(.middle)
+                        .minimumScaleFactor(0.85).truncationMode(.middle)
                 }
                 .contentShape(Rectangle())
             }
@@ -594,8 +679,8 @@ struct DaemonSettingsView: View {
 
     private var footer: some View {
         VStack(alignment: .leading, spacing: 6) {
-            if let loadError = model.loadError {
-                Text(loadError)
+            if let warning = model.loadError ?? model.proxyWarning {
+                Text(warning)
                     .font(.system(size: 11))
                     .foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
@@ -612,6 +697,7 @@ struct DaemonSettingsView: View {
                 Button(L10n.tr("保存采集设置")) { _ = model.save() }
                     .buttonStyle(.borderedProminent)
             }
+            .disabled(model.loadError != nil)
         }
     }
 

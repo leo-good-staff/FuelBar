@@ -37,6 +37,7 @@ from .account_identity import (
 from .base import ChannelResult
 from .config import load_daemon_config
 from .credentials import atomic_write_json, resolve_home
+from .proxy_guard import ProxyBlockedError, ProxyRoute, require_proxy, route_kwargs
 from .schema import AccountQuota, ChannelQuota, SnapshotV2, utc_iso
 from .store import acquire_refresh_lock, load_snapshot, save_snapshot, snapshot_path
 
@@ -634,6 +635,10 @@ def account_command(
             return result
         active_config = load_daemon_config(resolved_home, plugins=[plugin])
         add_timeout = active_config.timeout_for(plugin.provider_id, default_timeout=plugin.default_timeout)
+        route = active_config.proxy.route_for(plugin.provider_id)
+        kwargs = route_kwargs(adapter.prepare_add, route)
+        if route.enabled:
+            require_proxy(route)
         new_entries, add_err, iso_ok, message = adapter.prepare_add(
             resolved_home,
             {
@@ -644,7 +649,7 @@ def account_command(
                 "adopt_isolated_slot": bool(adopt_isolated_slot),
             },
             existing or [],
-            add_timeout,
+            add_timeout, **kwargs,
         )
         result["isolation_verified"] = bool(iso_ok)
         if add_err:
@@ -803,6 +808,10 @@ class AccountBatch:
             # machine's own default account exactly like `accounts list` already does.
             return bool(members)
         return plugin.provider_id in self.bound
+
+    def previous_detected(self, provider_id: str) -> bool:
+        entries = self._initial_snapshot.provider_registry if self._initial_snapshot else ()
+        return any(p.get("id") == provider_id and p.get("detected") is True for p in entries)
 
     def capabilities_for(self, plugin, existing_snapshot: SnapshotV2 | None = None) -> dict[str, Any]:
         caps = dict(plugin.account_capabilities(self.home))
@@ -975,8 +984,10 @@ class AccountBatch:
                     ))
                 return results
 
-    def fetch(self, plugin, timeout: float) -> list[ChannelResult]:
+    def fetch(self, plugin, timeout: float, *, proxy_route: ProxyRoute | None = None) -> list[ChannelResult]:
         adapter = plugin.account_adapter
+        canary_kwargs = route_kwargs(adapter.check_isolation_canary, proxy_route)
+        account_kwargs = route_kwargs(adapter.fetch_account, proxy_route)
         reg_path = local_registry_path(self.home, plugin.provider_id)
         members, reg_err = read_local_members(self.home, plugin.provider_id)
         if reg_err or members is None:
@@ -993,21 +1004,23 @@ class AccountBatch:
 
         active_targets = [m for m in targets if m.get("state") != "account_missing"]
         with ThreadPoolExecutor(max_workers=min(5, 1 + max(1, len(active_targets)))) as pool:
-            canary = pool.submit(adapter.check_isolation_canary, timeout, home=self.home)
+            canary = pool.submit(adapter.check_isolation_canary, timeout, home=self.home, **canary_kwargs)
             probes = {
-                m["account_key"]: pool.submit(adapter.fetch_account, m, self.home, timeout)
+                m["account_key"]: pool.submit(adapter.fetch_account, m, self.home, timeout, **account_kwargs)
                 for m in active_targets
             }
             try:
                 iso_ok, canary_err = canary.result()
+            except ProxyBlockedError:
+                raise
             except (TimeoutError, subprocess.TimeoutExpired):
                 iso_ok, canary_err = False, "timeout"
             except Exception:
                 iso_ok, canary_err = False, "source_unavailable"
-            if not iso_ok:
-                for fut in probes.values():
-                    with contextlib.suppress(Exception):
-                        fut.result()
+        # A blocked account must take precedence over a concurrent canary failure.
+        for fut in probes.values():
+            if isinstance(fut.exception(), ProxyBlockedError):
+                fut.result()
         if not iso_ok:
             if canary_err in ("timeout", "network", "source_unavailable"):
                 snapshot = load_snapshot(self.home)

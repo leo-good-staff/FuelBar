@@ -7,11 +7,12 @@ import argparse
 import base64
 import contextlib
 from dataclasses import dataclass, field, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import fcntl
 import hashlib
 from itertools import groupby
 import json
+import math
 import os
 import plistlib
 import stat
@@ -60,7 +61,7 @@ DEFAULT_MANUAL_SNAPSHOT_PATH = (
     Path.home() / ".ao" / "state" / "quota-bridge" / "manual-widget-snapshot.json"
 )
 DEFAULT_AO_URL = "http://127.0.0.1:17786"
-GITHUB_URL = "https://github.com/leo-good-staff/mac-ai-quota-widget"
+GITHUB_URL = "https://github.com/leo-good-staff/FuelBar"
 EPOCH_CUTOFF = 946_684_800  # 2000-01-01T00:00:00Z
 STALE_AFTER_SECONDS = 15 * 60
 
@@ -335,6 +336,12 @@ class GaugeDatum:
     reset_text: str
     reset_style: str  # "normal" | "hourly" | "muted"
     period_id: str | None = None
+    reset_at: datetime | None = None  # raw epoch behind reset_text
+    # Reset-radar overlay; the baseline text stays authoritative once the sidecar is gone.
+    radar_target_at: datetime | None = None
+    radar_expires_at: datetime | None = None
+    radar_generated_at: datetime | None = None
+    idle_5h_ready: bool = False
 
 
 @dataclass(frozen=True)
@@ -375,6 +382,10 @@ class ChannelQuota:
     supports_add_remove: bool = False
     channel_isolation_unverified: bool = False
     default_key: str = ""
+    radar_event: "RadarEvent | None" = None
+    just_reset_until: datetime | None = None
+    radar_generated_at: datetime | None = None
+    radar_expires_at: datetime | None = None
 
 
 @dataclass(frozen=True)
@@ -401,6 +412,8 @@ class PreviewEntry:
     org_name: str = ""
     raw_account: str = ""
     resolved_account: str = ""
+    surge_24h: bool = False  # target of a 24h surge candidate (keep the full model name)
+    masked: bool = False  # surge expired: show 刷新中… until the bridge re-pulls
 
 
 @dataclass(frozen=True)
@@ -424,6 +437,9 @@ class PacingInfo:
     rho: float | None = None
     mult: float | None = None
     burst_mult: float | None = None
+    # 24h reset surge; only present while the bridge saw a valid radar sidecar.
+    surge_24h: bool = False
+    surge_eta_sec: int | None = None
 
 
 @dataclass(frozen=True)
@@ -508,6 +524,8 @@ class AOSnapshot:
     pools_path: str = ""
     pools_revision: str = ""
     pools_source_mismatch: bool = False
+    ao_fetched_at: datetime | None = None
+    radar_next_boundary_ts: datetime | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -601,6 +619,362 @@ def reset_label(
     return (local_dt(valid).strftime("%m-%d"), "normal")
 
 
+# ---------------------------------------------------------------------------
+# Reset radar: sidecar reader, live countdown and surge masking
+# ---------------------------------------------------------------------------
+
+RADAR_BYTE_LIMIT = 256 * 1024
+RADAR_MAX_LIFETIME = 7200
+_RADAR_MAX_ACCOUNTS = 64
+
+
+def format_countdown(seconds: float) -> str | None:
+    """Live reset countdown, at most six ASCII characters; mirrors ParserUtil.formatCountdown."""
+    if seconds is None or not math.isfinite(seconds) or seconds <= 0:
+        return None
+    total = math.floor(seconds)
+    if total < 60:
+        return "<1m"
+    if total < 3600:
+        return f"{total // 60}m"
+    if total < 86400:
+        return f"{total // 3600}h{total % 3600 // 60:02d}m"
+    days = total // 86400
+    return None if days >= 100 else f"{days}d{total % 86400 // 3600:02d}h"
+
+
+@dataclass(frozen=True)
+class RadarEvent:
+    event_id: str
+    kind: str
+    target_at: datetime | None
+    occurred_at: datetime | None
+
+    @property
+    def is_redeem_deadline(self) -> bool:
+        return self.kind == "banked_deadline"
+
+
+@dataclass(frozen=True)
+class RadarAccount:
+    gauges: dict[str, datetime]
+    just_reset_until: datetime | None
+    idle_5h_ready: bool
+
+
+@dataclass(frozen=True)
+class RadarChannel:
+    official_event: RadarEvent | None
+    accounts: dict[str, RadarAccount]
+
+
+@dataclass(frozen=True)
+class ResetRadar:
+    generated_at: datetime
+    expires_at: datetime
+    channels: dict[str, RadarChannel]
+    surge_targets: dict[str, list[datetime]]  # "provider::account" buckets and "provider::*" notices
+
+    @classmethod
+    def parse(cls, root: Any, now: datetime) -> "ResetRadar | None":
+        if not isinstance(root, dict) or type(root.get("schema_version")) is not int:
+            return None
+        if root["schema_version"] != 1:
+            return None
+        generated_at = parse_iso(root.get("generated_at"))
+        expires_at = parse_iso(root.get("expires_at"))
+        if generated_at is None or expires_at is None:
+            return None
+        if not (generated_at <= now < expires_at):
+            return None
+        if (expires_at - generated_at).total_seconds() > RADAR_MAX_LIFETIME:
+            return None
+        channels: dict[str, RadarChannel] = {}
+        raw_channels = root.get("channels")
+        for cid, raw in list(raw_channels.items())[:_RADAR_MAX_ACCOUNTS] if isinstance(raw_channels, dict) else []:
+            if not _VALID_PROVIDER_ID_RE.fullmatch(str(cid)) or not isinstance(raw, dict):
+                continue
+            event = None
+            raw_event = raw.get("official_event")
+            if isinstance(raw_event, dict) and isinstance(raw_event.get("kind"), str) and raw_event["kind"]:
+                event = RadarEvent(_text(raw_event.get("event_id"), 128) or "", raw_event["kind"],
+                                   valid_reset_date(parse_iso(raw_event.get("target_at"))),
+                                   valid_reset_date(parse_iso(raw_event.get("occurred_at"))))
+            accounts: dict[str, RadarAccount] = {}
+            raw_accounts = raw.get("accounts")
+            for key, entry in list(raw_accounts.items())[:_RADAR_MAX_ACCOUNTS] if isinstance(raw_accounts, dict) else []:
+                if not isinstance(key, str) or not isinstance(entry, dict):
+                    continue
+                if key != "default" and not _clean_quota_account_key(key):
+                    continue
+                gauges: dict[str, datetime] = {}
+                raw_gauges = entry.get("gauges")
+                for pid, value in list(raw_gauges.items())[:16] if isinstance(raw_gauges, dict) else []:
+                    target = valid_reset_date(parse_iso(value))
+                    if isinstance(pid, str) and target is not None:
+                        gauges[pid] = target
+                accounts[key] = RadarAccount(gauges, valid_reset_date(parse_iso(entry.get("just_reset_until"))),
+                                             entry.get("idle_5h_ready") is True)
+            channels[cid] = RadarChannel(event, accounts)
+        surge_targets: dict[str, list[datetime]] = {}
+        surge = root.get("ao_surge")
+        if isinstance(surge, dict):
+            providers = surge.get("providers")
+            for provider, row in list(providers.items())[:_RADAR_MAX_ACCOUNTS] if isinstance(providers, dict) else []:
+                target = valid_reset_date(parse_iso(row.get("target_at"))) if isinstance(row, dict) else None
+                if isinstance(provider, str) and target is not None:
+                    surge_targets.setdefault(f"{provider}::*", []).append(target)
+            buckets = surge.get("quota_buckets")
+            for bucket, row in list(buckets.items())[:_RADAR_MAX_ACCOUNTS * 8] if isinstance(buckets, dict) else []:
+                provider, _, account = str(bucket).partition("::")
+                if not provider or not account or not isinstance(row, dict):
+                    continue
+                for period in ("weekly", "monthly"):
+                    target = valid_reset_date(parse_iso(row.get(period)))
+                    if target is not None:
+                        surge_targets.setdefault(bucket, []).append(target)
+        return cls(generated_at, expires_at, channels, surge_targets)
+
+    def valid_at(self, now: datetime) -> bool:
+        return self.generated_at <= now < self.expires_at
+
+    def surge_targets_all(self) -> list[datetime]:
+        return [t for targets in self.surge_targets.values() for t in targets]
+
+    def next_boundary(self, mark: datetime) -> datetime | None:
+        """Next instant that changes routing: sidecar expiry, a target passing, or a target
+        entering its 24h window (target - 86400). Computed locally; bridge replies carry no such field."""
+        candidates = [self.expires_at]
+        for target in self.surge_targets_all():
+            if target > mark:
+                candidates.append(target)
+            if target > mark + timedelta(seconds=86400):
+                candidates.append(target - timedelta(seconds=86400))
+        return min(candidates)
+
+    def account(self, key: str | None, channel: str) -> RadarAccount | None:
+        return self.channels.get(channel).accounts.get(key or "default") if channel in self.channels else None
+
+    def target(self, channel: str, period_id: str, account_key: str | None) -> datetime | None:
+        entry = self.account(account_key, channel)
+        return entry.gauges.get(period_id) if entry else None
+
+    def targets(self, provider: str, account_key: str | None) -> list[datetime]:
+        return sorted(self.surge_targets.get(f"{provider}::{account_key or 'default'}", [])
+                      + self.surge_targets.get(f"{provider}::*", []))
+
+
+def parse_reset_radar(root: Any, now: datetime | None = None) -> ResetRadar | None:
+    return ResetRadar.parse(root, now or datetime.now(timezone.utc))
+
+
+def reset_radar_path() -> Path:
+    override = os.getenv("AI_QUOTA_RESET_RADAR_FILE")
+    if override:
+        return Path(override)
+    home = os.getenv("AI_QUOTA_HOME")
+    root = Path(home) if home else Path.home() / ".config/ai-quota-hud"
+    return root / "reset-radar.json"
+
+
+def _radar_read_limited(path: Path) -> bytes | None:
+    """Single O_NOFOLLOW handle on a regular file, at most RADAR_BYTE_LIMIT bytes."""
+    try:
+        # O_NONBLOCK: a FIFO without a writer must be rejected by fstat, never block the UI thread.
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > RADAR_BYTE_LIMIT:
+            return None
+        chunks: list[bytes] = []
+        size = 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            size += len(chunk)
+            if size > RADAR_BYTE_LIMIT:
+                return None
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def read_reset_radar(path: Path | None = None, now: datetime | None = None) -> ResetRadar | None:
+    path = path or reset_radar_path()
+    now = now or datetime.now(timezone.utc)
+    raw = _radar_read_limited(path)
+    if raw is None:
+        return None
+    try:
+        root = json.loads(raw)
+    except (json.JSONDecodeError, ValueError, UnicodeDecodeError):
+        return None
+    return ResetRadar.parse(root, now)
+
+
+def reset_radar_signature(path: Path | None = None) -> tuple | None:
+    """Cheap change detector for the 1s loop (inode, size, mtime); never follows symlinks."""
+    try:
+        info = os.lstat(path or reset_radar_path())
+    except OSError:
+        return None
+    return (info.st_ino, info.st_size, info.st_mtime_ns)
+
+
+def effective_reset(gauge: GaugeDatum, now: datetime) -> tuple[str, str]:
+    """Live reset line: radar countdown while the sidecar window covers `now`, else the baseline."""
+    if gauge.radar_generated_at and gauge.radar_expires_at and gauge.radar_generated_at <= now < gauge.radar_expires_at:
+        if gauge.idle_5h_ready and gauge.period_id == "5h":
+            return (_t("待激活"), "muted")
+        if gauge.radar_target_at and gauge.radar_target_at > now:
+            seconds = (gauge.radar_target_at - now).total_seconds()
+            text = format_countdown(seconds)
+            if text:
+                hourly = gauge.period_id == "5h" or (not gauge.period_id and gauge.period.endswith("h"))
+                long_window = gauge.period_id in ("week", "month")
+                return (text, "hourly" if hourly or (long_window and seconds <= 86400) else "normal")
+    return (gauge.reset_text, gauge.reset_style)
+
+
+def channel_radar_sign(channel: ChannelQuota, now: datetime, narrow: bool = False) -> tuple[str, str] | None:
+    """Header hint: a recent silent refill, else the nearest official reset notice."""
+    if not (channel.radar_generated_at and channel.radar_expires_at
+            and channel.radar_generated_at <= now < channel.radar_expires_at):
+        return None
+    reset_label = _t("已重置")
+    if channel.just_reset_until and channel.just_reset_until > now:
+        return ("⚡" if narrow else reset_label, reset_label)
+    event = channel.radar_event
+    if not event:
+        return None
+    if event.kind == "recent_reset" and event.occurred_at is not None and 0 <= (now - event.occurred_at).total_seconds() <= 21600:
+        return ("⚡" if narrow else reset_label, reset_label)
+    if not event.target_at or event.target_at <= now:
+        return None
+    countdown = format_countdown((event.target_at - now).total_seconds())
+    if not countdown:
+        return None
+    detail = _tf("重置卡截止：{0}" if event.is_redeem_deadline else "官方重置预告：{0}", countdown)
+    return ("⚡" if narrow else f"⚡ {countdown}", detail)
+
+
+def apply_reset_radar(widget: WidgetSnapshot, radar: ResetRadar | None, now: datetime) -> WidgetSnapshot:
+    """Overlay (or clear) the reset radar on the projected widget; baseline text is never rewritten."""
+    def overlay(channel: ChannelQuota, account_key: str | None = None) -> ChannelQuota:
+        key = account_key or channel.selected_key or ("default" if not channel.accounts else None)
+        valid = radar is not None and radar.valid_at(now)
+        entry = radar.account(key, channel.id) if valid else None
+        gauges = [
+            replace(g, radar_target_at=entry.gauges.get(g.period_id) if entry and g.period_id else None,
+                    radar_generated_at=radar.generated_at if valid else None,
+                    radar_expires_at=radar.expires_at if valid else None,
+                    idle_5h_ready=bool(entry and entry.idle_5h_ready and g.period_id == "5h"))
+            for g in channel.gauges
+        ]
+        accounts = tuple(
+            replace(a, gauges=[
+                replace(g, radar_target_at=(radar.account(a.key, channel.id).gauges.get(g.period_id)
+                                            if valid and radar.account(a.key, channel.id) and g.period_id else None),
+                        radar_generated_at=radar.generated_at if valid else None,
+                        radar_expires_at=radar.expires_at if valid else None,
+                        idle_5h_ready=bool(valid and g.period_id == "5h" and radar.account(a.key, channel.id)
+                                           and radar.account(a.key, channel.id).idle_5h_ready))
+                for g in a.gauges])
+            for a in channel.accounts
+        )
+        return replace(channel, gauges=gauges, accounts=accounts,
+                       radar_event=radar.channels[channel.id].official_event
+                       if valid and channel.id in radar.channels else None,
+                       just_reset_until=entry.just_reset_until if entry else None,
+                       radar_generated_at=radar.generated_at if valid else None,
+                       radar_expires_at=radar.expires_at if valid else None)
+
+    return replace(widget, channels=[overlay(c) for c in widget.channels])
+
+
+def _preview_matches(candidate: CandidateEntry, entry: PreviewEntry) -> bool:
+    """Shared preview -> candidate association (first card, role pools, full names and masking).
+    Keyed: exact candidate_key. Keyless: only inside the preview's own provider, by the candidate's
+    own model or by the surge upgrade target (boost_preview) named by the preview; never another provider."""
+    if entry.candidate_key:
+        return bool(candidate.candidate_key) and candidate.candidate_key == entry.candidate_key
+    if candidate.candidate_key:
+        return False
+    if entry.provider and candidate.provider != entry.provider:
+        return False
+    if candidate.model == entry.model:
+        return True
+    pacing = candidate.pacing
+    return bool(pacing and pacing.surge_24h and pacing.boost_preview and pacing.boost_preview == entry.model)
+
+
+def _unique_preview_candidate(candidates: list[CandidateEntry], entry: PreviewEntry) -> CandidateEntry | None:
+    """Keyless previews borrow a candidate only when exactly one matches; ambiguity never borrows."""
+    matches = [c for c in candidates if _preview_matches(c, entry)]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _preview_surge(candidates: list[CandidateEntry], entry: PreviewEntry) -> bool:
+    matched = _unique_preview_candidate(candidates, entry)
+    return bool(matched and matched.pacing and matched.pacing.surge_24h)
+
+
+def mask_expired_ao_surge(ao: AOSnapshot, now: datetime, *, radar: ResetRadar | None = None) -> AOSnapshot:
+    """Hide expired 24h surge state in memory: flag, countdown, upgrade preview and the affected
+    顺序预览 slots (top-level and per role), so a stale bridge reply never repaints 🔥24h.
+
+    A snapshot fetched at `ao_fetched_at` is masked only when the sidecar is invalid, its own
+    eta has elapsed, the sidecar no longer holds a live target (within 24h) for the candidate's
+    bucket/provider, or one of its targets passed after that fetch. An early window that expired
+    before a later fetch therefore never masks the freshly pulled late window."""
+    radar_valid = radar is not None and radar.valid_at(now)
+
+    def surge_expired(candidate: CandidateEntry) -> bool:
+        pacing = candidate.pacing
+        if not radar_valid:
+            return True
+        targets = radar.targets(candidate.provider, candidate.quota_account_key or None)
+        if ao.ao_fetched_at and pacing:
+            fetched = ao.ao_fetched_at
+            if pacing.surge_eta_sec is not None and now >= fetched + timedelta(seconds=pacing.surge_eta_sec):
+                return True
+            if any(fetched < target <= now for target in targets):
+                return True
+        return not any(0 < (target - now).total_seconds() <= 86400 for target in targets)
+
+    def mask_candidate(candidate: CandidateEntry) -> CandidateEntry:
+        pacing = candidate.pacing
+        if not pacing or not pacing.surge_24h or not surge_expired(candidate):
+            return candidate
+        return replace(candidate, pacing=replace(pacing, surge_24h=False, surge_eta_sec=None, boost_preview=None))
+
+    def masked_ids(original: list[CandidateEntry], masked: list[CandidateEntry]) -> set[int]:
+        return {id(before) for before, after in zip(original, masked) if after is not before}
+
+    def mask_pool(pool: RoleRotationPool) -> RoleRotationPool:
+        masked = [mask_candidate(c) for c in pool.candidates]
+        ids = masked_ids(pool.candidates, masked)
+        def entry_masked(entry: PreviewEntry, candidates: list[CandidateEntry], masked_ids: set[int]) -> bool:
+            matched = _unique_preview_candidate(candidates, entry)
+            return entry.masked or (matched is not None and id(matched) in masked_ids)
+
+        preview = [replace(e, masked=entry_masked(e, pool.candidates, ids)) for e in pool.preview]
+        return replace(pool, candidates=masked, preview=preview)
+
+    top_masked = [mask_candidate(c) for c in ao.candidates]
+    top_ids = masked_ids(ao.candidates, top_masked)
+    preview = [replace(e, masked=e.masked or (
+        (matched := _unique_preview_candidate(ao.candidates, e)) is not None and id(matched) in top_ids))
+        for e in ao.preview]
+    roles = {key: mask_pool(pool) for key, pool in ao.rotation_roles.items()}
+    return replace(ao, candidates=top_masked, preview=preview, rotation_roles=roles,
+                   next_model=_t("刷新中…") if preview[:1] and preview[0].masked else ao.next_model)
+
+
 def period_label(window_minutes: float | None) -> str:
     if window_minutes is None:
         return "剩"
@@ -679,7 +1053,7 @@ def _gauges(raw: Any, spec: ChannelMeta | None, now: datetime) -> list[GaugeDatu
             continue
         reset = parse_iso(_text(row.get("resets_at"), 64))
         text, style = reset_label(label, reset, pct, now, period_id=key)
-        gauges[label] = GaugeDatum(label, pct, text, style, key)
+        gauges[label] = GaugeDatum(label, pct, text, style, key, reset)
     return [gauges[k] for k in periods if k in gauges] if spec else list(gauges.values())
 
 
@@ -1801,6 +2175,8 @@ def _parse_rotation_pool(
         pacing_info: PacingInfo | None = None
         if isinstance(raw_pacing, dict):
             raw_bp = raw_pacing.get("boost_preview")
+            raw_eta = raw_pacing.get("surge_eta_sec")
+            surge_eta = raw_eta if type(raw_eta) is int and 1 <= raw_eta <= 86400 else None
             pacing_info = PacingInfo(
                 state=str(raw_pacing.get("state") or "neutral"),
                 surplus_pct=as_float(raw_pacing.get("surplus_pct")),
@@ -1811,6 +2187,8 @@ def _parse_rotation_pool(
                 rho=as_float(raw_pacing.get("rho")),
                 mult=as_float(raw_pacing.get("mult")),
                 burst_mult=as_float(raw_pacing.get("burst_mult")),
+                surge_24h=surge_eta is not None and raw_pacing.get("surge_24h") is True,
+                surge_eta_sec=surge_eta,
             )
         raw_effort = item.get("effort")
         effort = raw_effort.strip() if isinstance(raw_effort, str) and raw_effort.strip() else None
@@ -1847,6 +2225,7 @@ def _parse_rotation_pool(
         )
 
     candidates, preview = _resolve_rotation_labels(candidates, preview, account_hints=account_hints)
+    preview = [replace(entry, surge_24h=_preview_surge(candidates, entry)) for entry in preview]
     omitted_count = (
         rot_dict.get("omitted_count")
         if isinstance(rot_dict.get("omitted_count"), int)
@@ -1867,6 +2246,7 @@ def parse_ao_snapshot(
     health_root: dict[str, Any] | None = None,
     *,
     account_hints: dict[str, dict[str, LocalAccountHint]] | None = None,
+    fetched_at: datetime | None = None,
 ) -> AOSnapshot:
     health = parse_health(health_root)
     if not isinstance(root, dict):
@@ -2010,6 +2390,9 @@ def parse_ao_snapshot(
         channels=channels,
         omitted_count=omitted_count,
         health=health,
+        # The /v1/snapshot request start (bridge computation time), not the response arrival.
+        ao_fetched_at=fetched_at or datetime.now(timezone.utc),
+        radar_next_boundary_ts=valid_reset_date(parse_iso(root.get("radar_next_boundary_ts"))),
     )
 
 
@@ -2100,8 +2483,9 @@ def load_all_data(
     widget = load_widget_snapshot(snapshot_path, manual_snapshot_path, account_hints=hints)
     snap_url, health_url = ao_endpoints(ao_url)
     health_raw = fetch_json_no_proxy(health_url, timeout=timeout)
+    snap_started_at = datetime.now(timezone.utc)
     ao_raw = fetch_json_no_proxy(snap_url, timeout=timeout) if health_raw is not None else None
-    ao = parse_ao_snapshot(ao_raw, health_raw, account_hints=hints)
+    ao = parse_ao_snapshot(ao_raw, health_raw, account_hints=hints, fetched_at=snap_started_at)
     return widget, ao
 
 
@@ -2237,7 +2621,9 @@ def _render_provider_card(
     bar_width: int,
     cell_width: int,
     bailian_credits: str | None,
+    now: datetime | None = None,
 ) -> Panel:
+    now = now or datetime.now(timezone.utc)
     use_panel_pad = cell_width >= 29
     inner_width = max(16, cell_width - (4 if use_panel_pad else 2))
     soft_indent = not use_panel_pad
@@ -2256,6 +2642,11 @@ def _render_provider_card(
         title_line.append(" " + _t(channel.badge), style="#F2A626")
     elif channel.is_stale:
         title_line.append(_t(" (陈旧)"), style="bright_black")
+    else:
+        # Reset-radar hint (badge and staleness win); skipped when the title row has no room left.
+        sign = channel_radar_sign(channel, now)
+        if sign and title_line.cell_len + 1 + cell_len(sign[0]) <= inner_width:
+            title_line.append(" " + sign[0], style="#2DD4BF")
     lines.append(_pad_card_line(title_line, inner_width, soft_indent))
 
     mode_label = "" if channel.badge else _account_mode_label(channel)
@@ -2283,7 +2674,8 @@ def _render_provider_card(
         pct_style = "bright_black" if g.remaining is None else "bold"
         row.append(pct, style=pct_style)
         row.append(" ")
-        row.append(_t(g.reset_text), style=_reset_rich_style(g.reset_style))
+        reset_text, reset_style = effective_reset(g, now)
+        row.append(_t(reset_text), style=_reset_rich_style(reset_style))
         lines.append(_pad_card_line(row, inner_width, soft_indent))
 
     credits = channel.credits_text
@@ -2396,6 +2788,7 @@ def build_cards_grid(
     widget: WidgetSnapshot,
     ao: AOSnapshot,
     term_width: int,
+    now: datetime | None = None,
 ) -> Table:
     cols = 4 if term_width >= 92 else 2
     cell_width = max(18, term_width // cols)
@@ -2407,6 +2800,7 @@ def build_cards_grid(
             bar_width=bar_width,
             cell_width=cell_width,
             bailian_credits=ao.bailian_credits if widget.auto_refresh_enabled is None else None,
+            now=now,
         )
         for ch in widget.channels
     ]
@@ -2431,6 +2825,10 @@ def build_cards_grid(
 def _translate_candidate_pacing(p: PacingInfo | None) -> tuple[str, str]:
     if p is None:
         return ("--", "bright_black")
+    if p.surge_24h:
+        if p.boost_preview and p.boost_preview != "MAX":
+            return (_t("🔥24h ↑升档"), "bold #2DD4BF")
+        return (_t("🔥24h 满配"), "#2DD4BF")
     if p.rho is not None:
         if p.deficit_guard_disabled and (
             p.rho < 1.0 or p.state in {"deficit", "deficit_severe"}
@@ -2528,7 +2926,10 @@ def _format_candidate_thinking(c: CandidateEntry) -> str:
 
 
 def _preview_label(entry: PreviewEntry) -> tuple[str, str, str]:
-    name = short_model_name(entry.model) or entry.model
+    if entry.masked:
+        return (_t("刷新中…"), "--", "grey50")
+    # Surge upgrades keep their full model identity (e.g. bailian/glm-5.4) in the top preview.
+    name = entry.model if entry.surge_24h else (short_model_name(entry.model) or entry.model)
     if entry.account:
         name += f" · {_display_account(entry.account)}"
     pct = f"{entry.quota_pct:.0f}%" if entry.quota_pct is not None else "--"
@@ -2565,6 +2966,8 @@ def _build_tab1_content(ao: AOSnapshot, selected_role: str = "worker") -> Group:
 
     cands = active_pool.candidates if active_pool else []
     has_acct = any(c.account for c in cands)
+    # Any live surge row switches the table to compact gutters so long names survive at 108 columns.
+    compact_gutters = has_acct or any(c.pacing and c.pacing.surge_24h for c in cands)
     next_items = (active_pool.preview if active_pool else [])[:5]
     next_line = Text()
     next_line.append(_t("顺序预览: "), style="bold grey78")
@@ -2585,7 +2988,7 @@ def _build_tab1_content(ao: AOSnapshot, selected_role: str = "worker") -> Group:
         box=box.SIMPLE_HEAD,
         expand=True,
         pad_edge=False,
-        padding=(0, 0 if has_acct else 1),
+        padding=(0, 0 if compact_gutters else 1),
         header_style="bold grey74",
     )
     table.add_column(Text(_t("模型")), overflow="ellipsis", no_wrap=True, ratio=2)
@@ -2885,6 +3288,12 @@ class DaemonConfigError(RuntimeError):
 
 
 @dataclass
+class ProviderProxy:
+    enabled: bool = False
+    port: int = 7890
+
+
+@dataclass
 class DaemonSettings:
     polling_lanes: dict[str, dict] = field(default_factory=lambda: {
         "fast": dict(id="fast", name="快通道", interval_sec=300.0),
@@ -2894,6 +3303,8 @@ class DaemonSettings:
     timeouts: dict[str, float] = field(default_factory=lambda: dict(DEFAULT_DAEMON_TIMEOUTS))
     retries: dict[str, int] = field(default_factory=lambda: dict(DEFAULT_DAEMON_RETRIES))
     lanes: dict[str, str] = field(default_factory=lambda: dict(DEFAULT_DAEMON_LANES))
+    proxy: dict[str, ProviderProxy] = field(default_factory=lambda: {m.id: ProviderProxy() for m in DEFAULT_DAEMON_REGISTRY})
+    warning: str | None = field(default=None, compare=False)
 
     @classmethod
     def defaults_for(cls, registry: list[DaemonProviderMeta] | tuple[DaemonProviderMeta, ...] | None = None) -> "DaemonSettings":
@@ -2902,12 +3313,13 @@ class DaemonSettings:
             timeouts={m.id: float(m.default_timeout) for m in base},
             retries={m.id: int(m.default_retries) for m in base},
             lanes={m.id: (m.default_lane if m.default_lane in VALID_DAEMON_LANES else "fast") for m in base},
+            proxy={m.id: ProviderProxy() for m in base},
         )
 
 
 @dataclass(frozen=True)
 class SettingsRow:
-    kind: str  # "interval" | "timeout" | "retry"
+    kind: str  # "interval" | "timeout" | "retry" | "proxy"
     provider: str | None
     label: str
     range_text: str
@@ -2929,6 +3341,8 @@ def settings_rows(
         rows.append(SettingsRow("timeout", meta.id, _tf("{0} 超时", _t(meta.display_name)), _t("5–180 秒")))
     for meta in providers:
         rows.append(SettingsRow("retry", meta.id, _tf("{0} 超时重试", _t(meta.display_name)), _t("0–3 次")))
+    for meta in providers:
+        rows.append(SettingsRow("proxy", meta.id, _tf("{0} 本地代理", _t(meta.display_name)), "127.0.0.1:1–65535"))
     return rows
 
 
@@ -3070,6 +3484,7 @@ DEFAULT_DAEMON_REGISTRY = _installed_registry() or (
     DaemonProviderMeta("alibabatokenplan", "百炼", default_timeout=30, aliases=("bailian",)),
     DaemonProviderMeta("minimax", "MiniMax"),
     DaemonProviderMeta("workbuddy", "WorkBuddy", aliases=("codebuddy",)),
+    DaemonProviderMeta("claude-code", "Claude Code"),
 )
 
 DAEMON_PROVIDERS = tuple((m.id, m.display_name) for m in DEFAULT_DAEMON_REGISTRY)
@@ -3086,21 +3501,173 @@ DEFAULT_DAEMON_LANES: dict[str, str] = {
     m.id: m.default_lane for m in DEFAULT_DAEMON_REGISTRY
 }
 
-def _read_daemon_document(path: Path) -> dict[str, Any]:
-    if not path.is_file():
-        return {}
+DAEMON_BYTE_LIMIT = 256 * 1024
+FORBIDDEN_PROXY_KEYS = frozenset({"host", "url", "socks", "auth"})
+RESERVED_PROXY_KEYS = frozenset({"enabled", "port", "providers", "reset_radar"})
+
+
+def _proxy_id(raw, registry):
+    key = raw.strip().lower() if isinstance(raw, str) else ""
+    if key in FORBIDDEN_PROXY_KEYS or key in RESERVED_PROXY_KEYS or not _VALID_PROVIDER_ID_RE.fullmatch(key):
+        return None
+    return _canonical_provider(key, registry)
+
+
+def _valid_port(value):
+    return type(value) is int and 1 <= value <= 65535
+
+
+def _parse_port(text: str) -> int | None:
+    if not text.isascii() or not text.isdigit():
+        return None
+    digits = text.lstrip("0")
+    if 1 <= len(digits) <= 5 and _valid_port(port := int(digits)):
+        return port
+    return None
+
+
+def parse_system_proxy_port(output: str) -> int | None:
+    fields = {}
+    for line in output.splitlines():
+        key, _, value = line.partition(":")
+        fields[key.strip()] = value.strip()
+    for scheme in ("HTTPS", "HTTP"):
+        if (fields.get(scheme + "Enable") == "1"
+                and fields.get(scheme + "Proxy") in ("127.0.0.1", "localhost")):
+            if port := _parse_port(fields.get(scheme + "Port", "")):
+                return port
+    return None
+
+
+def detect_system_proxy_port() -> int | None:
     try:
-        raw = path.read_text(encoding="utf-8")
+        result = subprocess.run(
+            ["/usr/sbin/scutil", "--proxy"], timeout=2, stdin=subprocess.DEVNULL,
+            env=_clean_subprocess_env(), capture_output=True, text=True,
+        )
+    except (OSError, subprocess.TimeoutExpired, UnicodeError):
+        return None
+    return parse_system_proxy_port(result.stdout) if result.returncode == 0 else None
+
+
+class _ProxyDocument:
+    """Keep disk rows for the locked merge, including offline plugins and extensions."""
+
+    def __init__(self, raw, registry):
+        self.groups: dict[str, dict[str, dict]] = {}
+        self.values: dict[str, ProviderProxy] = {}
+        self.repairs: set[str] = set()
+        self.needs_reset = False
+        for key, entry in raw.items():
+            if isinstance(key, str) and key.strip().lower() in FORBIDDEN_PROXY_KEYS:
+                continue
+            cid = _proxy_id(key, registry)
+            if cid is None:
+                self.needs_reset = True
+                continue
+            row = entry if isinstance(entry, dict) else {}
+            self.groups.setdefault(cid, {})[key] = {
+                k: v for k, v in row.items() if k.strip().lower() not in FORBIDDEN_PROXY_KEYS
+            }
+        for cid, group in self.groups.items():
+            switches = [row.get("enabled") for row in group.values()]
+            ports, primary = set(), set()
+            for key, row in group.items():
+                if "port" in row:
+                    if not _valid_port(row["port"]):
+                        self.repairs.add(cid)
+                        continue
+                    ports.add(row["port"])
+                    if key.strip().lower() == cid:
+                        primary.add(row["port"])
+            # Only an unambiguously disabled group can be shown as off.
+            enabled = not all(s is False for s in switches)
+            port = min(primary or ports, default=7890)
+            if enabled and any("port" not in row for row in group.values()):
+                ports.add(7890)
+            if not all(s is enabled for s in switches) or len(ports) > 1:
+                self.repairs.add(cid)
+            self.values[cid] = ProviderProxy(enabled, port)
+
+    def warning(self, confirmed_ids=()):
+        if self.needs_reset:
+            return _t("代理配置含无效渠道，请恢复默认值")
+        pending = self.repairs.difference(confirmed_ids)
+        if pending:
+            return _tf("请确认这些渠道的代理设置或恢复默认值：{0}", ", ".join(sorted(pending)))
+        return None
+
+    def merged(self, settings, base, registry, confirmed_ids, reset):
+        def target(key):
+            cid = _proxy_id(key, registry)
+            if cid is None:
+                raise DaemonConfigError(_t("无效的代理渠道"))
+            return cid
+
+        registered = {m.id for m in registry or DEFAULT_DAEMON_REGISTRY}
+        edits = {}
+        if not reset:
+            confirmed = {target(k) for k in confirmed_ids}
+            if warning := self.warning(confirmed):
+                raise DaemonConfigError(warning)
+            for key, value in settings.proxy.items():
+                cid = target(key)
+                if not isinstance(value, ProviderProxy) or type(value.enabled) is not bool or not _valid_port(value.port):
+                    raise DaemonConfigError(_t("请检查代理开关和端口（1–65535）"))
+                if cid in confirmed or value != base.proxy.get(cid):
+                    if cid in edits and edits[cid] != value:
+                        raise DaemonConfigError(_t("无效的代理渠道"))
+                    edits[cid] = value
+            if not confirmed.issubset(edits):
+                raise DaemonConfigError(_t("无效的代理渠道"))
+
+        result = {}
+        for cid, group in self.groups.items():
+            if cid not in registered and cid not in edits and cid not in self.repairs:
+                result.update(group)
+        for cid in registered | edits.keys():
+            target(cid)
+            group = self.groups.get(cid, {})
+            row = {}
+            # Prefer extensions on the canonical key regardless of JSON order.
+            for key in sorted(group, key=lambda k: (k == cid, k)):
+                row.update(group[key])
+            value = ProviderProxy() if reset else edits.get(cid, self.values.get(cid, ProviderProxy()))
+            result[cid] = dict(row, enabled=value.enabled, port=value.port)
+        return result
+
+
+def _read_daemon_document(path: Path) -> dict[str, Any]:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except FileNotFoundError:
+        return {}
+    except OSError as exc:
+        raise DaemonConfigError(_tf("无法读取 {0}: {1}", path, exc)) from exc
+    try:
+        with os.fdopen(fd, "rb") as handle:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_size > DAEMON_BYTE_LIMIT:
+                raise DaemonConfigError(_t("采集配置须为不超过 256 KiB 的普通文件"))
+            data = handle.read(DAEMON_BYTE_LIMIT + 1)
+            if len(data) != info.st_size:
+                raise DaemonConfigError(_t("采集配置读取不完整，请重试"))
+            raw = data.decode("utf-8")
     except (OSError, UnicodeError) as exc:
         raise DaemonConfigError(_tf("无法读取 {0}: {1}", path, exc)) from exc
     if not raw.strip():
         raise DaemonConfigError(_tf("{0} 为空文件，已保留原文件", path))
     try:
-        data = json.loads(raw)
-    except ValueError as exc:
+        def invalid_constant(value):
+            raise ValueError(value)
+
+        data = json.loads(raw, parse_constant=invalid_constant)
+    except (ValueError, RecursionError) as exc:
         raise DaemonConfigError(_tf("{0} 不是合法 JSON，已保留原文件", path)) from exc
     if not isinstance(data, dict):
         raise DaemonConfigError(_tf("{0} 须为 JSON 对象，已保留原文件", path))
+    if not isinstance(data.get("proxy", {}), dict):
+        raise DaemonConfigError(_t("代理配置须为 JSON 对象，已保留原文件"))
     return data
 
 
@@ -3112,10 +3679,10 @@ def load_daemon_settings(
     """Load effective settings; missing, partial or corrupt input falls back to defaults."""
     target = path or daemon_config_path()
     try:
-        doc = _read_daemon_document(target)
-    except DaemonConfigError:
-        doc = {}
-    settings = _decode_settings(doc, registry)
+        settings, _ = _decode_settings(_read_daemon_document(target), registry)
+    except DaemonConfigError as exc:
+        settings = DaemonSettings.defaults_for(registry)
+        settings.warning = str(exc)
     settings.baseline = deepcopy(settings)
     return settings
 
@@ -3160,7 +3727,10 @@ def _decode_settings(doc, registry):
                 values[pid] = _tolerant_int(value, DAEMON_RETRY_RANGE, values[pid])
             elif isinstance(value, str) and value.strip().casefold() in settings.polling_lanes:
                 values[pid] = value.strip().casefold()
-    return settings
+    proxy = _ProxyDocument(doc.get("proxy", {}), registry)
+    settings.proxy.update(proxy.values)
+    settings.warning = proxy.warning()
+    return settings, proxy
 
 
 @contextlib.contextmanager
@@ -3191,6 +3761,12 @@ def _atomic_write_json(path: Path, payload: dict[str, Any], *, limit: int | None
         data = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
         if len(data.encode("utf-8")) > limit:
             raise ValueError(_t("ui-preferences.json 超过 64 KiB，无法保存"))
+    else:
+        data = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    _atomic_write_text(path, data)
+
+
+def _atomic_write_text(path: Path, data: str) -> None:
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     try:
         os.chmod(path.parent, 0o700)
@@ -3200,11 +3776,7 @@ def _atomic_write_json(path: Path, payload: dict[str, Any], *, limit: int | None
     tmp_path = Path(tmp_name)
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as handle:
-            if limit is not None:
-                handle.write(data)
-            else:
-                json.dump(payload, handle, ensure_ascii=False, indent=2)
-                handle.write("\n")
+            handle.write(data)
             handle.flush()
             os.fchmod(handle.fileno(), 0o600)
             os.fsync(handle.fileno())
@@ -3223,13 +3795,15 @@ def save_daemon_settings(
     *,
     registry: list[DaemonProviderMeta] | tuple[DaemonProviderMeta, ...] | None = None,
     reset: bool = False,
+    confirmed_ids: set[str] | frozenset[str] = frozenset(),
 ) -> Path:
     """Compare with the loaded draft, then apply just those changes under the shared lock."""
     target = path or daemon_config_path()
     base = settings.baseline or DaemonSettings.defaults_for(registry)
     with _daemon_config_lock(target):
         doc = _read_daemon_document(target)
-        latest = _decode_settings(doc, registry)
+        latest, proxy = _decode_settings(doc, registry)
+        doc["proxy"] = proxy.merged(settings, base, registry, confirmed_ids, reset)
         merged = DaemonSettings.defaults_for(registry) if reset else latest
         if reset:
             for key, row in merged.polling_lanes.items():
@@ -3273,7 +3847,10 @@ def save_daemon_settings(
             doc.pop(key + "_interval_sec", None)
             if key in merged.polling_lanes:
                 doc[key + "_interval_sec"] = merged.polling_lanes[key]["interval_sec"]
-        _atomic_write_json(target, doc)
+        data = json.dumps(doc, ensure_ascii=False, indent=2) + "\n"
+        if len(data.encode("utf-8")) > DAEMON_BYTE_LIMIT:
+            raise DaemonConfigError(_t("采集配置须为不超过 256 KiB 的普通文件"))
+        _atomic_write_text(target, data)
     return target
 
 
@@ -3306,10 +3883,15 @@ def step_settings_value(settings: DaemonSettings, row: SettingsRow, direction: i
         changed = new_value != current
         settings.retries[row.provider] = new_value
         return changed
+    if row.kind == "proxy":
+        proxy = settings.proxy[row.provider]
+        old = proxy.port
+        proxy.port = min(65535, max(1, old + step))
+        return proxy.port != old
     return False
 
 
-def settings_row_value(settings: DaemonSettings, row: SettingsRow) -> str:
+def settings_row_value(settings: DaemonSettings, row: SettingsRow, port_draft: tuple[str, str] | None = None) -> str:
     if row.lane_id is not None:
         seconds = settings.polling_lanes[row.lane_id]["interval_sec"]
         return _tf("{0} 分钟（{1}s）", f"{seconds / 60:g}", f"{seconds:g}")
@@ -3318,6 +3900,11 @@ def settings_row_value(settings: DaemonSettings, row: SettingsRow) -> str:
     if row.kind == "timeout":
         value = settings.timeouts.get(row.provider, DEFAULT_DAEMON_TIMEOUTS.get(row.provider, 15.0))
         return f"{value:g}s"
+    if row.kind == "proxy":
+        proxy = settings.proxy[row.provider]
+        state = _t("已开启") if proxy.enabled else _t("已关闭")
+        port = port_draft[1] + "_" if port_draft and port_draft[0] == row.provider else str(proxy.port)
+        return f"{state} 127.0.0.1:{port}"
     value = settings.retries.get(row.provider, DEFAULT_DAEMON_RETRIES.get(row.provider, 0))
     return _tf("{0} 次", int(value))
 
@@ -3327,6 +3914,7 @@ def build_settings_panel(
     selected: int,
     error: str | None = None,
     *,
+    port_draft: tuple[str, str] | None = None,
     registry: list[DaemonProviderMeta] | tuple[DaemonProviderMeta, ...] | None = None,
 ) -> Panel:
     providers = registry or DEFAULT_DAEMON_REGISTRY
@@ -3335,7 +3923,7 @@ def build_settings_panel(
     table = Table(box=box.SIMPLE_HEAVY, expand=True, show_edge=False, pad_edge=False)
     table.add_column(Text(_t("项目")), style="bold", no_wrap=True)
     table.add_column(Text(_t("当前值")), justify="right", no_wrap=True)
-    table.add_column(Text(_t("通道")), justify="center", no_wrap=True)
+    table.add_column(Text(_t("通道")), justify="center", ratio=1)
     table.add_column(Text(_t("可调范围")), justify="right", style="grey62", no_wrap=True)
     height = max(1, shutil.get_terminal_size().lines - 8)
     start = max(0, min(selected - height // 2, len(rows) - height))
@@ -3350,7 +3938,7 @@ def build_settings_panel(
             lane_cell = Text(_lane_name(settings.polling_lanes[lane_id]["name"]), style="bold cyan")
         table.add_row(
             Text(marker + row.label, style=style),
-            Text(settings_row_value(settings, row), style=style),
+            Text(settings_row_value(settings, row, port_draft), style=style),
             lane_cell,
             Text(row.range_text, style=style or "grey62"),
         )
@@ -3366,12 +3954,21 @@ def build_settings_panel(
     )
 
 
-def build_settings_footer(status_msg: str | None = None) -> Table:
+def build_settings_footer(status_msg: str | None = None, *, proxy: bool = False) -> Table:
     hints = Text()
-    for key, desc in (
-        ("[↑/↓]", _t(" 选择行  ")),
+    actions = (
+        (_t("[l/空格]"), _t(" 代理开关  ")),
+        ("[-/+]", _t(" 调端口  ")),
+        ("[0-9/⌫]", _t(" 编辑  ")),
+        ("\n[p]", _t(" 读取系统代理  ")),
+        ("[Enter]", _t(" 确认  ")),
+    ) if proxy else (
         ("[-/+]", _t(" 调整当前项  ")),
         (_t("[l/空格]"), _t(" 切换通道  ")),
+    )
+    for key, desc in (
+        ("[↑/↓]", _t(" 选择行  ")),
+        *actions,
         ("[r]", _t(" 恢复默认  ")),
         ("[s]", _t(" 返回主面板")),
     ):
@@ -3401,11 +3998,12 @@ def build_settings_renderable(
     *,
     status_msg: str | None = None,
     error: str | None = None,
+    port_draft: tuple[str, str] | None = None,
     registry: list[DaemonProviderMeta] | tuple[DaemonProviderMeta, ...] | None = None,
 ) -> Group:
     return Group(
-        build_settings_panel(settings, selected, error=error, registry=registry),
-        build_settings_footer(status_msg=status_msg),
+        build_settings_panel(settings, selected, error=error, registry=registry, port_draft=port_draft),
+        build_settings_footer(status_msg=status_msg, proxy=settings_rows(registry, settings)[selected].kind == "proxy"),
     )
 
 
@@ -3419,10 +4017,11 @@ def build_renderable(
     status_msg: str | None = None,
     term_width: int = 108,
     editable: bool = False,
+    now: datetime | None = None,
 ) -> Group:
     items: list[Any] = [
         build_header_panel(widget, ao, term_width),
-        build_cards_grid(widget, ao, term_width=term_width),
+        build_cards_grid(widget, ao, term_width=term_width, now=now),
     ]
     if not compact and ao.online:
         items.append(build_details_panel(ao, active_tab=active_tab, selected_role=selected_role))
@@ -3873,6 +4472,12 @@ class TUIController:
         self.wake_event = threading.Event()
         self.stop_event = threading.Event()
 
+        # The sidecar clock starts before the first bridge request so a boundary crossed while
+        # that request is in flight is still detected right after it lands.
+        self.radar_signature = reset_radar_signature()
+        self.radar: ResetRadar | None = read_reset_radar()
+        init_started_at = datetime.now(timezone.utc)
+        self.radar_mark: datetime | None = init_started_at
         self.account_hints = load_local_account_hints(snapshot_path)
         self.widget, self.ao = load_all_data(
             snapshot_path,
@@ -3887,6 +4492,9 @@ class TUIController:
         self.toggling = False
         self.status_msg: str | None = None
         self.status_expires_at: float = 0.0
+        # Reset radar: bypass bridge re-pull request (sidecar cache and clock live above).
+        self.force_ao_refresh = False
+        self._handled_boundary: datetime | None = None
 
         self.pools = load_pools(ao_url) if self.ao.online else None
         self.pool_panel: PoolPanel | None = None
@@ -3895,8 +4503,11 @@ class TUIController:
         self.settings_row = 0
         self.settings_status: str | None = None
         self.settings_error: str | None = None
+        self.port_draft: tuple[str, str] | None = None
+        self.confirmed_ids: set[str] = set()
         self.settings_providers: list[DaemonProviderMeta] = load_provider_registry(snapshot_path)
         self.settings = load_daemon_settings(registry=self.settings_providers)
+        self.radar_tick()  # catch a boundary crossed or a sidecar change during the first load
 
     def set_status(self, msg: str | None, ttl: float | None = 3.0) -> None:
         with self.lock:
@@ -3920,6 +4531,51 @@ class TUIController:
                 self.status_expires_at = 0.0
             return self.status_msg
 
+    def radar_tick(self, now: datetime | None = None) -> None:
+        """1s throttled sidecar check (runs while auto-refresh is paused too): re-read the sidecar on
+        signature change, mask expired surge in memory and request a bridge re-pull past --interval."""
+        now = now or datetime.now(timezone.utc)
+        signature = reset_radar_signature()
+        changed = False
+        if signature != self.radar_signature:
+            self.radar_signature = signature
+            radar = read_reset_radar(now=now)
+            if radar != self.radar:
+                self.radar = radar
+                self.radar_mark = now
+                changed = True
+        with self.lock:
+            ao = self.ao
+        masked = mask_expired_ao_surge(ao, now, radar=self.radar)
+        if masked != ao:
+            with self.lock:
+                if self.ao is ao:
+                    self.ao = masked
+                else:
+                    masked = self.ao
+            pools = [ao.candidates] + [p.candidates for p in ao.rotation_roles.values()]
+            if any(c.pacing and c.pacing.surge_24h for pool in pools for c in pool):
+                changed = True
+        # Silent clock crossings: sidecar expiry, a target passing, or a target entering its 24h
+        # window. Computed from the local sidecar; a bridge-reported boundary only caps it further.
+        local = self.radar.next_boundary(self.radar_mark) if self.radar and self.radar.valid_at(now) else None
+        if local and now >= local:
+            self.radar_mark = now
+            changed = True
+        reported = ao.radar_next_boundary_ts
+        if reported and now >= reported and self._handled_boundary != reported:
+            self._handled_boundary = reported
+            changed = True
+        if changed:
+            self.force_ao_refresh = True
+            self.wake_event.set()
+
+    def take_ao_refresh_request(self) -> bool:
+        with self.lock:
+            pending = self.force_ao_refresh
+            self.force_ao_refresh = False
+        return pending
+
     def refresh_data(self) -> None:
         hints = load_local_account_hints(self.snapshot_path)
         w, a = load_all_data(
@@ -3929,6 +4585,27 @@ class TUIController:
             account_hints=hints,
         )
         pools = load_pools(self.ao_url) if a.online else None
+        # A reply computed before a radar boundary may land after it: mask on arrival so a late
+        # early-window 200 never rewrites the surge that was already withdrawn, then re-pull once.
+        arrival_now = datetime.now(timezone.utc)
+        candidate_pools = [a.candidates] + [p.candidates for p in a.rotation_roles.values()]
+        has_surge = any(c.pacing and c.pacing.surge_24h for pool in candidate_pools for c in pool)
+        radar_changed = False
+        with self.lock:
+            if has_surge:
+                signature = reset_radar_signature()
+                if signature != self.radar_signature:
+                    self.radar_signature = signature
+                    new_radar = read_reset_radar(now=arrival_now)
+                    if new_radar != self.radar:
+                        self.radar = new_radar
+                        self.radar_mark = arrival_now
+                        radar_changed = True
+            radar = self.radar
+        start_ts = a.ao_fetched_at or arrival_now
+        masked_at_start = mask_expired_ao_surge(a, start_ts, radar=radar)
+        masked_a = mask_expired_ao_surge(a, arrival_now, radar=radar)
+        late = masked_a != masked_at_start
         with self.lock:
             self.account_hints = hints
             self.pools = pools
@@ -3937,7 +4614,9 @@ class TUIController:
             elif self.pool_panel is not None:
                 self.pool_panel.account_hints = hints
             self.widget = w
-            self.ao = a
+            self.ao = masked_a
+            if late or radar_changed:
+                self.force_ao_refresh = True
             if w.auto_refresh_enabled is not None and not self.toggling:
                 self.auto_refresh_enabled = w.auto_refresh_enabled
             elif a.online and not self.toggling:
@@ -4329,19 +5008,24 @@ class TUIController:
             self.settings = loaded
             self.settings_row = 0
             self.settings_status = None
-            self.settings_error = None
+            self.settings_error = loaded.warning
+            self.port_draft = None
+            self.confirmed_ids.clear()
             self.settings_open = True
         self.wake_event.set()
 
     def close_settings(self) -> None:
         with self.lock:
             self.settings_open = False
+            self.port_draft = None
+            self.confirmed_ids.clear()
             self.settings_status = None
         self.wake_event.set()
 
     def _persist_settings(self, settings: DaemonSettings, hint: str, *, reset=False) -> None:
         try:
-            save_daemon_settings(settings, registry=self.settings_providers, reset=reset)
+            save_daemon_settings(settings, registry=self.settings_providers, reset=reset,
+                                 confirmed_ids=self.confirmed_ids)
             settings = load_daemon_settings(registry=self.settings_providers)
         except (DaemonConfigError, OSError) as exc:
             with self.lock:
@@ -4352,12 +5036,48 @@ class TUIController:
         with self.lock:
             self.settings = settings
             self.settings_row = min(self.settings_row, len(settings_rows(self.settings_providers, settings)) - 1)
-            self.settings_error = None
+            self.settings_error = settings.warning
+            self.confirmed_ids.clear()
             self.settings_status = hint
         self.wake_event.set()
 
     def _handle_settings_key(self, key: str) -> bool:
         rows = settings_rows(self.settings_providers, self.settings)
+        row = rows[self.settings_row]
+        cid = row.provider if row.kind == "proxy" else None
+        if key == "p":
+            if cid is None:
+                self.settings_status = _t("请先选择本地代理行")
+            elif port := detect_system_proxy_port():
+                self.port_draft = (cid, str(port))
+                self.settings_status = _t("按 Enter 保存端口")
+            else:
+                self.settings_status = _t("未找到可用的本地系统代理")
+            self.wake_event.set()
+            return True
+        digit = len(key) == 1 and key in "0123456789"
+        if cid and (digit or key in {"\x7f", "\b", "BACKSPACE"}):
+            draft = self.port_draft[1] if self.port_draft else ("" if digit else str(self.settings.proxy[cid].port))
+            self.port_draft = (cid, draft + key if digit else draft[:-1])
+            self.settings_status = None
+            self.wake_event.set()
+            return True
+        if cid and key in {"\r", "\n", "ENTER"}:
+            if self.port_draft and self.port_draft[0] == cid:
+                port = _parse_port(self.port_draft[1])
+                if port is None:
+                    self.settings_error = _t("请检查代理开关和端口（1–65535）")
+                    self.wake_event.set()
+                    return True
+                self.port_draft = None
+                self.settings.proxy[cid].port = port
+                self.confirmed_ids.add(cid)
+                self._persist_settings(self.settings, _t(SETTINGS_SAVED_HINT))
+            return True
+        if self.port_draft:
+            self.port_draft = None
+            self.settings_status = None
+            self.settings_error = self.settings.warning
         if key in {"s", "ESC", "q"}:
             self.close_settings()
             return True
@@ -4383,31 +5103,30 @@ class TUIController:
             index = next((i for i, code in enumerate(choices) if code.lower() == i18n.selection.lower()), 0)
             try:
                 i18n.select(choices[(index + 1) % len(choices)])
-                self.settings_error = None
+                self.settings_error = self.settings.warning
             except (ValueError, OSError) as exc:
                 self.settings_error = str(exc)
             self.settings_status = None
             return True
-        if key in {"l", "L", " "}:
-            with self.lock:
-                settings = self.settings
-                row = rows[self.settings_row]
-                if row.provider is None:
-                    return True
-                toggle_provider_lane(settings, row.provider)
-            self._persist_settings(settings, _t(SETTINGS_SAVED_HINT))
-            return True
+        toggle = key in {"l", "L", " "}
         if key in {"-", "[", "_"}:
             direction = -1
         elif key in {"+", "=", "]"}:
             direction = 1
         else:
             direction = 0
-        if direction:
+        if direction or (toggle and row.provider):
             with self.lock:
-                settings = self.settings
-                row = rows[self.settings_row]
-                step_settings_value(settings, row, direction)
+                # Keep explicit confirmations across multiple pending repairs, never failed lane edits.
+                settings = self.settings if cid else deepcopy(self.settings)
+                if direction:
+                    step_settings_value(settings, row, direction)
+                elif cid:
+                    settings.proxy[cid].enabled = not settings.proxy[cid].enabled
+                else:
+                    toggle_provider_lane(settings, row.provider)
+                if cid:
+                    self.confirmed_ids.add(cid)
             self._persist_settings(settings, _t(SETTINGS_SAVED_HINT))
             return True
         if key in {"r", "0"}:
@@ -4428,6 +5147,7 @@ class TUIController:
                     self.settings_row,
                     status_msg=self.settings_status,
                     error=self.settings_error,
+                    port_draft=self.port_draft,
                     registry=self.settings_providers,
                 )
         status = self.current_status()
@@ -4436,9 +5156,14 @@ class TUIController:
                 return self.account_panel.render(self.widget, status)
             w = self.widget
             a = self.ao
+            radar = self.radar
             compact = self.compact
             tab = self.active_tab
             role = self.selected_role
+        # Every frame evaluates the live clock: countdowns tick, expired surge stays hidden.
+        now = datetime.now(timezone.utc)
+        a = mask_expired_ao_surge(a, now, radar=radar)
+        w = apply_reset_radar(w, radar, now)
         return build_renderable(
             w,
             a,
@@ -4448,6 +5173,7 @@ class TUIController:
             editable=self.pools is not None,
             status_msg=status,
             term_width=term_width,
+            now=now,
         )
 
 
@@ -4476,7 +5202,9 @@ def run_interactive(controller: TUIController, console: Console) -> int:
             with controller.lock:
                 enabled = controller.auto_refresh_enabled or controller.widget.auto_refresh_enabled is not None
             now = time.monotonic()
-            if enabled and (now - last_poll) >= controller.interval:
+            # Radar events (sidecar change, surge expiry, boundary crossing) bypass --interval and the pause.
+            forced = controller.take_ao_refresh_request()
+            if forced or (enabled and (now - last_poll) >= controller.interval):
                 last_poll = now
                 controller.refresh_data()
 
@@ -4502,6 +5230,7 @@ def run_interactive(controller: TUIController, console: Console) -> int:
                 now = time.monotonic()
                 if now - last_locale_check >= 1.0:
                     i18n.check_for_changes()
+                    controller.radar_tick()
                     last_locale_check = now
                 if key is not None:
                     if not controller.handle_key(key):
@@ -4579,6 +5308,11 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.once:
         widget, ao = load_all_data(args.snapshot, args.ao_url, manual_snapshot_path=args.manual_snapshot)
+        # Single frame: apply the same radar projection and expired-surge masking as the interactive loop.
+        now = datetime.now(timezone.utc)
+        radar = read_reset_radar(now=now)
+        ao = mask_expired_ao_surge(ao, now, radar=radar)
+        widget = apply_reset_radar(widget, radar, now)
         renderable = build_renderable(
             widget,
             ao,
@@ -4586,6 +5320,7 @@ def main(argv: list[str] | None = None) -> int:
             editable=ao.online and load_pools(args.ao_url) is not None,
             active_tab=1,
             term_width=console.width,
+            now=now,
         )
         console.print(renderable)
         return 0

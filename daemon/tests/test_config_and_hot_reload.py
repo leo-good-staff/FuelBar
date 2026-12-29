@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -298,7 +299,8 @@ def test_corrupt_file_reads_default_but_refuses_overwrite(tmp_path: Path) -> Non
     path.write_text("{not json", encoding="utf-8")
 
     cfg = load_daemon_config(tmp_path)
-    assert cfg == default_config()
+    assert replace(cfg, proxy=default_config().proxy) == default_config()
+    assert cfg.proxy.unknown
 
     with pytest.raises(DaemonConfigError):
         read_config_document(tmp_path)
@@ -1027,3 +1029,162 @@ def test_retime_keeps_cycle_jitter(tmp_path, monkeypatch, interval):
                stop_event=_Stopper(clock, 90), rng=SimpleNamespace(uniform=lambda *_: next(factors)),
                lock_checker=lambda: False)
     assert polls[:2] == [0, interval * 1.2]
+
+
+@pytest.mark.parametrize("kind", ["directory", "fifo", "link", "empty", "large", "bad", "root"])
+def test_unusable_config_blocks_all_and_never_rewrites(tmp_path, kind):
+    path = config_path(tmp_path)
+    path.parent.mkdir(parents=True)
+    if kind == "directory":
+        path.mkdir()
+    elif kind == "fifo":
+        os.mkfifo(path)
+    elif kind == "link":
+        target = tmp_path / "target"
+        target.write_text("{}")
+        path.symlink_to(target)
+    else:
+        path.write_text({"empty": "", "large": "{}" + " " * (256 * 1024), "bad": "{", "root": "[]"}[kind])
+    original = path.lstat()
+    for operation in (read_config_document, update_daemon_config, reset_daemon_config):
+        with pytest.raises(DaemonConfigError):
+            operation(tmp_path)
+    assert path.lstat().st_ino == original.st_ino
+    policy = load_daemon_config(tmp_path).proxy
+    assert policy.unknown and policy.route_for("future").blocked
+    assert not policy.active_ports(["codex"])
+
+
+def test_missing_config_and_empty_policy_are_disabled(tmp_path):
+    cfg = load_daemon_config(tmp_path)
+    assert not config_path(tmp_path).exists()
+    config_path(tmp_path).parent.mkdir(parents=True)
+    for doc in ({}, {"proxy": {}}):
+        config_path(tmp_path).write_text(json.dumps(doc))
+        assert load_daemon_config(tmp_path).fingerprint() == cfg.fingerprint()
+    route = cfg.proxy.route_for("codex")
+    assert (route.enabled, route.port, route.blocked) == (False, 7890, False)
+
+
+def write_proxy(home, raw):
+    path = config_path(home)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"proxy": raw, "future": 1}))
+    return load_daemon_config(home).proxy
+
+
+@pytest.mark.parametrize("bad", [None, [], 0, ""])
+def test_non_object_proxy_is_fatal_even_on_reset(tmp_path, bad):
+    assert write_proxy(tmp_path, bad).unknown
+    for operation in (update_daemon_config, reset_daemon_config):
+        with pytest.raises(DaemonConfigError):
+            operation(tmp_path)
+    assert not migrate_legacy_daemon_config(tmp_path)
+    assert read_config_document(tmp_path)["proxy"] == bad
+
+
+@pytest.mark.parametrize("key", [" ENABLed ", "port", "providers", "reset_radar", "bad.id", ""])
+def test_bad_proxy_key_needs_reset(tmp_path, key):
+    raw = {key: {}, "offline": {"enabled": True}, "broken": None}
+    assert write_proxy(tmp_path, raw).route_for("codex").blocked
+    with pytest.raises(DaemonConfigError):
+        update_daemon_config(tmp_path, proxy={"broken": {"enabled": True, "port": 7890}})
+    reset_daemon_config(tmp_path)
+    saved = read_config_document(tmp_path)["proxy"]
+    assert key not in saved and "broken" not in saved
+    assert saved["offline"] == {"enabled": True}
+    assert saved["codex"] == {"enabled": False, "port": 7890}
+
+
+@pytest.mark.parametrize("key", [" Host ", "URL", " socks", "Auth"])
+def test_proxy_scrubs_forbidden_keys_on_every_write(tmp_path, key):
+    clean = {"enabled": True, "port": 1, "future": "keep"}
+    raw = {key: {}, "codex": {**clean, key: "discard"}, "offline": {**clean, key: 2}}
+    assert not write_proxy(tmp_path, raw).unknown
+    with pytest.raises(DaemonConfigError):
+        update_daemon_config(tmp_path, proxy={key: clean})
+    update_daemon_config(tmp_path, fast_interval_sec=120)
+    assert read_config_document(tmp_path)["proxy"] == {"codex": clean, "offline": clean}
+    write_proxy(tmp_path, raw)
+    assert migrate_legacy_daemon_config(tmp_path)
+    assert read_config_document(tmp_path)["proxy"] == {"codex": clean, "offline": clean}
+
+
+@pytest.mark.parametrize("entry", [None, {}, {"enabled": 1}, {"enabled": False},
+                                   {"enabled": True, "port": 7893}])
+@pytest.mark.parametrize("reverse", [False, True])
+def test_conflicting_proxy_alias_blocks_only_one_group(tmp_path, entry, reverse):
+    items = [(" AGY ", entry), ("agy-claude", {"enabled": True, "port": 7892, "extra": 1})]
+    raw = dict(reversed(items) if reverse else items)
+    raw["codex"] = {"enabled": True}
+    policy = write_proxy(tmp_path, raw)
+    route = policy.route_for("antigravity")
+    assert (route.enabled, route.port, route.blocked) == (True, None, True)
+    assert policy.active_ports(["codex", "antigravity"]) == {7890}
+    with pytest.raises(DaemonConfigError):
+        update_daemon_config(tmp_path, slow_interval_sec=360)
+    update_daemon_config(tmp_path, proxy={"agy-gemini": {"enabled": False, "port": 7890}})
+    saved = read_config_document(tmp_path)["proxy"]
+    assert set(saved) == {"antigravity", "codex"}
+    assert saved["antigravity"] == {"enabled": False, "port": 7890, "extra": 1}
+
+
+@pytest.mark.parametrize("port", [True, 7890.0, "7890", 0, 65536, None])
+def test_repair_requires_all_confirmations_even_at_fallback_value(tmp_path, port):
+    raw = {"codex": {"enabled": False, "port": port}, "kimi": {"enabled": True, "port": port}}
+    policy = write_proxy(tmp_path, raw)
+    assert not policy.route_for("codex").enabled and policy.route_for("kimi").blocked
+    confirmed = {"codex": {"enabled": False, "port": 7890}}
+    for patch in [None, raw, confirmed]:
+        with pytest.raises(DaemonConfigError):
+            update_daemon_config(tmp_path, fast_interval_sec=90, proxy=patch)
+    assert read_config_document(tmp_path)["proxy"] == raw
+    update_daemon_config(tmp_path, proxy={**confirmed, "kimi-code": {"enabled": True, "port": 65535}})
+    assert read_config_document(tmp_path)["proxy"]["codex"] == confirmed["codex"]
+    assert load_daemon_config(tmp_path).proxy.active_ports(["codex", "kimi"]) == {65535}
+    write_proxy(tmp_path, raw)
+    assert not reset_daemon_config(tmp_path).proxy.route_for("kimi").enabled
+
+
+def test_proxy_alias_defaults_and_reload(tmp_path):
+    raw = {" AGY ": {"enabled": True, "port": 7892}, "agy-claude": {"enabled": True, "port": 7892}}
+    assert write_proxy(tmp_path, raw).active_ports(["antigravity"]) == {7892}
+    before = load_daemon_config(tmp_path)
+    update_daemon_config(tmp_path, proxy={"agy": {"enabled": True, "port": 7890}})
+    after = load_daemon_config(tmp_path)
+    assert after.fingerprint() != before.fingerprint()
+    assert after.proxy.route_for("antigravity").port == 7890
+    raw = {"agy": {"enabled": False, "port": 2}, "agy-gemini": {"enabled": False, "port": 1}}
+    for expected in [1, 3]:
+        route = write_proxy(tmp_path, raw).route_for("antigravity")
+        assert not route.enabled and route.port == expected
+        with pytest.raises(DaemonConfigError):
+            update_daemon_config(tmp_path, fast_interval_sec=60)
+        raw["antigravity"] = {"enabled": False, "port": 3}
+
+
+def test_disabled_alias_prefers_explicit_port_to_missing_one(tmp_path):
+    raw = {"antigravity": {"enabled": False}, "agy": {"enabled": False, "port": 7893}}
+    route = write_proxy(tmp_path, raw).route_for("antigravity")
+    assert not route.enabled and route.port == 7893
+    update_daemon_config(tmp_path, fast_interval_sec=120)
+    assert read_config_document(tmp_path)["proxy"] == {"antigravity": {"enabled": False, "port": 7893}}
+
+
+def test_updated_config_must_remain_readable(tmp_path):
+    path = config_path(tmp_path)
+    path.parent.mkdir(parents=True)
+    original = json.dumps({"future": "x" * (256 * 1024 - 20)})
+    path.write_text(original)
+    assert not load_daemon_config(tmp_path).proxy.unknown
+    with pytest.raises(DaemonConfigError):
+        update_daemon_config(tmp_path, fast_interval_sec=120)
+    assert path.read_text() == original
+
+
+def test_damaged_port_needs_an_explicit_replacement(tmp_path):
+    raw = {"codex": {"enabled": False, "port": "7890"}}
+    write_proxy(tmp_path, raw)
+    with pytest.raises(DaemonConfigError):
+        update_daemon_config(tmp_path, proxy={"codex": {"enabled": False}})
+    assert read_config_document(tmp_path)["proxy"] == raw

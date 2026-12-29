@@ -81,8 +81,8 @@ def test_isolated_home_install_and_uninstall(tmp_path: Path) -> None:
     assert (app_bundle / "Contents" / "MacOS" / "AIQuotaHUD").is_file()
     defaults = json.loads((app_bundle / "Contents/Resources/provider-registry.json").read_text())
     assert defaults == json.loads((tui_link.resolve().parent / "provider-registry.json").read_text())
-    assert len(defaults["provider_registry"]) == 6
-    assert len({ch["icon"] for p in defaults["provider_registry"] for ch in p["channels"]}) == 7
+    assert len(defaults["provider_registry"]) == 7
+    assert len({ch["icon"] for p in defaults["provider_registry"] for ch in p["channels"]}) == 8
     assert not (daemon_link.resolve().parent / "ai_quota_daemon/providers/orbit.py").exists()
     assert daemon_plist.is_file()
     assert hud_plist.is_file()

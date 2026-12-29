@@ -24,6 +24,7 @@ from ..credentials import (
     read_json_dict,
     sanitize_error_text,
 )
+from ..proxy_guard import ProxyBlockedError, ProxyRoute, request_via_tunnel
 from ..schema import GaugeWindow, clamp_pct, parse_iso_or_epoch, sort_and_dedupe_gauges, to_utc_iso
 
 KIMI_USAGE_URL = "https://api.kimi.com/coding/v1/usages"
@@ -50,6 +51,7 @@ def refresh_kimi_oauth_token(
     cred_path: Path,
     *,
     expected_token: str,
+    proxy_route: ProxyRoute | None = None,
     timeout: float = 8.0,
 ) -> tuple[str | None, bool]:
     """Refresh Kimi OAuth token with flock + atomic 0600 writeback.
@@ -105,11 +107,15 @@ def refresh_kimi_oauth_token(
                 method="POST",
             )
             try:
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                with request_via_tunnel(req, proxy_route, timeout=timeout) as resp:
                     payload = json.load(resp)
             except urllib.error.HTTPError as exc:
                 return None, exc.code in (400, 401, 403)
+            except ProxyBlockedError:
+                raise
             except Exception:
+                if proxy_route and proxy_route.enabled:
+                    raise
                 return None, False
 
             if not isinstance(payload, dict):
@@ -268,7 +274,7 @@ def _parse_kimi_usages_payload(payload: Any) -> list[GaugeWindow]:
     return sort_and_dedupe_gauges(list(by_period.values()), "kimi")
 
 
-def _call_kimi_usage_api(access_token: str, timeout: float) -> dict[str, Any]:
+def _call_kimi_usage_api(access_token: str, timeout: float, *, proxy_route: ProxyRoute | None = None) -> dict[str, Any]:
     req = urllib.request.Request(
         KIMI_USAGE_URL,
         headers={
@@ -282,7 +288,7 @@ def _call_kimi_usage_api(access_token: str, timeout: float) -> dict[str, Any]:
         },
         method="GET",
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with request_via_tunnel(req, proxy_route, timeout=timeout) as resp:
         data = json.load(resp)
     if not isinstance(data, dict):
         raise ValueError("invalid JSON root")
@@ -308,7 +314,7 @@ class KimiProvider(ProviderPlugin):
     def detect(self, home: Path) -> bool:
         return find_kimi_credentials(home) is not None
 
-    def fetch(self, home: Path, timeout: float) -> list[ChannelResult]:
+    def fetch(self, home: Path, timeout: float, *, proxy_route: ProxyRoute | None = None) -> list[ChannelResult]:
         try:
             cred_path = find_kimi_credentials(home)
             if cred_path is None:
@@ -329,7 +335,7 @@ class KimiProvider(ProviderPlugin):
 
             if refresh_due:
                 fresh, auth_failed = refresh_kimi_oauth_token(
-                    cred_path, expected_token=token, timeout=timeout
+                    cred_path, expected_token=token, timeout=timeout, proxy_route=proxy_route
                 )
                 refreshed_once = True
                 if fresh:
@@ -338,16 +344,16 @@ class KimiProvider(ProviderPlugin):
                     return [ChannelResult.failure("kimi", "auth_required", "auth_required", detected=True)]
 
             try:
-                data = _call_kimi_usage_api(token, timeout)
+                data = _call_kimi_usage_api(token, timeout, proxy_route=proxy_route)
             except urllib.error.HTTPError as exc:
                 if exc.code == 401 and not refreshed_once:
                     fresh, auth_failed = refresh_kimi_oauth_token(
-                        cred_path, expected_token=token, timeout=timeout
+                        cred_path, expected_token=token, timeout=timeout, proxy_route=proxy_route
                     )
                     if not fresh:
                         st = "auth_required" if auth_failed else "auth_required"
                         return [ChannelResult.failure("kimi", st, "auth_required", detected=True)]
-                    data = _call_kimi_usage_api(fresh, timeout)
+                    data = _call_kimi_usage_api(fresh, timeout, proxy_route=proxy_route)
                 elif exc.code in (401, 403):
                     return [ChannelResult.failure("kimi", "auth_required", "auth_required", detected=True)]
                 else:
@@ -369,6 +375,8 @@ class KimiProvider(ProviderPlugin):
             return [ChannelResult.failure("kimi", "error", "network", detected=True)]
         except (ValueError, TypeError):
             return [ChannelResult.failure("kimi", "error", "parse", detected=True)]
+        except ProxyBlockedError:
+            raise
         except Exception as exc:
             return [
                 ChannelResult.failure(

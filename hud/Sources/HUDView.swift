@@ -343,7 +343,7 @@ struct HUDRootView: View {
 }
 
 struct HUDContextMenu: View {
-    static let githubURL = URL(string: "https://github.com/leo-good-staff/mac-ai-quota-widget")!
+    static let githubURL = URL(string: "https://github.com/leo-good-staff/FuelBar")!
 
     static func openGitHub() {
         NSWorkspace.shared.open(githubURL)
@@ -763,9 +763,15 @@ struct ProviderCard: View {
     var pairedAccount: OverviewAccount?
     var onCycle: ((Int) -> Void)?
     var localeRevision: UInt64 = 0
+    var radarNow: Date = Date()
     @Environment(\.channelIcons) private var icons
 
     private var subText: String? { subTextOverride ?? channel.subText }
+    private var radarSign: (text: String, detail: String)? {
+        let narrow = paired == nil && (account?.count ?? 0) > 1 && onCycle != nil
+        return channel.radarSign(now: radarNow, narrow: narrow)
+            ?? paired?.channel.radarSign(now: radarNow, narrow: false)
+    }
     private var separateAccounts: Bool {
         guard let paired else { return false }
         return paired.channel.selectedKey != channel.selectedKey
@@ -807,6 +813,16 @@ struct ProviderCard: View {
                     .padding(.vertical, 1)
                     .background(QuotaColors.alertColor(alert).opacity(0.13), in: Capsule())
                     .help(alert.displayDetail)
+            } else if let sign = radarSign {
+                // Reset-radar hint; alerts above always win, narrow multi-account headers keep only the bolt.
+                Text(sign.text)
+                    .font(.system(size: 8.5, weight: .medium))
+                    .foregroundStyle(HUDPalette.hourlyReset)
+                    .fixedSize()
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 1)
+                    .background(HUDPalette.hourlyReset.opacity(0.13), in: Capsule())
+                    .help(sign.detail)
             }
             if let account, account.count > 1, let onCycle {
                 AccountSwitcher(account: account, cycle: onCycle)
@@ -819,7 +835,7 @@ struct ProviderCard: View {
                     column(paired.channel, account: pairedAccount, alert: paired.alert)
                 }
             } else {
-                ProviderDials(channel: channel, alert: alert, localeRevision: localeRevision)
+                ProviderDials(channel: channel, alert: alert, localeRevision: localeRevision, radarNow: radarNow)
             }
         }
         .opacity(paired == nil && channel.isStale ? 0.45 : 1)
@@ -838,7 +854,8 @@ struct ProviderCard: View {
             }
             .font(.system(size: 9, weight: .semibold))
             .frame(height: 12)
-            ProviderDials(channel: card, alert: alert, compact: true, localeRevision: localeRevision)
+            ProviderDials(channel: card, alert: alert, compact: true, localeRevision: localeRevision,
+                         radarNow: radarNow)
         }
         .frame(maxWidth: .infinity)
         .opacity(card.isStale ? 0.45 : 1)
@@ -850,6 +867,7 @@ private struct ProviderDials: View {
     let alert: ChannelAlert?
     var compact = false
     let localeRevision: UInt64
+    var radarNow: Date = Date()
 
     var body: some View {
         if channel.gauges.isEmpty && (channel.hasAccountMenu || channel.selectedKey != nil || compact) {
@@ -867,10 +885,14 @@ private struct ProviderDials: View {
         HStack(spacing: channel.gauges.count >= 3 ? 6 : 10) {
             ForEach(Array(channel.gauges.enumerated()), id: \.offset) { _, g in
                 GaugeView(remaining: g.remaining, period: g.displayTitle,
-                          caption: g.resetText.map { Text($0).foregroundColor(resetColor(g.resetStyle)) },
-                          compact: compact)
+                          caption: caption(g), compact: compact)
             }
         }
+    }
+
+    private func caption(_ g: GaugeDatum) -> Text? {
+        let reset = g.effectiveReset(now: radarNow)
+        return reset.text.map { Text($0).foregroundColor(resetColor(reset.style)) }
     }
 
     private func resetColor(_ style: ResetStyle) -> Color {
