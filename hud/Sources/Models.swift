@@ -291,7 +291,8 @@ enum AccountText {
         alias: String?,
         email: String?,
         organization: String?,
-        maxPrefix: Int = 8
+        maxPrefix: Int = 8,
+        ellipsisForStrippedDomain: Bool = true
     ) -> String? {
         func shortened(_ text: String) -> String {
             text.count > maxPrefix ? String(text.prefix(maxPrefix)) + "..." : text
@@ -299,7 +300,10 @@ enum AccountText {
         if let alias = readable(alias) { return shortened(alias) }
         if let email = readable(email) {
             let local = email.prefix { $0 != "@" }
-            return local.count < email.count ? String(local.prefix(maxPrefix)) + "..." : shortened(email)
+            if ellipsisForStrippedDomain && local.count < email.count {
+                return String(local.prefix(maxPrefix)) + "..."
+            }
+            return shortened(String(local))
         }
         if let organization = readable(organization) { return shortened(organization) }
         return nil
@@ -1034,6 +1038,61 @@ enum RolePoolFormatter {
     static func effortTag(for candidate: AOCandidate) -> String? {
         let parts = [candidate.effort, candidate.fast ? "fast" : nil].compactMap { $0 }.filter { !$0.isEmpty }
         return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
+    static func splitModelAndEffort(shortName: String, effort: String?) -> (modelName: String, effort: String?) {
+        if let explicit = effort?.trimmingCharacters(in: .whitespacesAndNewlines), !explicit.isEmpty {
+            return (shortName, explicit)
+        }
+        guard let dash = shortName.lastIndex(of: "-"), dash != shortName.startIndex else { return (shortName, nil) }
+        let suffix = shortName[shortName.index(after: dash)...].lowercased()
+        guard ["xhigh", "high", "medium", "low", "ultra", "max"].contains(suffix) else { return (shortName, nil) }
+        return (String(shortName[..<dash]), suffix)
+    }
+
+    static func pacingPrimaryLine(for candidate: AOCandidate) -> String {
+        let split = splitModelAndEffort(shortName: candidate.shortName, effort: candidate.effort)
+        let score = L10n.fmt("得分 {0}", String(format: "%.2f", candidate.score))
+        return [split.modelName, split.effort, candidate.fast ? "fast" : nil, score]
+            .compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
+    }
+
+    static func channelIconID(for candidate: AOCandidate) -> String? {
+        // ao-kimi is shared by several providers, so the channel alone cannot identify its brand.
+        for raw in [candidate.provider, candidate.channel] {
+            switch raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            case "codex", "ao-codex": return "codex"
+            case "agy-gemini", "antigravity", "ao-agy": return "agy-gemini"
+            case "agy-claude": return "agy-claude"
+            case "kimi-code", "kimi": return "kimi"
+            case "bailian", "alibabatokenplan": return "alibabatokenplan"
+            case "minimax": return "minimax"
+            case "codebuddy", "workbuddy", "codebuddy-cli": return "workbuddy"
+            case "claude-code": return "claude-code"
+            default: continue
+            }
+        }
+        return nil
+    }
+
+    static func channelDisplayName(for candidate: AOCandidate) -> String {
+        switch channelIconID(for: candidate) {
+        case "codex": return PacingProvider.codex.title
+        case "agy-gemini": return PacingProvider.gemini.title
+        case "agy-claude": return PacingProvider.claude.title
+        case "kimi": return PacingProvider.kimi.title
+        case "alibabatokenplan": return PacingProvider.bailian.title
+        case "minimax": return PacingProvider.minimax.title
+        case "workbuddy": return PacingProvider.codebuddy.title
+        case "claude-code": return "Claude Code"
+        default: return channelLabel(for: candidate)
+        }
+    }
+
+    static func pacingSecondaryLine(for candidate: AOCandidate) -> String {
+        let subject = candidate.accountLabel ?? channelDisplayName(for: candidate)
+        let quota = candidate.quotaPct.map { String(format: "%.0f%%", $0) } ?? "—"
+        return L10n.fmt("{0} · 余量 {1}", subject, quota)
     }
 
     static func channelLabel(for candidate: AOCandidate) -> String {
@@ -1991,8 +2050,8 @@ enum AOSnapshotParser {
             let alias = AccountText.readable(candidate.accountAlias) ?? AccountText.readable(member?.alias)
             let email = AccountText.readable(member?.email)
             let organization = AccountText.readable(candidate.orgName) ?? AccountText.readable(member?.organization)
-            let base = AccountText.compactLabel(alias: alias, email: email,
-                                                organization: organization, maxPrefix: 8)
+            let base = AccountText.compactLabel(alias: alias, email: email, organization: organization,
+                                                maxPrefix: 24, ellipsisForStrippedDomain: false)
             let hasMultiDirectory = providerID.map { (hints[$0]?.filter { !$0.removed }.count ?? 0) >= 2 } ?? false
             let isExplicitlyBound = candidate.bindingMode == "strict"
                 || (text(candidate.account).map { $0 != "default" } ?? false)
@@ -2031,10 +2090,11 @@ enum AOSnapshotParser {
                 return DisplayIdentity(
                     key: key,
                     base: meta?.base,
-                    emailCompact: AccountText.compactLabel(alias: nil, email: meta?.email,
-                                                           organization: nil, maxPrefix: 8),
+                    emailCompact: AccountText.compactLabel(alias: nil, email: meta?.email, organization: nil,
+                                                           maxPrefix: 24, ellipsisForStrippedDomain: false),
                     orgCompact: AccountText.compactLabel(alias: nil, email: nil,
-                                                         organization: meta?.organization, maxPrefix: 8),
+                                                         organization: meta?.organization, maxPrefix: 24,
+                                                         ellipsisForStrippedDomain: false),
                     slot: idx + 1
                 )
             }

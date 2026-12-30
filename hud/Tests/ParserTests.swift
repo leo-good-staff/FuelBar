@@ -507,6 +507,7 @@ func runParserTests() -> Int32 {
 
     testAOPacing()
     testRoutingLabels()
+    testPacingLines()
     testProviderGuard()
     testChannelAlerts()
     testRolePools()
@@ -1074,6 +1075,65 @@ private func testRoutingLabels() {
               "fractional weight and fast-only tag")
     } else {
         check(false, "fast-only candidate missing")
+    }
+}
+
+private func testPacingLines() {
+    typealias Formatter = RolePoolFormatter
+    for suffix in ["xhigh", "high", "medium", "low", "ultra", "max"] {
+        let split = Formatter.splitModelAndEffort(shortName: "gemini-helium-" + suffix.uppercased(), effort: " \n")
+        check(split.modelName == "gemini-helium" && split.effort == suffix, "split final effort \(suffix)")
+    }
+    for name in ["-high", "high", "model-pro", "model-high-fast", "model-"] {
+        let split = Formatter.splitModelAndEffort(shortName: name, effort: nil)
+        check(split.modelName == name && split.effort == nil, "preserve model \(name)")
+    }
+    let explicit = Formatter.splitModelAndEffort(shortName: "qwen4-max", effort: " On\n")
+    check(explicit.modelName == "qwen4-max" && explicit.effort == "On", "explicit effort preserves model and case")
+
+    func candidate(_ provider: String, _ channel: String?) -> AOCandidate {
+        AOCandidate(model: "glm-5.4", shortName: "glm-5.4", provider: provider, score: 2,
+                    quotaPct: nil, eligible: true, skipReason: nil, pacing: nil, channel: channel)
+    }
+    for (aliases, icon, title) in [
+        (["codex", "ao-codex"], "codex", "Codex"),
+        (["agy-gemini", "antigravity", "ao-agy"], "agy-gemini", "Gemini"),
+        (["agy-claude"], "agy-claude", "Claude"),
+        (["kimi-code", "kimi"], "kimi", "Kimi"),
+        (["bailian", "alibabatokenplan"], "alibabatokenplan", "百炼"),
+        (["minimax"], "minimax", "MiniMax"),
+        (["codebuddy", "workbuddy", "codebuddy-cli"], "workbuddy", "WorkBuddy"),
+        (["claude-code"], "claude-code", "Claude Code")
+    ] {
+        for alias in aliases {
+            let row = candidate(" \(alias.uppercased()) ", "ao-kimi")
+            check(Formatter.channelIconID(for: row) == icon && Formatter.channelDisplayName(for: row) == title,
+                  "provider \(alias) distinguishes shared backends")
+            check(Formatter.channelIconID(for: candidate("unknown", alias)) == icon, "channel fallback \(alias)")
+        }
+    }
+    check(Formatter.channelIconID(for: candidate("agy-claude", "ao-agy")) == "agy-claude", "provider wins over channel")
+    let unknown = candidate("unknown", "ao-kimi")
+    check(Formatter.channelIconID(for: unknown) == nil && Formatter.channelDisplayName(for: unknown) == "ao-kimi",
+          "shared channel alone does not imply Kimi")
+
+    let rows = AOSnapshotParser.parse(dict("""
+    {"rotation":{"candidates":[
+      {"model":"bailian/qwen4-max","effort":"on","provider":"bailian","score":1.2,"quota_pct":64.8,"fast":true},
+      {"model":"gemini-helium-xhigh","provider":"agy-gemini","account_alias":"Research","score":3}
+    ]}}
+    """)).candidates
+    let catalog = LocaleCatalog()
+    defer { L10n.install(catalog.snapshot(for: "zh-Hans")) }
+    for (language, primary, secondary, accountPrimary, accountSecondary) in [
+        ("zh-Hans", "qwen4-max · on · fast · 得分 1.20", "百炼 · 余量 65%",
+         "gemini-helium · xhigh · 得分 3.00", "Research · 余量 —"),
+        ("en", "qwen4-max · on · fast · Score 1.20", "Bailian · Quota 65%",
+         "gemini-helium · xhigh · Score 3.00", "Research · Quota —")
+    ] {
+        L10n.install(catalog.snapshot(for: language))
+        check(rows.map(Formatter.pacingPrimaryLine) == [primary, accountPrimary], "primary lines \(language)")
+        check(rows.map(Formatter.pacingSecondaryLine) == [secondary, accountSecondary], "secondary lines \(language)")
     }
 }
 

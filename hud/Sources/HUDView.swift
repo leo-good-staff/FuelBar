@@ -269,6 +269,7 @@ struct HUDRootView: View {
                 WorkBuddyAuthView(onBack: { state.activePage = .overview }, onRefresh: loader.refresh)
             } else if state.activePage == .aoPacing {
                 AORoutingPacingView(loader: loader, state: state)
+                    .environment(\.channelIcons, icons)
             } else if state.activePage == .toolbox {
                 ToolboxView(
                     loader: loader,
@@ -990,7 +991,7 @@ struct AORoutingPacingView: View {
     @State private var showDeficitControls = false
     @State private var selectedRole: String = "worker"
 
-    private let rowHeight: CGFloat = 34
+    private let rowHeight: CGFloat = 36
     private let rowSpacing: CGFloat = 4
     private var snapshot: AOSnapshot? { loader.aoOnline ? loader.ao : nil }
 
@@ -1245,6 +1246,7 @@ struct AORoutingPacingView: View {
 }
 
 private struct CandidatePacingRow: View {
+    @Environment(\.channelIcons) private var icons
     let candidate: AOCandidate
     let rank: Int?
     let localeRevision: UInt64
@@ -1252,7 +1254,7 @@ private struct CandidatePacingRow: View {
     var body: some View {
         let badge = PacingBadgeFormatter.badge(for: candidate)
         let tint = color(for: badge.category)
-        let weight = RolePoolFormatter.weightText(candidate.weight)
+        let iconID = RolePoolFormatter.channelIconID(for: candidate)
         HStack(spacing: 6) {
             if let rank {
                 let accent: Color = rank == 1 ? HUDPalette.refreshAccent : .secondary
@@ -1266,38 +1268,25 @@ private struct CandidatePacingRow: View {
             } else {
                 Color.clear.frame(width: 16)
             }
-            VStack(alignment: .leading, spacing: 1) {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(RolePoolFormatter.pacingPrimaryLine(for: candidate))
+                    .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.82)
                 HStack(spacing: 4) {
-                    Text([candidate.shortName, candidate.accountLabel].compactMap { $0 }.joined(separator: " · "))
-                        .font(.system(size: 10.5, weight: .semibold))
+                    if let icons {
+                        ChannelIcon(channelID: iconID, icons: icons, size: 12)
+                    } else {
+                        CapsuleMark(channelID: iconID == "antigravity" ? "agy-gemini" : iconID)
+                            .fill(Color.primary.opacity(0.82), style: FillStyle(eoFill: true))
+                            .frame(width: 12, height: 12)
+                    }
+                    Text(RolePoolFormatter.pacingSecondaryLine(for: candidate))
+                        .font(.system(size: 9.5).monospacedDigit())
+                        .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .minimumScaleFactor(0.85)
-                        .help(tooltip)
-                    Text(weight)
-                        .font(.system(size: 8.5, weight: .semibold).monospacedDigit())
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, 3)
-                        .frame(minWidth: 13, minHeight: 13)
-                        .background(.primary.opacity(0.08), in: RoundedRectangle(cornerRadius: 4))
-                        .fixedSize()
-                        .help(L10n.fmt("权重 {0}", weight))
-                        .accessibilityLabel(L10n.fmt("权重 {0}", weight))
-                    if let effort = RolePoolFormatter.effortTag(for: candidate) {
-                        Text(effort)
-                            .font(.system(size: 8.5, weight: .medium))
-                            .foregroundStyle(.secondary)
-                            .padding(.horizontal, 4)
-                            .padding(.vertical, 1)
-                            .background(.primary.opacity(0.055), in: Capsule())
-                            .fixedSize()
-                    }
                 }
-                Text(metadata)
-                    .font(.system(size: 9).monospacedDigit())
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.85)
-                    .help(tooltip)
             }
             Spacer(minLength: 0)
             Text(badge.label)
@@ -1312,13 +1301,7 @@ private struct CandidatePacingRow: View {
         .padding(.horizontal, 8)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(.primary.opacity(0.05), in: RoundedRectangle(cornerRadius: 8))
-    }
-
-    private var metadata: String {
-        let channel = RolePoolFormatter.channelLabel(for: candidate)
-        let score = String(format: "%.2f", candidate.score)
-        let quota = candidate.quotaPct.map { String(format: "%.0f%%", $0) } ?? "—"
-        return L10n.fmt("{0} · 得分 {1} · 余量 {2}", channel, score, quota)
+        .help(tooltip)
     }
 
     private var tooltip: String {

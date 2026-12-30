@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from datetime import datetime
 import math
 from pathlib import Path
@@ -131,46 +132,34 @@ def rss_document(*items: str, declaration: str = "") -> bytes:
     return (declaration + "<rss><channel>" + "".join(items) + "</channel></rss>").encode("utf-8")
 
 
-HOMEPAGE = "https://reset-tracker.com/"
+RSS_URL = "https://reset-tracker.com/feed.xml"
+STATUS_URL = "https://reset-tracker.com/api/v1/status.json"
 BEFORE_RESET = datetime.fromisoformat("2026-12-29T15:00:00Z").timestamp()
 AFTER_RESET = datetime.fromisoformat("2026-12-30T03:03:00Z").timestamp()
 TARGET = "2026-12-30T08:00:00Z"
 
 
-def upcoming_banner(lab="Codex", *, published="2026-12-29T00:58:05+00:00", exact=False):
-    mode = "exact" if exact else "tbd"
-    timing = "data-upcoming-at" if exact else "data-estimated-window-end"
-    return f"""
-    <aside class="upcoming-reset">
-      <div class="upcoming-shell" data-upcoming-mode="{mode}">
-        <div class="upcoming-main">
-          <div class="upcoming-head">
-            <span class="eyebrow">UPCOMING ANNOUNCEMENT</span>
-            <h2><span translate="no">{lab}</span><span> · </span>Reset announced</h2>
-          </div>
-          <div class="upcoming-timing" data-upcoming-mode="{mode}">
-            <p class="upcoming-absolute"><span class="upcoming-time-label">Estimated by</span>
-              <span {timing}="2026-12-30T08:00:00+00:00" translate="no">2026-12-30 08:00 UTC</span></p>
-          </div>
-        </div>
-        <div class="announcement-post">
-          <div class="announcement-post-head">
-            <p class="announcement-author"><span translate="no">Tibo @thsottiaux</span> ·
-              <time data-time datetime="{published}">2026-12-29 00:58 UTC</time></p>
-          </div>
-          <blockquote translate="no">We will reset again tomorrow</blockquote>
-          <a class="announcement-link" href="https://example.invalid/status/12345">View announcement ↗</a>
-        </div>
-      </div>
-    </aside>""".encode()
+def status_document(**products):
+    return json.dumps({"schemaVersion": "1.0", "products": products}).encode()
 
 
-@pytest.mark.parametrize("exact", [False, True], ids=["tbd", "exact"])
-def test_upcoming_live_banner_lights_card_and_surge(monkeypatch, exact):
+def scheduled_product(*, published="2026-12-29T00:58:05+00:00", exact=None, estimate=TARGET, kind="reset"):
+    return {"scheduledReset": {
+        "kind": kind, "scheduledAt": exact, "estimatedWindowEnd": estimate, "publishedAt": published,
+    }}
+
+
+@pytest.mark.parametrize("exact,estimate", [
+    (None, "2026-12-30T08:00:00+00:00"),
+    ("2026-12-30T17:00:00+09:00", "2026-12-30T09:00:00Z"),
+    ("2026-12-30T07:00:00", TARGET),
+], ids=["estimated", "exact", "invalid-exact"])
+def test_status_schedule_lights_card_and_surge(monkeypatch, exact, estimate):
     raw = rss_document(rss_item("codex:reset:2026-12-28", "Codex reset", pub_date="Mon, 28 Dec 2026 00:04:56 GMT"))
+    document = status_document(codex=scheduled_product(exact=exact, estimate=estimate))
     install_fake_opener(monkeypatch, {
-        HOMEPAGE + "feed.xml": FakeResponse(raw),
-        HOMEPAGE: FakeResponse(b"\xef\xbb\xbf<!DOCTYPE html>" + upcoming_banner(exact=exact)),
+        RSS_URL: FakeResponse(raw),
+        STATUS_URL: FakeResponse(b"\xef\xbb\xbf" + document),
         "https://theresetwars.com/api/resets.json": FakeResponse(b"[]"),
     })
     events, status, _ = reset_radar.fetch_external_events(now=BEFORE_RESET)
@@ -184,14 +173,14 @@ def test_upcoming_live_banner_lights_card_and_surge(monkeypatch, exact):
     assert state["external_events"] == [{
         "event_id": "codex:advance_notice:2026-12-29", "kind": "advance_notice", "providers": ["codex"],
         "published_at": "2026-12-29T00:58:05Z", "scheduled_reset_at": TARGET,
-        "redeem_deadline_at": None, "occurred_at": None, "source": "html",
+        "redeem_deadline_at": None, "occurred_at": None, "source": "status",
     }]
 
 
-def test_upcoming_stale_banner_with_real_reset_and_later_announcement():
+def test_status_stale_schedule_with_rss_reset_and_later_announcement():
     feed = rss_document(rss_item("codex:reset:2026-12-30", "Codex reset", pub_date="Wed, 30 Dec 2026 01:37:03 GMT"))
     resets = reset_radar.parse_rss_feed(feed, now=AFTER_RESET)
-    stale = reset_radar.parse_upcoming_html(upcoming_banner(), now=AFTER_RESET)
+    stale = reset_radar.parse_status_json(status_document(codex=scheduled_product()), now=AFTER_RESET)
     assert len(stale) == 1
     radar, state = reset_radar.evaluate_radar_snapshot(None, stale + resets, None, now=AFTER_RESET)
     assert radar["channels"]["codex"]["official_event"] == {
@@ -200,30 +189,40 @@ def test_upcoming_stale_banner_with_real_reset_and_later_announcement():
     }
     assert "codex" not in radar["ao_surge"]["providers"]
     assert state["external_events"] == resets
-    fresh = reset_radar.parse_upcoming_html(upcoming_banner(published="2026-12-30T02:30:00Z"), now=AFTER_RESET)
+    raw = status_document(codex=scheduled_product(published="2026-12-30T02:30:00Z"))
+    fresh = reset_radar.parse_status_json(raw, now=AFTER_RESET)
     radar, _ = reset_radar.evaluate_radar_snapshot(None, resets + stale + fresh, state, now=AFTER_RESET)
     assert radar["channels"]["codex"]["official_event"]["event_id"] == "codex:advance_notice:2026-12-30"
     assert radar["ao_surge"]["providers"]["codex"] == {"target_at": TARGET, "kind": "advance_notice"}
 
 
-def test_upcoming_cached_reset_outlives_card_when_homepage_changes(monkeypatch):
+@pytest.mark.parametrize("cached_source", ["rss", "status"])
+def test_status_cached_reset_outlives_card_when_other_source_refreshes(monkeypatch, cached_source):
     import urllib.error
 
-    url = HOMEPAGE + "feed.xml"
-    feed = rss_document(rss_item("codex:reset:2026-12-30", "Codex reset", pub_date="Wed, 30 Dec 2026 01:37:03 GMT"))
+    if cached_source == "rss":
+        url, other_url = RSS_URL, STATUS_URL
+        reset = rss_document(rss_item("codex:reset:2026-12-30", "Codex reset", pub_date="Wed, 30 Dec 2026 01:37:03 GMT"))
+        notice = status_document(codex=scheduled_product())
+    else:
+        url, other_url = STATUS_URL, RSS_URL
+        reset = status_document(codex={"latestResetAt": "2026-12-30T01:37:03.000+00:00"})
+        notice = rss_document(rss_item("codex:advance_notice:2026-12-29", TARGET))
     state = {}
     for clock in ("03:03", "07:38", "07:53"):
         now = datetime.fromisoformat(f"2026-12-30T{clock}:00Z").timestamp()
-        rss = (FakeResponse(feed, headers={"ETag": "reset"}) if not state
-               else urllib.error.HTTPError(url, 304, "Not Modified", None, None))
+        response = (FakeResponse(reset, headers={"ETag": "reset"}) if not state
+                    else urllib.error.HTTPError(url, 304, "Not Modified", None, None))
         opener, _ = install_fake_opener(monkeypatch, {
-            url: rss, HOMEPAGE: FakeResponse(upcoming_banner()),
+            url: response, other_url: FakeResponse(notice),
             "https://theresetwars.com/api/resets.json": FakeResponse(b"[]"),
         })
         events, status, cache = reset_radar.fetch_external_events(now=now, prev_state=state)
         assert status == "ok"
+        assert cache[cached_source]["last_resets"][0]["occurred_at"] == "2026-12-30T01:37:03Z"
         if state:
-            assert opener.calls[0][0].get_header("If-None-Match") == "reset"
+            request, = [req for req, _ in opener.calls if req.full_url == url]
+            assert request.get_header("If-None-Match") == "reset"
         radar, state = reset_radar.evaluate_radar_snapshot(None, events, state, now=now)
         state["http_cache"] = cache
         assert radar["ao_surge"]["providers"] == {}
@@ -244,11 +243,12 @@ def test_upcoming_reset_filters_only_fulfilled_providers_before_history_pruning(
 
 @pytest.mark.parametrize("age", [21600, 21601])
 def test_upcoming_missing_publication_only_suppressed_for_six_hours(age):
-    html = reset_radar.parse_upcoming_html(upcoming_banner(published="invalid"), now=AFTER_RESET)
-    assert html[0]["published_at"] is None
-    assert html[0]["event_id"] == "codex:advance_notice:2026-12-30"
+    raw = status_document(codex=scheduled_product(published="invalid"))
+    notices = reset_radar.parse_status_json(raw, now=AFTER_RESET)
+    assert notices[0]["published_at"] is None
+    assert notices[0]["event_id"] == "codex:advance_notice:2026-12-30"
     reset = {"kind": "global", "providers": ["codex"], "event_id": "reset", "occurred_at": utc(AFTER_RESET - age)}
-    radar, _ = reset_radar.evaluate_radar_snapshot(None, html + [reset], None, now=AFTER_RESET)
+    radar, _ = reset_radar.evaluate_radar_snapshot(None, notices + [reset], None, now=AFTER_RESET)
     assert ("codex" in radar["ao_surge"]["providers"]) == (age > 21600)
     rss = rss_document(rss_item("codex:advance_notice:2026-12-30", TARGET, pub_date=""))
     events = reset_radar.parse_rss_feed(rss, now=AFTER_RESET)
@@ -257,12 +257,13 @@ def test_upcoming_missing_publication_only_suppressed_for_six_hours(age):
 
 
 def test_upcoming_lab_mapping_and_native_detection():
-    raw = upcoming_banner("Antigravity") + upcoming_banner("Grok") + upcoming_banner("Unknown")
-    events = reset_radar.parse_upcoming_html(raw, now=BEFORE_RESET)
+    raw = status_document(antigravity=scheduled_product(), grok=scheduled_product(), unknown=scheduled_product(),
+                          codex=None, other={"scheduledReset": None})
+    events = reset_radar.parse_status_json(raw, now=BEFORE_RESET)
     assert [event["event_id"] for event in events] == ["antigravity:advance_notice:2026-12-29"]
     radar, _ = reset_radar.evaluate_radar_snapshot(None, events, None, now=BEFORE_RESET)
     assert set(radar["channels"]) == set(radar["ao_surge"]["providers"]) == {"agy-gemini", "agy-claude"}
-    native = reset_radar.parse_upcoming_html(upcoming_banner("Claude"), now=BEFORE_RESET)
+    native = reset_radar.parse_status_json(status_document(claude=scheduled_product()), now=BEFORE_RESET)
     agy = channel([], cid="agy-claude")
     for doc in (None, {"channels": [agy, {"id": "claude-code", "detected": False}]}):
         radar, state = reset_radar.evaluate_radar_snapshot(doc, native, None, now=BEFORE_RESET)
@@ -275,47 +276,173 @@ def test_upcoming_lab_mapping_and_native_detection():
     assert radar["ao_surge"]["providers"] == {"claude-code": {"target_at": TARGET, "kind": "advance_notice"}}
 
 
-def test_upcoming_nested_heading_fallback_exact_priority_and_deduplication():
-    raw = """
-        <aside class="not-upcoming-reset" data-upcoming-at="2026-12-30T02:00Z"><h2>Claude</h2></aside>
-        <aside class="banner upcoming-reset active" data-estimated-window-end="2026-12-30T01:00Z">
-          <h2><b>Codex</b> · Reset</h2><img alt="clock">
-          <time data-upcoming-time datetime="2026-12-30T03:00Z" data-upcoming-at="2026-12-30T12:00+09:00"></time>
-          <time datetime="2026-12-29T16:00+01:00"></time>
-        </aside>""".encode()
-    events = reset_radar.parse_upcoming_html(upcoming_banner() + raw, now=BEFORE_RESET)
-    assert len(events) == 1
-    assert events[0]["scheduled_reset_at"] == "2026-12-30T03:00:00Z"
+@pytest.mark.parametrize("kind", [None, "global", "advance_notice"])
+def test_status_product_key_precedes_name_and_name_is_fallback(kind):
+    product = scheduled_product(published="2026-12-29T16:00+01:00", kind=kind)
+    raw = status_document(codex={**product, "name": "Claude"}, alias={**product, "name": "Antigravity"},
+                          openai=scheduled_product(estimate="2026-12-30T09:00:00Z"))
+    events = reset_radar.parse_status_json(raw, now=BEFORE_RESET)
+    assert [event["event_id"] for event in events] == [
+        "codex:advance_notice:2026-12-29", "antigravity:advance_notice:2026-12-29",
+    ]
     assert events[0]["published_at"] == "2026-12-29T15:00:00Z"
-    assert events[0]["event_id"] == "codex:advance_notice:2026-12-29"
-
-
-def test_upcoming_prefers_product_and_post_time_over_other_text_and_times():
-    raw = b"""<aside class="upcoming-reset" data-upcoming-at="2026-12-30T08:00Z">
-        <h2>Product <span translate="no"><em>Codex</em></span></h2>
-        <time datetime="2026-12-30T08:00Z"></time>
-        <div class="announcement-post"><div><time datetime="2026-12-29T01:00Z"></time></div></div>
-        </aside>"""
-    event, = reset_radar.parse_upcoming_html(raw, now=BEFORE_RESET)
-    assert event["published_at"] == "2026-12-29T01:00:00Z"
-    assert event["providers"] == ["codex"]
+    assert events[0]["providers"] == ["codex"]
+    assert events[0]["scheduled_reset_at"] == TARGET
 
 
 @pytest.mark.parametrize("target", ["2026-12-30", "2026-12-30T08:00:00", "2026-12-29T15:00Z", "2026-12-29T14:59Z"])
-def test_upcoming_rejects_inexact_or_expired_targets(target):
-    raw = upcoming_banner().replace(b"2026-12-30T08:00:00+00:00", target.encode())
-    assert reset_radar.parse_upcoming_html(raw, now=BEFORE_RESET) == []
+def test_status_rejects_inexact_or_expired_targets(target):
+    raw = status_document(codex=scheduled_product(estimate=target), google=scheduled_product(exact="2026-12-29T15:00Z"))
+    assert reset_radar.parse_status_json(raw, now=BEFORE_RESET) == []
 
 
 @pytest.mark.parametrize("prefix", [b"\xff\xfe", b"\xfe\xff", b"\x00\x00\xfe\xff", b"\x00", b"\xff"])
-def test_upcoming_rejects_ambiguous_encoding(prefix):
+def test_status_rejects_ambiguous_encoding(prefix):
     with pytest.raises(ValueError):
-        reset_radar.parse_upcoming_html(prefix + upcoming_banner(), now=BEFORE_RESET)
+        reset_radar.parse_status_json(prefix + status_document(), now=BEFORE_RESET)
 
 
-def test_upcoming_requires_bytes():
+def test_status_requires_bytes():
     with pytest.raises(TypeError):
-        reset_radar.parse_upcoming_html("<aside></aside>", now=BEFORE_RESET)
+        reset_radar.parse_status_json("{}", now=BEFORE_RESET)
+
+
+@pytest.mark.parametrize("raw", [b"[]", b"{}", b'{"products": null}', b'{"products": []}'])
+def test_status_invalid_products_degrades_only_this_source(monkeypatch, raw):
+    with pytest.raises(ValueError, match="status JSON products must be an object"):
+        reset_radar.parse_status_json(raw, now=AFTER_RESET)
+    feed = rss_document(rss_item("codex:advance_notice:2026-12-29", TARGET))
+    install_fake_opener(monkeypatch, {
+        RSS_URL: FakeResponse(feed), STATUS_URL: FakeResponse(raw),
+        "https://theresetwars.com/api/resets.json": FakeResponse(b"[]"),
+    })
+    events, status, cache = reset_radar.fetch_external_events(now=AFTER_RESET)
+    assert status == "degraded"
+    assert set(cache) == {"rss", "json"}
+    assert [event["scheduled_reset_at"] for event in events] == [TARGET]
+
+
+@pytest.mark.parametrize("stamp,expected", [
+    ("2026-12-30T01:37:03.000+00:00", "2026-12-30T01:37:03Z"),
+    ("2026-12-28T21:11:06.622000+00:00", "2026-12-28T21:11:06Z"),
+    ("2026-12-28T00:04:56.000Z", "2026-12-28T00:04:56Z"),
+    ("2026-12-28T00:04:56.1Z", "2026-12-28T00:04:56Z"),
+    ("2026-12-28T00:04:56.123456789Z", "2026-12-28T00:04:56Z"),
+    ("2026-12-28T00:04:56.1234567890Z", None),
+])
+def test_external_fractional_seconds_require_one_to_nine_digits(stamp, expected):
+    raw = json.dumps([{"id": "fraction", "lab": "codex", "type": "global", "atUtc": stamp}]).encode()
+    event, = reset_radar.parse_resets_json(raw, now=AFTER_RESET)
+    assert event["occurred_at"] == expected
+
+
+@pytest.mark.parametrize("published", ["2026-12-29T00:58:05+00:00", "2026-12-30T01:37:03Z"])
+def test_status_fulfilled_schedule_suppressed_even_when_rss_fails(monkeypatch, published):
+    product = scheduled_product(published=published)
+    product.update(latestResetAt="2026-12-30T01:37:03.000+00:00",
+                   latestEvent={"type": "reset", "announcedAt": "2026-12-30T01:37:03+00:00"})
+    install_fake_opener(monkeypatch, {
+        RSS_URL: TimeoutError(), STATUS_URL: FakeResponse(status_document(codex=product)),
+        "https://theresetwars.com/api/resets.json": FakeResponse(b"[]"),
+    })
+    events, status, _ = reset_radar.fetch_external_events(now=AFTER_RESET)
+    assert status == "degraded"
+    assert {event["kind"] for event in events} == {"global", "advance_notice"}
+    radar, state = reset_radar.evaluate_radar_snapshot(None, events, None, now=AFTER_RESET, external_status=status)
+    assert radar["channels"]["codex"]["official_event"] == {
+        "kind": "recent_reset", "event_id": "codex:reset:2026-12-30",
+        "occurred_at": "2026-12-30T01:37:03Z", "target_at": None,
+    }
+    assert radar["ao_surge"]["providers"] == {}
+    assert [event["kind"] for event in state["external_events"]] == ["global"]
+
+
+def test_status_latest_reset_uses_first_available_confirmed_timestamp():
+    raw = status_document(
+        codex={"latestResetAt": "2026-12-30T01:37:03.000+00:00", "latestEvent": None},
+        antigravity={"latestEvent": {"type": "global", "completedAt": "2026-12-28T21:11:06.622000+00:00",
+                                     "announcedAt": "2026-12-28T00:04:56.000Z"}},
+        claude={"latestEvent": {"type": "reset", "announcedAt": "2026-12-28T00:04:56.000Z"}},
+        openai={"latestResetAt": TARGET}, google={"latestResetAt": utc(BEFORE_RESET), "latestEvent": {"type": "other"}},
+    )
+    events = reset_radar.parse_status_json(raw, now=AFTER_RESET)
+    assert [(e["event_id"], e["occurred_at"]) for e in events] == [
+        ("codex:reset:2026-12-30", "2026-12-30T01:37:03Z"),
+        ("antigravity:reset:2026-12-28", "2026-12-28T21:11:06Z"),
+        ("claude-code:reset:2026-12-28", "2026-12-28T00:04:56Z"),
+    ]
+    assert all(e["kind"] == "global" and e["source"] == "status" for e in events)
+
+
+def test_status_fractional_reset_not_confirmed_until_it_occurs():
+    raw = status_document(codex={"latestResetAt": "2026-12-30T03:03:00.622000+00:00"})
+    assert reset_radar.parse_status_json(raw, now=AFTER_RESET + 0.621) == []
+    event, = reset_radar.parse_status_json(raw, now=AFTER_RESET + 0.622)
+    assert event["occurred_at"] == "2026-12-30T03:03:00Z"
+
+
+@pytest.mark.parametrize("deadline", [
+    {"redeemDeadlineAt": TARGET}, {"deadlineAt": TARGET}, {"summary": "Redeem by Dec 30, 16:00 UTC+8"},
+])
+def test_status_banked_issue_never_fulfills_an_unrelated_schedule(deadline):
+    product = scheduled_product()
+    product.update(latestResetAt="2026-12-30T01:37:03.000+00:00",
+                   latestEvent={"type": "banked", "at": "2026-12-30", "announcedAt": "2026-12-30T01:37:03Z", **deadline})
+    events = reset_radar.parse_status_json(status_document(claude=product), now=AFTER_RESET)
+    assert sorted(event["kind"] for event in events) == ["advance_notice", "banked"]
+    banked, = [e for e in events if e["kind"] == "banked"]
+    assert banked["event_id"] == "claude-code:banked:2026-12-30"
+    assert banked["redeem_deadline_at"] == TARGET
+    assert banked["occurred_at"] is banked["scheduled_reset_at"] is None
+    doc = {"channels": [channel([], cid="claude-code")]}
+    radar, _ = reset_radar.evaluate_radar_snapshot(doc, events, None, now=AFTER_RESET)
+    assert radar["channels"]["claude-code"]["official_event"]["kind"] == "advance_notice"
+    assert radar["ao_surge"]["providers"] == {"claude-code": {"target_at": TARGET, "kind": "advance_notice"}}
+    radar, _ = reset_radar.evaluate_radar_snapshot(doc, [banked], None, now=AFTER_RESET)
+    assert radar["channels"]["claude-code"]["official_event"]["kind"] == "banked_deadline"
+    assert radar["ao_surge"]["providers"] == {}
+
+
+@pytest.mark.parametrize("kind", ["banked", "other"])
+def test_status_excludes_non_reset_schedules_and_expired_banked_deadlines(kind):
+    product = scheduled_product(kind=kind)
+    product.update(latestResetAt=utc(BEFORE_RESET), latestEvent={"type": "banked", "deadlineAt": utc(AFTER_RESET)})
+    events = reset_radar.parse_status_json(status_document(codex=product), now=AFTER_RESET)
+    assert events == []
+    radar, _ = reset_radar.evaluate_radar_snapshot(None, events, None, now=AFTER_RESET)
+    assert radar["channels"] == radar["ao_surge"]["providers"] == {}
+
+
+def test_status_yearless_banked_summary_needs_event_date():
+    latest = {"type": "banked", "announcedAt": utc(BEFORE_RESET), "summary": "Redeem by Dec 30, 16:00 UTC+8"}
+    raw = status_document(codex={"latestEvent": latest})
+    assert reset_radar.parse_status_json(raw, now=AFTER_RESET) == []
+
+
+def test_status_posts_never_reach_events_or_disk(tmp_path, monkeypatch):
+    import time
+
+    monkeypatch.setenv("AI_QUOTA_HOME", str(tmp_path))
+    monkeypatch.setattr(time, "time", lambda: BEFORE_RESET)
+    product = scheduled_product()
+    handle, link, text = "fixture_author", "https://example.invalid/post", "fixture body"
+    product["scheduledReset"].update(author=handle, url=link, text=text)
+    product.update(latestResetAt="2026-12-29T00:00:00Z", latestEvent={
+        "type": "reset", "source": link, "sourceName": handle, "originalPosts": [text], "summary": "fixture summary",
+    })
+    raw = status_document(codex=product)
+    events = reset_radar.parse_status_json(raw, now=BEFORE_RESET)
+    install_fake_opener(monkeypatch, {
+        RSS_URL: FakeResponse(rss_document()), STATUS_URL: FakeResponse(raw, headers={"ETag": "test"}),
+        "https://theresetwars.com/api/resets.json": FakeResponse(b"[]"),
+    })
+    assert reset_radar.main(["once"]) == 0
+    radar = (tmp_path / "reset-radar.json").read_text()
+    state = (tmp_path / "reset-radar-state.json").read_text()
+    assert json.loads(radar)["ao_surge"]["providers"]["codex"]["target_at"] == TARGET
+    assert json.loads(state)["http_cache"]["status"]["last_resets"][0]["kind"] == "global"
+    for marker in (handle, link, text, "fixture summary"):
+        assert marker not in repr(events) + radar + state
 
 
 def test_decode_rss_accepts_utf8_bom_and_ascii_declaration():
@@ -961,7 +1088,7 @@ class FakeConnection:
 
 class FakeOpener:
     def __init__(self, responses):
-        self.responses = {HOMEPAGE: FakeResponse(b"<!doctype html>"), **responses}
+        self.responses = {STATUS_URL: FakeResponse(status_document()), **responses}
         self.calls = []
 
     def open(self, request, timeout):
@@ -1000,7 +1127,7 @@ def test_fetch_uses_empty_proxy_handler_and_whitelisted_sources(monkeypatch):
     rss = rss_document(rss_item("openai:advance_notice:2026-12-29:https://reset-tracker.com/p", future))
     responses = {
         "https://reset-tracker.com/feed.xml": FakeResponse(rss),
-        HOMEPAGE: FakeResponse(b"<!doctype html>"),
+        STATUS_URL: FakeResponse(status_document()),
         "https://theresetwars.com/api/resets.json": FakeResponse(json.dumps([]).encode()),
     }
     opener, captured = install_fake_opener(monkeypatch, responses)
@@ -1017,17 +1144,18 @@ def test_fetch_uses_empty_proxy_handler_and_whitelisted_sources(monkeypatch):
     assert proxy_args == [{}]
     assert status == "ok"
     assert len(events) == 1
-    assert set(cache) == {"rss", "html", "json"}
+    assert set(cache) == {"rss", "status", "json"}
+    assert all(req.get_header("Accept") == "application/rss+xml, application/json" for req, _ in opener.calls)
     assert {call[0].full_url for call in opener.calls} == set(responses)
     assert all(0 < call[1] <= 8.0 for call in opener.calls)
 
 
 @pytest.mark.parametrize(("size", "expected_status"), [(524288, "ok"), (524289, "degraded")])
-@pytest.mark.parametrize("url", [HOMEPAGE + "feed.xml", HOMEPAGE])
+@pytest.mark.parametrize("url", [RSS_URL, STATUS_URL])
 def test_fetch_enforces_exact_size_boundary(monkeypatch, size, expected_status, url):
     import json
 
-    base = b"<!doctype html>" if url == HOMEPAGE else b"<rss><channel></channel></rss>"
+    base = status_document() if url == STATUS_URL else b"<rss><channel></channel></rss>"
     body = base + b" " * (size - len(base))
     responses = {
         "https://reset-tracker.com/feed.xml": FakeResponse(rss_document()),
@@ -1074,16 +1202,16 @@ def test_fetch_rejects_cross_host_and_http_redirects(monkeypatch, target):
     assert events == []
     assert responses["https://reset-tracker.com/feed.xml"].read_sizes == []
     assert [call[0].full_url for call in opener.calls] == [
-        "https://reset-tracker.com/feed.xml", HOMEPAGE, "https://theresetwars.com/api/resets.json"
+        "https://reset-tracker.com/feed.xml", STATUS_URL, "https://theresetwars.com/api/resets.json"
     ]
 
 
-@pytest.mark.parametrize("revision", [None, 1])
-def test_upcoming_cache_upgrade_and_reuse(monkeypatch, revision):
+@pytest.mark.parametrize("revision", [None, 1, 2])
+def test_status_cache_upgrade_and_reuse(monkeypatch, revision):
     import urllib.error
 
-    headers = {"ETag": '"banner"', "Last-Modified": "Tue, 29 Dec 2026 01:00:00 GMT"}
-    bodies = {HOMEPAGE + "feed.xml": rss_document(), HOMEPAGE: upcoming_banner(),
+    headers = {"ETag": '"schedule"', "Last-Modified": "Tue, 29 Dec 2026 01:00:00 GMT"}
+    bodies = {RSS_URL: rss_document(), STATUS_URL: status_document(codex=scheduled_product()),
               "https://theresetwars.com/api/resets.json": b"[]"}
 
     def serve_fresh():
@@ -1103,14 +1231,17 @@ def test_upcoming_cache_upgrade_and_reuse(monkeypatch, revision):
             entry.pop("rev", None)
         else:
             entry["rev"] = revision
+    if revision == 2:
+        old_cache = {source: old_cache["rss"].copy() for source in ("rss", "html", "json")}
+        events = [{**event, "source": "html"} for event in events]
     previous = {"http_cache": old_cache, "external_events": events}
     opener = serve_fresh()
     events, status, cache = reset_radar.fetch_external_events(now=BEFORE_RESET, prev_state=previous)
     assert all(req.get_header(header) is None for req, _ in opener.calls
                for header in ("If-None-Match", "If-Modified-Since"))
     assert status == "ok"
-    assert {source: entry["rev"] for source, entry in cache.items()} == {"rss": 2, "html": 2, "json": 2}
-    assert [event["source"] for event in events] == ["html"]
+    assert {source: entry["rev"] for source, entry in cache.items()} == {"rss": 3, "status": 3, "json": 3}
+    assert [event["source"] for event in events] == ["status"]
     serve_unchanged()
     assert reset_radar.fetch_external_events(now=BEFORE_RESET, prev_state=previous) == ([], "degraded", {})
     opener = serve_unchanged()
@@ -1739,7 +1870,7 @@ def test_same_host_redirect_skips_intermediate_body_and_shares_deadline(monkeypa
     assert intermediate.read_sizes == []
     assert intermediate.closed is True
     assert [call[0].full_url for call in opener.calls] == [
-        "https://reset-tracker.com/feed.xml", final_url, HOMEPAGE, "https://theresetwars.com/api/resets.json"
+        "https://reset-tracker.com/feed.xml", final_url, STATUS_URL, "https://theresetwars.com/api/resets.json"
     ]
     assert 0 < opener.calls[1][1] <= opener.calls[0][1] <= 8.0
 
@@ -2107,9 +2238,9 @@ def loopback_server(handler):
 def use_loopback_source(monkeypatch, source, port):
     import http.client
 
-    tracker_sources = iter(("rss", "html"))
+    tracker_sources = iter(("rss", "status"))
     fallback = FakeOpener({
-        HOMEPAGE + "feed.xml": FakeResponse(rss_document()),
+        RSS_URL: FakeResponse(rss_document()),
         "https://theresetwars.com/api/resets.json": FakeResponse(b"[]"),
     })
 
@@ -2138,7 +2269,7 @@ def prepare_local_once(tmp_path, monkeypatch):
     return config
 
 
-@pytest.mark.parametrize("source", ["rss", "html", "json"])
+@pytest.mark.parametrize("source", ["rss", "status", "json"])
 def test_connection_close_response_is_read_successfully(tmp_path, monkeypatch, source):
     import json
     import time
@@ -2146,8 +2277,8 @@ def test_connection_close_response_is_read_successfully(tmp_path, monkeypatch, s
     now = time.time()
     if source == "rss":
         body = rss_document(rss_item("openai:advance_notice:2026-12-29:x", utc(now + 3600)))
-    elif source == "html":
-        body = upcoming_banner().replace(b"2026-12-30T08:00:00+00:00", utc(now + 3600).encode())
+    elif source == "status":
+        body = status_document(codex=scheduled_product(estimate=utc(now + 3600)))
     else:
         body = json.dumps([{"id": "codex-close", "lab": "openai", "type": "global", "atUtc": utc(now + 3600)}]).encode()
 

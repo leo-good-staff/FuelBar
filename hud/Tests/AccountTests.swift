@@ -1182,7 +1182,7 @@ struct AccountTests {
             "antigravity": agyDirectory,
             "codex": codexDirectory,
         ])
-        let expected = ["alpha.de...", "beta.wor...", "主工作号abcd...", "usr10043...", nil]
+        let expected = ["alpha.dev99", "beta.work88", "主工作号abcdefgh", "usr10043", nil]
         precondition(projected.candidates.map(\.accountLabel) == expected,
                      "projected rotation candidates got \(projected.candidates.map(\.accountLabel))")
         precondition(projected.pool(for: "worker")?.candidates.map(\.accountLabel) == expected,
@@ -1215,8 +1215,30 @@ struct AccountTests {
              "account": "default", "resolved_account": "aoa_alpha1", "quota_account_key": "acc_alpha1",
              "binding_mode": "auto"],
         ]]]).applyingAccountDirectories(["antigravity": agyDirectory])
-        precondition(singleInMultiDir.candidates[0].accountLabel == "alpha.de...",
+        precondition(singleInMultiDir.candidates[0].accountLabel == "alpha.dev99",
                      "single candidate matching multi-member directory shows compact email prefix")
+
+        let prefix = "abcdefghijklmnopqrstuvwx"
+        let domain = "@example.test"
+        precondition(AccountText.compactLabel(alias: nil, email: "short" + domain, organization: nil) == "short..." &&
+                     AccountText.compactLabel(alias: nil, email: prefix + domain, organization: nil,
+                                              maxPrefix: 12) == "abcdefghijkl...", "other cards keep their ellipses")
+        func labels(_ first: String, _ second: String, alias: String? = nil) throws -> [String?] {
+            let rows = Array(parsed.candidates.prefix(2))
+            let members = zip(rows, [first, second]).map { row, local in
+                ["account_key": row.quotaAccountKey, "alias": alias, "email": local + domain].compactMapValues { $0 }
+            }
+            let data = try JSONSerialization.data(withJSONObject: ["provider_id": "antigravity", "accounts": members])
+            let directory = try JSONDecoder().decode(AccountDirectory.self, from: data)
+            return AOSnapshotParser.resolveCandidateLabels(rows, hints: ["antigravity": directory.identityHints]).map(\.accountLabel)
+        }
+        let boundary = try labels(prefix, prefix + "y")
+        let duplicate = try labels("research.one", "research.two", alias: "Team")
+        let masked = try labels(String(repeating: "f", count: 20), rawRows[1]["org_name"] as! String)
+        precondition(boundary == [prefix, prefix + "..."], "24 characters vs actual truncation")
+        precondition(duplicate == ["Team · research.one", "Team · research.two"],
+                     "same alias disambiguates using full prefixes")
+        precondition(masked == ["账号1", "账号2"], "sensitive email and internal ID stay hidden")
 
         // Pools payload: channel_accounts + role entry with optional quota_account_key.
         let poolJSON = #"""
@@ -1324,7 +1346,7 @@ struct AccountTests {
             let aoLabels = loader.ao?.candidates.compactMap(\.accountLabel) ?? []
             let poolOptions = loader.pools?.channelAccounts?["ao-agy"] ?? []
             let poolTitles = poolOptions.map { $0.title(provider: "agy-gemini", among: poolOptions) }
-            if aoLabels == ["alpha.de...", "beta.wor..."] &&
+            if aoLabels == ["alpha.dev99", "beta.work88"] &&
                poolTitles == ["alpha.de... · 70%", "beta.wor... · 35%"] &&
                loader.pools?.bindingLabel(loader.pools!.roles["worker"]![0]) == "固定 alpha.de..." {
                 return

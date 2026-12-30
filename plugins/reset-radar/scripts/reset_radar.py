@@ -7,7 +7,6 @@ from datetime import datetime, timezone
 import fcntl
 from email.utils import parsedate_to_datetime
 import hashlib
-from html.parser import HTMLParser
 import http.client
 import json
 import math
@@ -54,7 +53,7 @@ _ALLOWED_PROVIDERS = frozenset().union(*_LAB_PROVIDERS.values())
 def _providers_for_lab(lab) -> list[str]:
     return list(_LAB_PROVIDERS.get(lab.strip().lower(), ())) if isinstance(lab, str) else []
 
-_ISO_TIME = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2})?\s*(?:UTC|Z|[+-]\d{2}:\d{2})(?!\d)", re.I)
+_ISO_TIME = re.compile(r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?\s*(?:UTC|Z|[+-]\d{2}:\d{2})(?!\d)", re.I)
 _MONTHS = "January February March April May June July August September October November December".split()
 _MONTH_NUMBER = {name: i for i, full in enumerate(_MONTHS, 1) for name in (full, full[:3])}
 _ENGLISH_TIME = re.compile(
@@ -131,58 +130,57 @@ def _safe_event_id(value) -> str | None:
         return "evt-" + _continuity_token(text).rstrip("=")
     return text
 
-class _UpcomingParser(HTMLParser):
-    def __init__(self):
-        super().__init__()
-        self.stack, self.banners = [], []
-    def handle_starttag(self, tag, attrs):
-        attrs = dict(attrs)
-        classes = (attrs.get("class") or "").split()
-        if not self.stack:
-            if tag != "aside" or "upcoming-reset" not in classes:
-                return
-            self.banner = {"heading": [], "product": []}
-        role = self.stack[-1][1] if self.stack else None
-        if tag == "h2":
-            role = "heading"
-        elif tag == "span" and role == "heading" and attrs.get("translate") == "no":
-            role = "product"
-        elif tag == "div" and "announcement-post" in classes:
-            role = "post"
-        if tag in {"aside", "div", "h2", "span"}:
-            self.stack.append((tag, role))
-        for key in ("data-upcoming-at", "data-estimated-window-end"):
-            if key in attrs:
-                self.banner.setdefault(key, attrs[key])
-        if tag == "time" and "data-upcoming-time" not in attrs and "datetime" in attrs:
-            self.banner.setdefault("post" if role == "post" else "time", attrs["datetime"])
-    def handle_data(self, data):
-        if self.stack and (role := self.stack[-1][1]) in {"heading", "product"}:
-            self.banner[role].append(data)
-    def handle_endtag(self, tag):
-        if self.stack and self.stack[-1][0] == tag:
-            self.stack.pop()
-            if not self.stack:
-                self.banners.append(self.banner)
-
-def parse_upcoming_html(raw: bytes, *, now: float) -> list[dict]:
-    parser = _UpcomingParser()
-    parser.feed(_decode_utf8(raw))
-    parser.close()
-    events = {}
-    for banner in parser.banners:
-        lab = "".join(banner["product"]).strip() or "".join(banner["heading"]).partition("·")[0]
-        providers = _providers_for_lab(lab)
-        target = _parse_timestamp(banner.get("data-upcoming-at", banner.get("data-estimated-window-end")), explicit_zone=True)
-        if not providers or target is None or target <= now:
+def parse_status_json(raw: bytes, *, now: float) -> list[dict]:
+    document = json.loads(_decode_utf8(raw))
+    if not isinstance(document, dict) or not isinstance(document.get("products"), dict):
+        raise ValueError("status JSON products must be an object")
+    events, notices = [], {}
+    for product_key, product in document["products"].items():
+        if not isinstance(product, dict):
             continue
-        published = _parse_timestamp(banner.get("post", banner.get("time")), explicit_zone=True)
+        providers = _providers_for_lab(product_key) or _providers_for_lab(product.get("name"))
+        if not providers:
+            continue
         canonical = "antigravity" if "agy-gemini" in providers else providers[0]
-        published_iso, target_iso = _utc_iso(published) if published else None, _utc_iso(target)
+        latest = product.get("latestEvent") if isinstance(product.get("latestEvent"), dict) else {}
+        announced = _parse_timestamp(latest.get("announcedAt"), explicit_zone=True)
+        published = _utc_iso(announced) if announced is not None else None
+        if latest.get("type") == "banked":
+            # Card issuance also updates latestResetAt but does not fulfill a reset notice.
+            date = latest.get("at")
+            if not isinstance(date, str) or not re.fullmatch(r"\d{4}-\d{2}-\d{2}", date):
+                date = ""
+            deadline = (_parse_timestamp(latest.get("redeemDeadlineAt"), explicit_zone=True)
+                        or _parse_timestamp(latest.get("deadlineAt"), explicit_zone=True))
+            if deadline is None and isinstance(latest.get("summary"), str):
+                deadline = _parse_timestamp(_explicit_time(latest["summary"], date), explicit_zone=True)
+            if deadline is not None and deadline > now:
+                deadline_iso = _utc_iso(deadline)
+                event_id = _safe_event_id(f"{canonical}:banked:{date or (published or deadline_iso)[:10]}")
+                events.append(_event(event_id, "banked", providers, "status", published=published, deadline=deadline_iso))
+        elif latest.get("type") in (None, "reset", "global"):
+            reset = product.get("latestResetAt") or latest.get("completedAt") or latest.get("announcedAt")
+            reset_ts = _parse_timestamp(reset, explicit_zone=True)
+            if reset_ts is not None and reset_ts <= now:
+                occurred = _utc_iso(reset_ts)
+                event_id = _safe_event_id(f"{canonical}:reset:{occurred[:10]}")
+                events.append(_event(event_id, "global", providers, "status", published=published, occurred=occurred))
+
+        scheduled = product.get("scheduledReset")
+        if not isinstance(scheduled, dict) or scheduled.get("kind") not in (None, "reset", "global", "advance_notice"):
+            continue
+        target = (_parse_timestamp(scheduled.get("scheduledAt"), explicit_zone=True)
+                  or _parse_timestamp(scheduled.get("estimatedWindowEnd"), explicit_zone=True))
+        if target is None or target <= now:
+            continue
+        published_ts = _parse_timestamp(scheduled.get("publishedAt"), explicit_zone=True)
+        published_iso = _utc_iso(published_ts) if published_ts is not None else None
+        target_iso = _utc_iso(target)
         event_id = _safe_event_id(f"{canonical}:advance_notice:{(published_iso or target_iso)[:10]}")
-        if event_id not in events or target_iso < events[event_id]["scheduled_reset_at"]:
-            events[event_id] = _event(event_id, "advance_notice", providers, "html", published=published_iso, scheduled=target_iso)
-    return list(events.values())
+        if event_id not in notices or target_iso < notices[event_id]["scheduled_reset_at"]:
+            notices[event_id] = _event(event_id, "advance_notice", providers, "status",
+                                       published=published_iso, scheduled=target_iso)
+    return events + list(notices.values())
 
 def parse_resets_json(raw: bytes, *, now: float) -> list[dict]:
     document = json.loads(raw.decode("utf-8", errors="strict"))
@@ -329,7 +327,7 @@ def _normalize_external_events(events: list[dict], now: float) -> list[dict]:
     for event in candidates:
         if event["kind"] == "advance_notice":
             cutoff = _parse_timestamp(event["published_at"])
-            if cutoff is None and event["source"] == "html":
+            if cutoff is None and event["source"] == "status":
                 cutoff = now - 21600
             if cutoff is not None:
                 event["providers"] = [p for p in event["providers"] if latest_reset.get(p, -math.inf) < cutoff]
@@ -375,10 +373,10 @@ def _project_external_events(radar: dict, events: list[dict], now: float, displa
                 radar["ao_surge"]["providers"].setdefault(provider, {"target_at": target, "kind": kind})
 
 _ALLOWED_HOSTS = {"reset-tracker.com", "theresetwars.com"}
-_EXTERNAL_SOURCES = (("rss", "https://reset-tracker.com/feed.xml"), ("html", "https://reset-tracker.com/"),
+_EXTERNAL_SOURCES = (("rss", "https://reset-tracker.com/feed.xml"), ("status", "https://reset-tracker.com/api/v1/status.json"),
                      ("json", "https://theresetwars.com/api/resets.json"))
-_PARSER_REV = 2
-_PARSERS = {"rss": parse_rss_feed, "html": parse_upcoming_html, "json": parse_resets_json}
+_PARSER_REV = 3
+_PARSERS = {"rss": parse_rss_feed, "status": parse_status_json, "json": parse_resets_json}
 _VALIDATORS = (("etag", "ETag", "If-None-Match"), ("last_modified", "Last-Modified", "If-Modified-Since"))
 _REDIRECT_STATUSES = {301, 302, 303, 307, 308}
 class _DeadlineHTTPSConnection(http.client.HTTPSConnection):
@@ -466,7 +464,7 @@ def fetch_external_events(*, now: float, prev_state: dict | None = None) -> tupl
         cached = previous_cache.get(source) if isinstance(previous_cache.get(source), dict) else {}
         if cached.get("rev") != _PARSER_REV:
             cached = {}
-        headers = {"Accept": "application/rss+xml, text/html, application/json", "User-Agent": "ai-quota-reset-radar/1"}
+        headers = {"Accept": "application/rss+xml, application/json", "User-Agent": "ai-quota-reset-radar/1"}
         for field, _, header in _VALIDATORS:
             if validator := _decode_validator(cached.get(field)):
                 headers[header] = validator

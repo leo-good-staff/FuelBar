@@ -381,6 +381,12 @@ struct L10nTests {
         for file in files where file.pathExtension == "json" {
             let shard = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as! [String: Any]
             check(shard["version"] as? Int == 1 && shard["code"] as? String == "en")
+            if file.lastPathComponent == "core.json" {
+                let messages = shard["messages"] as! [String: String]
+                check(messages["{0} · 得分 {1} · 余量 {2}"] == "{0} · Score {1} · Quota {2}", "keep legacy pacing key")
+                check(messages["得分 {0}"] == "Score {0}", "pacing score")
+                check(messages["{0} · 余量 {1}"] == "{0} · Quota {1}", "pacing quota")
+            }
             for field in ["messages", "periods_full", "periods_compact"] {
                 let entries = (shard[field] ?? [:]) as! [String: String]
                 for (key, value) in entries {

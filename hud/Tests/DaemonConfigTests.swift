@@ -4,6 +4,135 @@ import AppKit
 
 @main
 struct DaemonConfigTests {
+    @MainActor
+    static func providerLayout(_ store: DaemonConfigStore, check: (Bool, String) -> Void) {
+        func fields(_ view: NSView) -> [NSTextField] {
+            if let field = view as? NSTextField, field.stringValue == "7890" { return [field] }
+            return view.subviews.flatMap(fields)
+        }
+        let channels = (0..<2).map { index in
+            let periods = (0..<8).map { DaemonProviderMeta.Period(id: "p\(index * 8 + $0)", label: "P\($0)") }
+            return DaemonProviderMeta.Channel(id: "c\(index)", name: "插件", periods: periods, icon: "")
+        }
+        let plugin = DaemonProviderMeta(id: "fixture", displayName: "样例", channelIDs: channels.map(\.id),
+                                        defaultLane: "fast", defaultTimeout: 10, defaultRetries: 0,
+                                        detected: true, channels: channels)
+        for mode in [NSAppearance.Name.aqua, .darkAqua] {
+            let model = DaemonSettingsModel(store: store, snapshotURL: nil)
+            let view = DaemonSettingsView(model: model, onBack: {}, onLayoutChange: {})
+                .padding(.horizontal, 12).padding(.vertical, 10).frame(width: 356)
+                .background(Color(nsColor: .windowBackgroundColor))
+                .environment(\.accessibilityEnabled, true)
+            let host = NSHostingView(rootView: view)
+            let panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
+                                backing: .buffered, defer: false)
+            panel.appearance = NSAppearance(named: mode)
+            panel.contentView = host
+            defer { panel.contentView = nil }
+            func layout() {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+                panel.setContentSize(host.fittingSize)
+                host.layoutSubtreeIfNeeded()
+                check(host.fittingSize.width <= 356.5 && host.fittingSize.height <= 640, "settings fit \(mode)")
+            }
+            layout()
+            func nodes() -> [AnyObject] { (host.accessibilityChildren() ?? []).map { $0 as AnyObject } }
+            func iconFrames() -> [CGRect] {
+                let ax = nodes()
+                return model.providers.compactMap { provider in
+                    ax.first { $0.accessibilityLabel?() == "选择 \(provider.iconChannels[0]) 图标" }?.accessibilityFrame?()
+                }
+            }
+            let icons = iconFrames()
+            check(icons.count == 7 && fields(host).isEmpty, "seven collapsed providers")
+            let left = icons[0].minX - panel.frame.minX
+            var measured = Set<Int>()
+
+            // Count contiguous strips, not individual Retina pixels. Only full-width rules qualify.
+            func scan(ports: [NSTextField] = []) -> [CGFloat] {
+                let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds)!
+                host.cacheDisplay(in: host.bounds, to: bitmap)
+                let scale = CGFloat(bitmap.pixelsWide) / host.bounds.width
+                func intensity(_ x: CGFloat, _ y: Int) -> CGFloat {
+                    bitmap.colorAt(x: Int(x * scale), y: y)!.usingColorSpace(.sRGB)!.greenComponent
+                }
+                for (index, port) in ports.enumerated() where port.visibleRect.contains(port.bounds) {
+                    measured.insert(index)
+                    let midY = port.convert(port.bounds, to: host).midY
+                    let y = Int(midY * scale)
+                    let background = intensity(left, y)
+                    let start = stride(from: left, to: left + 40, by: 0.5).first { x in
+                        (y-3...y+3).contains { abs(intensity(x, $0) - background) > 0.15 }
+                    }
+                    check(abs((start ?? 0) - left - 28) <= 1, "proxy label starts 28pt after icon: \(String(describing: start))")
+                }
+                let xs = stride(from: left + 3, through: left + 309, by: 17)
+                var lines: [CGFloat] = []
+                for y in 2..<bitmap.pixelsHigh-2 where xs.allSatisfy({ x in
+                    let value = intensity(x, y)
+                    return abs(value - intensity(x, y-2)) > 0.01 && abs(value - intensity(x, y+2)) > 0.01
+                }) {
+                    let position = panel.frame.maxY - (CGFloat(y) + 0.5) / scale
+                    if let last = lines.last, last - position <= 1 { continue }
+                    lines.append(position)
+                }
+                return lines
+            }
+            let collapsed = scan()
+            check(collapsed.count == 7, "one separator per provider: \(collapsed)")
+            for (index, icon) in icons.enumerated() {
+                let header: CGFloat = model.providers[index].iconChannels.count == 1 ? 0 : 16
+                check((1...7).contains(collapsed[index] - icon.maxY - header), "separator above each provider")
+            }
+            // Two dual-channel providers push the standard spacing past the unscrolled height.
+            model.reload(registry: [plugin] + DaemonProviderMeta.builtInDefaults)
+            layout()
+            let compactIcons = iconFrames()
+            check(compactIcons.count == 8 && fields(host).isEmpty, "eight collapsed providers without scrolling")
+            let compact = scan()
+            check(compact.count == 8, "compact header and seven provider boundaries: \(compact)")
+            for (index, icon) in compactIcons.enumerated() {
+                let header: CGFloat = model.providers[index].iconChannels.count == 1 ? 0 : 16
+                let gap = compact[index] - icon.maxY - header
+                check((0...2).contains(gap), "compact divider above provider \(index): \(gap)")
+            }
+            // The plugin is first. Each unchanged built-in block loses 2 × (3 - 0.5)pt of padding.
+            for index in 1..<collapsed.count {
+                let standardHeight = collapsed[index - 1] - collapsed[index]
+                let compactHeight = compact[index] - compact[index + 1]
+                check(abs(standardHeight - compactHeight - 5) <= 0.5, "compact padding for built-in \(index)")
+            }
+
+            model.reload(registry: DaemonProviderMeta.builtInDefaults)
+            layout()
+            let button = nodes().first { $0.accessibilityLabel?() == "本地代理" }
+            check(button?.accessibilityPerformPress?() == true, "expand local proxies")
+            layout()
+            let ports = fields(host)
+            check(ports.count == 7, "one editable proxy field per provider")
+            var separated = Set<Int>()
+            for end in [false, true] {
+                if end, let last = ports.last {
+                    last.scrollToVisible(last.bounds)
+                    layout()
+                }
+                let lines = scan(ports: ports)
+                for line in lines {
+                    // Dual-channel Antigravity has an extra title and icon row above its port.
+                    let index = ports.indices.first { i in
+                        let extra: CGFloat = model.providers[i].iconChannels.count == 1 ? 0 : 42
+                        let center = panel.frame.minY + ports[i].convert(ports[i].bounds, to: nil).midY
+                        return (39...45).contains(line - center - extra)
+                    }
+                    check(index != nil, "expanded divider belongs above a provider")
+                    if let index { separated.insert(index) }
+                }
+            }
+            check(separated.count == 7, "header and channel boundaries through scroll: \(separated)")
+            check(measured.count == 7, "proxy alignment measured for all providers through scroll")
+        }
+    }
+
     static func main() {
         var passed = 0
         func check(_ ok: Bool, _ name: String) {
@@ -540,6 +669,7 @@ struct DaemonConfigTests {
         host.layoutSubtreeIfNeeded()
         check(host.fittingSize.width <= 356.5, "DaemonSettingsView fits within 356pt width")
         check(host.fittingSize.height > 200, "DaemonSettingsView renders non-zero height")
+        providerLayout(store("layout"), check: check)
 
         model.restoreDefaults()
         check(model.pollingLanes == DaemonSettings.initialLanes, "restore defaults resets form")

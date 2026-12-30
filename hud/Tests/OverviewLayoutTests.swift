@@ -1401,6 +1401,117 @@ struct OverviewLayoutTests {
         check(loaded, "directory watch takes over after an atomic replacement with a regular file")
     }
 
+    static func pacingRows(in dir: URL) async throws {
+        FixtureBridge.script(snapshot: """
+        {"rotation":{"role":"worker","state":"ok","candidates":[
+          {"model":"gemini-helium-xhigh","provider":"agy-gemini","channel":"ao-agy","eligible":true,
+           "account_alias":"abcdefghijklmnopqrstuvwx","weight":1.5,"score":2,"quota_pct":68,"fast":true},
+          {"model":"other","provider":"unknown","channel":"ao-kimi","eligible":true,"score":1}
+        ]}}
+        """)
+        defer { FixtureBridge.script(snapshot: nil) }
+        let loader = try await fixture(dir)
+        defer { loader.stop() }
+        let state = HUDState(defaults: LayoutDefaults())
+        state.activePage = .aoPacing
+        let panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
+                            backing: .buffered, defer: false)
+        defer { panel.contentView = nil }
+        panel.appearance = NSAppearance(named: .aqua)
+        let replacement = dir.appendingPathComponent("green.png")
+        let green = ImageRenderer(content: Color(red: 0, green: 1, blue: 0).frame(width: 16, height: 16)).cgImage!
+        try NSBitmapImageRep(cgImage: green).representation(using: .png, properties: [:])!.write(to: replacement)
+
+        func render(_ host: NSView) async throws -> NSBitmapImageRep {
+            panel.setContentSize(host.fittingSize)
+            try await Task.sleep(for: .milliseconds(100))
+            host.layoutSubtreeIfNeeded()
+            let bitmap = host.bitmapImageRepForCachingDisplay(in: host.bounds)!
+            host.cacheDisplay(in: host.bounds, to: bitmap)
+            return bitmap.converting(to: .sRGB, renderingIntent: .default)!
+        }
+        func hasGreen(_ bitmap: NSBitmapImageRep) -> Bool {
+            let scale = CGFloat(bitmap.pixelsWide) / 356
+            for y in 0..<bitmap.pixelsHigh {
+                for x in Int(42 * scale)..<Int(54 * scale) {
+                    if let c = bitmap.colorAt(x: x, y: y)?.usingColorSpace(.sRGB),
+                       c.greenComponent > 0.9 && c.redComponent < 0.1 && c.blueComponent < 0.1 { return true }
+                }
+            }
+            return false
+        }
+
+        // Seed only the disposable HOME used by build.sh. An accidental default store would pick up green.
+        let fm = FileManager.default
+        let folder = URL.applicationSupportDirectory.appending(path: "AIQuotaHUD/ChannelIcons")
+        guard let home = ProcessInfo.processInfo.environment["CFFIXED_USER_HOME"],
+              home == ProcessInfo.processInfo.environment["HOME"],
+              folder.resolvingSymlinksInPath().path.hasPrefix(URL(fileURLWithPath: home).resolvingSymlinksInPath().path + "/"),
+              !fm.fileExists(atPath: folder.path) else {
+            check(false, "need isolated icon directory")
+            return
+        }
+        try ChannelIconStore(directory: folder).replace("agy-gemini", with: replacement)
+        defer { try? fm.removeItem(at: folder) }
+        let before = try fm.contentsOfDirectory(atPath: folder.path)
+        let isolated = NSHostingView(rootView: AORoutingPacingView(loader: loader, state: state)
+            .environment(\.accessibilityEnabled, true))
+        panel.contentView = isolated
+        let fallback = try await render(isolated)
+        let after = try fm.contentsOfDirectory(atPath: folder.path)
+        check(!hasGreen(fallback) && before == after, "isolated candidates ignore user overrides and do not write icons")
+        func checkPacingList(_ host: NSView, _ bitmap: NSBitmapImageRep, path: String) {
+            // Offscreen ScrollView exposes its viewport, but not its lazy text children, through AppKit.
+            let area = (host.accessibilityChildren() ?? []).map { $0 as AnyObject }.first {
+                $0.accessibilityRole?() == .scrollArea
+            }
+            guard let list = area?.accessibilityFrame?() else {
+                check(false, "missing pacing list")
+                return
+            }
+            check(host.fittingSize.width == 356 && panel.frame.contains(list) && list.width == 332,
+                  "pacing list fits the 356pt panel")
+            check(list.height == 76, "two 36pt rows with one 4pt gap")
+            let scale = CGFloat(bitmap.pixelsWide) / host.bounds.width
+            func intensity(_ x: CGFloat, _ y: CGFloat) -> CGFloat {
+                let px = Int((list.minX - panel.frame.minX + x) * scale)
+                let py = Int((panel.frame.maxY - list.maxY + y) * scale)
+                return bitmap.colorAt(x: px, y: py)!.usingColorSpace(.sRGB)!.greenComponent
+            }
+            for top: CGFloat in [0, 40] {
+                for offset: CGFloat in [10, 25] {
+                    let left: CGFloat = offset == 10 ? 30 : 46
+                    let text = stride(from: left, to: 260, by: 1).filter { intensity($0, top + offset) < 0.65 }
+                    check(text.count > 4, "text visible on both lines of each candidate")
+                }
+                check(intensity(312, top + 18) < 0.85, "status badge remains inside right edge")
+            }
+            // Rank, padding and gap put each 12pt mark's center 36pt into the list.
+            let gap = intensity(36, 65.5)
+            check(intensity(36, 25.5) < gap - 0.15, "Gemini star has a filled center")
+            for dx: CGFloat in [-3, 3] {
+                for dy: CGFloat in [-3, 3] {
+                    check(intensity(36 + dx, 65.5 + dy) < gap - 0.15, "four squares surround the unknown icon's gap (\(path))")
+                }
+            }
+        }
+        checkPacingList(isolated, fallback, path: "isolated")
+        let icons = ChannelIconStore(directory: dir.appendingPathComponent("injected"))
+        let root = HUDRootView(loader: loader, state: state,
+            toolboxModel: ToolboxModel(store: ToolboxStore(fileURL: dir.appendingPathComponent("tools.json"))),
+            totpModel: TOTPModel(store: EmptyAccounts()),
+            daemonSettingsModel: DaemonSettingsModel(
+                store: DaemonConfigStore(fileURL: dir.appendingPathComponent("daemon.json")), snapshotURL: nil),
+            icons: icons)
+        let host = NSHostingView(rootView: root.environment(\.accessibilityEnabled, true))
+        panel.contentView = host
+        let injected = try await render(host)
+        check(!hasGreen(injected), "root uses the injected store")
+        checkPacingList(host, injected, path: "injected")
+        try icons.replace("agy-gemini", with: replacement)
+        check(hasGreen(try await render(host)), "mounted pacing page refreshes the replaced icon")
+    }
+
     static func runTests() async throws {
         localizedGroupNames()
         try restartTest()
@@ -1418,6 +1529,7 @@ struct OverviewLayoutTests {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
+        try await pacingRows(in: dir)
         let loader = try await fixture(dir)
         defer { loader.stop() }
         try await cardAlignmentTests(loader: loader)

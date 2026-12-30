@@ -328,8 +328,12 @@ struct DaemonSettingsView: View {
             capsuleSize
             intervalSection
             ViewThatFits(in: .vertical) {
-                providerSection.fixedSize(horizontal: false, vertical: true)
-                ScrollView { providerSection }.frame(height: providerHeight)
+                providerSection().fixedSize(horizontal: false, vertical: true)
+                // Keep plugin icon controls directly accessible before falling back to a scroll area.
+                if !showProxies {
+                    providerSection(collapsedPadding: 0.5).fixedSize(horizontal: false, vertical: true)
+                }
+                ScrollView { providerSection() }.frame(height: providerHeight)
             }
             .frame(maxHeight: providerHeight)
             PeriodColorSettings(providers: model.providers, icons: icons, colors: periodColors,
@@ -500,7 +504,7 @@ struct DaemonSettingsView: View {
         }
     }
 
-    private var providerSection: some View {
+    private func providerSection(collapsedPadding: CGFloat = 3) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
                 sectionTitle(L10n.tr("渠道设置"))
@@ -519,7 +523,7 @@ struct DaemonSettingsView: View {
                 Text(iconError).font(.system(size: 11)).foregroundStyle(.orange)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            VStack(spacing: showProxies ? 6 : 2) {
+            VStack(spacing: 0) {
                 HStack(spacing: 4) {
                     Text(L10n.tr("渠道"))
                         .font(.system(size: 10))
@@ -538,11 +542,16 @@ struct DaemonSettingsView: View {
                         .foregroundStyle(.secondary)
                         .frame(width: 76)
                 }
+                .padding(.bottom, 4)
                 ForEach(model.providers) { provider in
-                    VStack(spacing: 3) {
+                    Divider().opacity(0.55)
+                    VStack(alignment: .leading, spacing: 3) {
                         providerRow(provider)
-                        if showProxies { proxyRow(provider) }
+                        if showProxies {
+                            proxyRow(provider).padding(.leading, 28)
+                        }
                     }
+                    .padding(.vertical, showProxies ? 4 : collapsedPadding)
                 }
             }
             .padding(.horizontal, 10)
