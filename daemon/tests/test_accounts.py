@@ -1487,17 +1487,19 @@ def test_agy_browser_request_stops_probe_and_reaps_group(agy_env, verified_agy, 
     else:
         assert all(r.status == "auth_required" for r in provider.fetch(home, 2.0))
     assert time.monotonic() - started < 1.5
-    call, = map(json.loads, agy_env["args_log"].read_text().splitlines())
-    assert "--print" not in call["args"] and "/usage" not in call["args"]
-    group = call["pid"]
-    for _ in range(50):
-        try:
-            os.killpg(group, 0)
-        except ProcessLookupError:
-            break
-        time.sleep(0.01)
-    else:
-        pytest.fail("quota probe left its process group alive")
+    calls = [json.loads(line) for line in agy_env["args_log"].read_text().splitlines()]
+    assert len(calls) == (2 if probe == "account" else 1)
+    for call in calls:
+        assert "--print" not in call["args"] and "/usage" not in call["args"]
+        group = call["pid"]
+        for _ in range(50):
+            try:
+                os.killpg(group, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.01)
+        else:
+            pytest.fail("quota probe left its process group alive")
 
 
 def _default_agy_calls(calls, default_dir):
@@ -3556,3 +3558,231 @@ def test_guarded_registration_and_account_refresh_share_cli_route(provider, requ
     _cli(capsys, "refresh-now", "--provider", provider)
     assert len(launches) == count + 3
     assert load_snapshot(home).channels == before.channels
+
+
+def _write_flaky_agy_wrapper(
+    path: Path, real_stub: Path, target_dir: Path, counter_file: Path,
+    fail_modes: list[str], *, secret_stderr: str = "",
+) -> Path:
+    """Wrap the multi-account agy stub to fail target_dir probes with configured auth modes."""
+    script = textwrap.dedent(
+        f"""\
+        #!{sys.executable}
+        import os, subprocess, sys
+        from pathlib import Path
+
+        args = sys.argv[1:]
+        gemini_dir = next((a.split("=", 1)[1] for a in args if a.startswith("--gemini_dir=")), "")
+        force_file = os.environ.get("AGY_CLI_FORCE_FILE_TOKEN_STORAGE")
+        if gemini_dir == {str(target_dir.resolve())!r} and force_file == "true":
+            counter_path = Path({str(counter_file)!r})
+            count = int(counter_path.read_text(encoding="utf-8")) if counter_path.exists() else 0
+            counter_path.write_text(str(count + 1), encoding="utf-8")
+            modes = {fail_modes!r}
+            if count < len(modes):
+                mode = modes[count]
+                if mode == "browser_blocked":
+                    subprocess.run(["open", "https://accounts.google.com/"], check=False)
+                    subprocess.run(["sleep", "5"], check=False)
+                    raise SystemExit(1)
+                sys.stderr.write(mode + " " + {secret_stderr!r} + "\\n")
+                raise SystemExit(1)
+        os.execv({str(real_stub)!r}, [{str(real_stub)!r}, *args])
+        """
+    )
+    path.write_text(script, encoding="utf-8")
+    path.chmod(0o755)
+    return path
+
+
+def _assert_no_sensitive_log_text(log_text: str, secrets: tuple[str, ...]) -> None:
+    for secret in secrets:
+        assert secret not in log_text, f"sensitive value leaked into daemon.log: {secret!r}"
+
+
+def test_agy_slot_transient_cli_keyword_auth_blocked_recovers_on_retry(agy_env, tmp_path, monkeypatch, capsys):
+    """Group 1: isolated slot transient cli_keyword auth_blocked retries once and logs sanitized recovery."""
+    from ai_quota_daemon.store import daemon_log_path
+
+    key_a, _ = _register_agy_ab(agy_env, capsys)
+    _cli(capsys, "refresh-now", "--provider", "antigravity")
+    real_stub = Path(os.environ["AGY_BIN"])
+    counter = tmp_path / "agy_cli_kw_count"
+    secret_stderr = (
+        f"email={agy_env['email_a']} token=secret-tok-123 "
+        f"path={agy_env['dir_a'].resolve()} RAW_STDERR_LEAK"
+    )
+    wrapper = _write_flaky_agy_wrapper(
+        tmp_path / "agy-flaky-cli", real_stub, agy_env["dir_a"], counter,
+        ["Please log in to continue"], secret_stderr=secret_stderr,
+    )
+    monkeypatch.setenv("AGY_BIN", str(wrapper))
+
+    snap = _cli(capsys, "refresh-now", "--provider", "antigravity", "--account", key_a)
+    gemini = next(c for c in snap["channels"] if c["id"] == "agy-gemini")
+    acc_a = next(a for a in gemini["accounts"] if a["account_key"] == key_a)
+    assert acc_a["status"] == "ok" and acc_a["error_code"] is None
+    assert acc_a["identity_verified"] is True and _pct(acc_a) == 60.0
+    assert int(counter.read_text(encoding="utf-8")) == 2
+
+    log_text = daemon_log_path(agy_env["home"]).read_text(encoding="utf-8")
+    assert "antigravity auth_blocked recovered on retry: mode=slot reason=cli_keyword:please_log_in" in log_text
+    _assert_no_sensitive_log_text(
+        log_text,
+        (
+            key_a, agy_env["email_a"], str(agy_env["dir_a"]), str(agy_env["dir_a"].resolve()),
+            "subject-alpha", "secret-tok-123", "RAW_STDERR_LEAK",
+        ),
+    )
+
+
+def test_agy_slot_transient_browser_blocked_recovers_on_retry(agy_env, tmp_path, monkeypatch, capsys):
+    """Group 2: isolated slot transient browser_blocked retries once and restores ok reading."""
+    from ai_quota_daemon.store import daemon_log_path
+
+    key_a, _ = _register_agy_ab(agy_env, capsys)
+    _cli(capsys, "refresh-now", "--provider", "antigravity")
+    real_stub = Path(os.environ["AGY_BIN"])
+    counter = tmp_path / "agy_browser_count"
+    wrapper = _write_flaky_agy_wrapper(
+        tmp_path / "agy-flaky-browser", real_stub, agy_env["dir_a"], counter,
+        ["browser_blocked"],
+    )
+    monkeypatch.setenv("AGY_BIN", str(wrapper))
+
+    snap = _cli(capsys, "refresh-now", "--provider", "antigravity", "--account", key_a)
+    gemini = next(c for c in snap["channels"] if c["id"] == "agy-gemini")
+    acc_a = next(a for a in gemini["accounts"] if a["account_key"] == key_a)
+    assert acc_a["status"] == "ok" and acc_a["error_code"] is None
+    assert acc_a["identity_verified"] is True and _pct(acc_a) == 60.0
+    assert int(counter.read_text(encoding="utf-8")) == 2
+
+    log_text = daemon_log_path(agy_env["home"]).read_text(encoding="utf-8")
+    assert "antigravity auth_blocked recovered on retry: mode=slot reason=browser_blocked" in log_text
+    _assert_no_sensitive_log_text(
+        log_text,
+        (key_a, agy_env["email_a"], str(agy_env["dir_a"]), str(agy_env["dir_a"].resolve()), "subject-alpha"),
+    )
+
+
+def test_agy_consecutive_auth_blocked_confirmed_and_budget_exhausted(agy_env, tmp_path, monkeypatch, capsys):
+    """Group 3: two consecutive auth_blocked failures confirm auth_required/auth_blocked (2 calls); low budget skips retry."""
+    import ai_quota_daemon.providers.antigravity as agy_mod
+    from ai_quota_daemon.store import daemon_log_path
+
+    key_a, _ = _register_agy_ab(agy_env, capsys)
+    _cli(capsys, "refresh-now", "--provider", "antigravity")
+    real_stub = Path(os.environ["AGY_BIN"])
+    counter = tmp_path / "agy_confirm_count"
+    secret_stderr = (
+        f"email={agy_env['email_a']} token=secret-tok-999 "
+        f"path={agy_env['dir_a'].resolve()} RAW_STDERR_CONFIRM"
+    )
+    wrapper = _write_flaky_agy_wrapper(
+        tmp_path / "agy-always-auth", real_stub, agy_env["dir_a"], counter,
+        ["Error: sign in required", "browser_blocked", "not logged in"],
+        secret_stderr=secret_stderr,
+    )
+    monkeypatch.setenv("AGY_BIN", str(wrapper))
+
+    snap = _cli(capsys, "refresh-now", "--provider", "antigravity", "--account", key_a)
+    gemini = next(c for c in snap["channels"] if c["id"] == "agy-gemini")
+    acc_a = next(a for a in gemini["accounts"] if a["account_key"] == key_a)
+    assert (acc_a["status"], acc_a["error_code"], acc_a["identity_verified"]) == ("auth_required", "auth_blocked", False)
+    assert acc_a["gauges"] == []
+    assert int(counter.read_text(encoding="utf-8")) == 2
+
+    log_text = daemon_log_path(agy_env["home"]).read_text(encoding="utf-8")
+    assert "antigravity auth_blocked confirmed: mode=slot first=cli_keyword:sign_in second=browser_blocked" in log_text
+    _assert_no_sensitive_log_text(
+        log_text,
+        (
+            key_a, agy_env["email_a"], str(agy_env["dir_a"]), str(agy_env["dir_a"].resolve()),
+            "subject-alpha", "secret-tok-999", "RAW_STDERR_CONFIRM",
+        ),
+    )
+
+    # Budget <= 1.0s skips sleep and retry and records budget_exhausted; default mode retries with capped delay.
+    assert agy_mod.AUTH_RETRY_DELAY_SEC == 1.5
+    budget_log = tmp_path / "budget_home"
+    budget_log.mkdir()
+    sleeps: list[float] = []
+    calls: list[float] = []
+
+    def fake_run(agy_bin, gemini_dir, timeout, *, proxy_route=None, default_gemini_dir=None):
+        calls.append(timeout)
+        return {"error_code": "auth_blocked", "auth_reason": "cli_keyword:not_logged_in"}
+
+    monkeypatch.setattr(agy_mod, "_run_isolated_agy", fake_run)
+    res_low = agy_mod._probe_gemini_dir(
+        real_stub, agy_env["dir_a"], 0.9, retry_transient_auth=True,
+        log_home=budget_log, sleep_fn=sleeps.append,
+    )
+    assert res_low == {"consistent_identity": False, "error_code": "auth_blocked"}
+    assert len(calls) == 1 and sleeps == []
+    assert (
+        "antigravity auth_blocked confirmed: mode=slot first=cli_keyword:not_logged_in second=budget_exhausted"
+        in daemon_log_path(budget_log).read_text(encoding="utf-8")
+    )
+
+    calls.clear()
+    sleeps.clear()
+    default_log = tmp_path / "default_home"
+    default_log.mkdir()
+    res_def = agy_mod._probe_gemini_dir(
+        real_stub, agy_env["dir_a"], 2.0, default_login=True, retry_transient_auth=True,
+        log_home=default_log, sleep_fn=sleeps.append,
+    )
+    assert res_def == {"consistent_identity": False, "error_code": "auth_blocked"}
+    assert len(calls) == 2 and len(sleeps) == 1 and 0.0 < sleeps[0] <= 0.5
+    assert (
+        "antigravity auth_blocked confirmed: mode=default first=cli_keyword:not_logged_in "
+        "second=cli_keyword:not_logged_in"
+        in daemon_log_path(default_log).read_text(encoding="utf-8")
+    )
+
+
+def test_agy_no_token_prepare_add_and_canary_never_retry(agy_env, tmp_path, monkeypatch):
+    """Group 4: missing token file, prepare_add, and check_isolation_canary never trigger auth retry."""
+    import ai_quota_daemon.providers.antigravity as agy_mod
+    from ai_quota_daemon.store import daemon_log_path
+
+    adapter = AntigravityProvider().account_adapter
+    home = agy_env["home"]
+    log_file = daemon_log_path(home)
+    real_stub = Path(os.environ["AGY_BIN"])
+
+    # 4a: missing token file returns auth_blocked immediately without invoking agy or sleeping.
+    agy_env["token_a"].unlink()
+    invoked = []
+    sleeps = []
+    orig_run = agy_mod._run_isolated_agy
+    monkeypatch.setattr(agy_mod, "_run_isolated_agy", lambda *a, **kw: invoked.append(a) or orig_run(*a, **kw))
+    assert adapter.fetch_account(
+        {"locator": {"kind": "gemini_dir", "path": str(agy_env["dir_a"])}}, home, 10.0,
+    ) == {"consistent_identity": False, "error_code": "auth_blocked"}
+    assert agy_mod._probe_gemini_dir(
+        real_stub, agy_env["dir_a"], 10.0, retry_transient_auth=True, log_home=home, sleep_fn=sleeps.append,
+    ) == {"consistent_identity": False, "error_code": "auth_blocked"}
+    assert invoked == [] and sleeps == [] and not log_file.exists()
+
+    # 4b: check_isolation_canary makes exactly one call with no retry log.
+    agy_env["args_log"].unlink(missing_ok=True)
+    assert adapter.check_isolation_canary(5.0, home=home) == (True, None)
+    assert len(invoked) == 1
+    assert not log_file.exists()
+
+    # 4c: prepare_add on a token-bearing slot that returns auth_blocked never retries target or canary.
+    _write_agy_token(agy_env["dir_b"], agy_env["email_b"], "subject-beta")
+    counter = tmp_path / "agy_add_count"
+    wrapper = _write_flaky_agy_wrapper(
+        tmp_path / "agy-add-auth", real_stub, agy_env["dir_b"], counter,
+        ["not logged in", "not logged in"],
+    )
+    monkeypatch.setenv("AGY_BIN", str(wrapper))
+    invoked.clear()
+    added, err, retryable, _ = adapter.prepare_add(home, {"gemini_dir": str(agy_env["dir_b"])}, [], 10.0)
+    assert added == [] and err == "auth_blocked" and retryable is True
+    assert int(counter.read_text(encoding="utf-8")) == 1
+    assert len(invoked) == 2  # 1 canary + 1 target, zero retries
+    assert not log_file.exists()

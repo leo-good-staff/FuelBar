@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import base64
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor, wait
 from contextlib import contextmanager, nullcontext
 from functools import cache
@@ -31,6 +31,9 @@ from ..base import WEEK, FIVE_HOURS, Channel, ChannelResult, ProviderPlugin
 from ..credentials import atomic_write_bytes, find_executable, read_json_dict, read_regular_file, sanitize_error_text
 from ..proxy_guard import ProxyBlockedError, ProxyRoute, cli_env, route_kwargs
 from ..schema import GaugeWindow, clamp_pct, to_utc_iso, utc_iso
+from ..store import append_daemon_log
+
+AUTH_RETRY_DELAY_SEC = 1.5
 
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 _AUTH_KEYWORDS = (
@@ -435,10 +438,15 @@ def _run_isolated_agy(
             except OSError:
                 pass
             if result is None:
-                return {"error_code": "auth_blocked", "log_text": log_text}
+                return {"error_code": "auth_blocked", "auth_reason": "browser_blocked", "log_text": log_text}
             if rc != 0:
-                if any(keyword in combined for keyword in _AUTH_KEYWORDS):
-                    return {"error_code": "auth_blocked", "log_text": log_text}
+                auth_kw = next((keyword for keyword in _AUTH_KEYWORDS if keyword in combined), None)
+                if auth_kw is not None:
+                    return {
+                        "error_code": "auth_blocked",
+                        "auth_reason": f"cli_keyword:{auth_kw.replace(' ', '_')}",
+                        "log_text": log_text,
+                    }
                 return {"error_code": "network", "log_text": log_text}
             # Verify the same token the CLI saw before the default runtime is removed.
             identity = _canonical_agy_identity(token_file, log_text)
@@ -460,14 +468,65 @@ def _run_isolated_agy(
             pass
 
 
-def _probe_gemini_dir(agy_bin: Path, gemini_dir: Path, timeout: float, *, default_login: bool = False,
-                      proxy_route: ProxyRoute | None = None) -> dict[str, Any]:
+def _probe_gemini_dir(
+    agy_bin: Path,
+    gemini_dir: Path,
+    timeout: float,
+    *,
+    default_login: bool = False,
+    proxy_route: ProxyRoute | None = None,
+    retry_transient_auth: bool = False,
+    log_home: Path | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> dict[str, Any]:
     if not default_login and _find_token_file(gemini_dir) is None:
         return {"consistent_identity": False, "error_code": "auth_blocked"}
+    deadline = time.monotonic() + timeout
+    gdir_arg = None if default_login else gemini_dir
+    default_dir_arg = gemini_dir if default_login else None
     result = _run_isolated_agy(
-        agy_bin, None if default_login else gemini_dir, timeout, proxy_route=proxy_route,
-        default_gemini_dir=gemini_dir if default_login else None,
+        agy_bin, gdir_arg, timeout, proxy_route=proxy_route,
+        default_gemini_dir=default_dir_arg,
     )
+    if (
+        result.get("error_code") == "auth_blocked"
+        and retry_transient_auth
+        and (default_login or _find_token_file(gemini_dir) is not None)
+    ):
+        mode = "default" if default_login else "slot"
+        first_reason = result.get("auth_reason") or "auth_blocked"
+        remaining = deadline - time.monotonic()
+        if remaining > 1.0:
+            sleep_fn(min(AUTH_RETRY_DELAY_SEC, remaining * 0.25))
+            retry_timeout = deadline - time.monotonic()
+            if retry_timeout > 0:
+                result = _run_isolated_agy(
+                    agy_bin, gdir_arg, retry_timeout, proxy_route=proxy_route,
+                    default_gemini_dir=default_dir_arg,
+                )
+                if log_home is not None:
+                    if result.get("error_code") is None:
+                        append_daemon_log(
+                            f"antigravity auth_blocked recovered on retry: mode={mode} reason={first_reason}",
+                            log_home,
+                        )
+                    else:
+                        second_reason_or_err = result.get("auth_reason") or result.get("error_code")
+                        append_daemon_log(
+                            f"antigravity auth_blocked confirmed: mode={mode} first={first_reason} "
+                            f"second={second_reason_or_err}",
+                            log_home,
+                        )
+            elif log_home is not None:
+                append_daemon_log(
+                    f"antigravity auth_blocked confirmed: mode={mode} first={first_reason} second=budget_exhausted",
+                    log_home,
+                )
+        elif log_home is not None:
+            append_daemon_log(
+                f"antigravity auth_blocked confirmed: mode={mode} first={first_reason} second=budget_exhausted",
+                log_home,
+            )
     if result.get("error_code"):
         return {"consistent_identity": False, "error_code": result["error_code"]}
     canonical_id, canonical_org, conflict = result["identity"]
@@ -558,7 +617,10 @@ class AntigravityAccountAdapter:
             return {"consistent_identity": False, "error_code": "source_missing"}
         # Preserve the original path so staging can reject a symlinked default root.
         source_dir = home / ".gemini" if default_login else target_dir
-        return _probe_gemini_dir(agy_bin, source_dir, timeout, default_login=default_login, proxy_route=proxy_route)
+        return _probe_gemini_dir(
+            agy_bin, source_dir, timeout, default_login=default_login,
+            proxy_route=proxy_route, retry_transient_auth=True, log_home=home,
+        )
 
     def prepare_add(
         self, home: Path, spec: dict[str, Any], members: list[dict[str, Any]], timeout: float,

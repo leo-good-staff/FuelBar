@@ -246,6 +246,7 @@ Codex 和 Antigravity 使用逐账号隔离探针，各自保存读数。无需�
 </p>
 
 - **动态超时与非阻塞快照**：内置默认预算更新为 **Codex `30s` / 重试 `1` 次**、**Antigravity `75s` / 重试 `1` 次**、**百炼 `30s` / 重试 `0` 次**（已移除此前 `15s` 的百炼回退截断），其余内置服务商保持 `15s` / 重试 `0` 次。`AIQuotaHUD.app` 手动刷新超时按当前生效配置动态计算：`clamp(max(timeout × (retries + 1)) + 30s, 90s, 360s)`。可选 `ao-bridge` 的 `GET /v1/snapshot` 通过自写文件构建后时间戳追踪与幂等缓存写入消除重复重建卡顿，同时外部修改 `account-links.json` 仍立即触发重算。
+- **Antigravity 瞬态重登防抖与模型池保存错误区分**：已登记的 Antigravity 账号（默认登录或带现有令牌文件的隔离槽位）首次命中瞬态 `auth_blocked` 时，会在剩余超时预算内短暂等待并原地复试 1 次，连续两次失败才标「需重登」，并在 `daemon.log` 仅记脱敏原因码（`browser_blocked` 或 `cli_keyword:<关键词>`）。HUD 与 TUI 的模型池编辑提交将 `POST /v1/pools/update` 超时放宽至 `25s`，保存前校验保持 fail-closed，同时将预览刷新超时、快照暂不可用/过期、写后刷新超时与请求超时同真正的配置来源不一致区分提示。
 - **账号关联路由与 `codebuddy-cli` 动态模型目录**：可选 `plugins/ao-bridge` 支持双边校验的账号关联管理（`ao-pool.py accounts link/unlink`），允许未配对默认账号透传匿名单号真实读数（不伪称已配对）；HUD 在单号自动路由场景隐藏原始 `aoa_*` 哈希标签（保留别名、组织、严格绑定与多号区分）；`GET /v1/pools` 在后台异步拉取动态模型目录，其中 `codebuddy-cli` 从本机 CLI 自动发现（超时 `8s`，成功缓存 TTL `300s`）。
 
 ---
