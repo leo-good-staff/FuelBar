@@ -106,7 +106,9 @@ The HUD and terminal pick it up without a restart.
 **Where to look**
 
 - Expand the HUD to see countdowns such as `2d14h` or `42m` under each gauge with a known reset time. In `ai-quota-tui`, look to the right of the remaining percentage. An unused five-hour window shows `Ready`.
-- Look for `⚡` in the card header for an official reset notice or a redemption deadline. A `banked` reset card only shows a countdown and never triggers a surge.
+- Look for a `⚡` countdown in the card header when a reset is announced. A `banked` reset card only shows the redemption deadline and never triggers a surge.
+
+Reset Radar reads official reset announcements from `reset-tracker.com/api/v1/status.json`, `reset-tracker.com/feed.xml` and `theresetwars.com/api/resets.json`.
 
 The plugin writes `~/.config/ai-quota-hud/reset-radar.json` by default with owner-only permissions (`0600`). If updates stop for 15 minutes, the usual reset times and routing return automatically.
 Run `./plugins/reset-radar/install.sh --uninstall` to stop the plugin, remove its files and restore the usual display and routing without restarting.
@@ -114,7 +116,10 @@ Run `./plugins/reset-radar/install.sh --uninstall` to stop the plugin, remove it
 **How the 24h surge works**
 
 With pacing enabled in the optional [Agent Orchestrator (AO) bridge](plugins/ao-bridge/README.md), AO routes new tasks to eligible accounts first when a weekly or monthly reset is at most 24 hours away.
-An official notice can also trigger a surge if it gives an exact time and time zone for a reset in the next 24 hours. Daily and five-hour resets alone never trigger a surge.
+Daily and five-hour resets alone never trigger a surge.
+
+For a reset notice, the countdown uses the scheduled time (`scheduledAt`) or, if unavailable, the end of the estimated window (`estimatedWindowEnd`). In the final 24 hours before either reset time, the HUD shows a `⚡` countdown and AO can boost eligible accounts.
+When a full reset occurs at or after the notice was published (`latestResetAt >= publishedAt`), Reset Radar automatically clears that notice to prevent a surge from using fresh quota.
 
 - Overall quota, the applicable weekly or monthly quota and any calculated weekly budget must each have `>5%` left. If there’s a `5h` window, it must have at least `20%` left.
 - AO selects an available flagship model authorized for the same account and uses its highest supported reasoning effort. If no flagship qualifies, AO uses the current model at its highest supported effort.
@@ -226,6 +231,7 @@ Codex and Antigravity use isolated per-account probes. Each registered account h
 
 The optional [Agent Orchestrator (AO) bridge](plugins/ao-bridge/README.md) exposes **Worker / Researcher / Planner / Reviewer**. Researcher has a separate pool for top-tier reasoning models. In the terminal dashboard, `/` cycles pools, `m` opens the editor and `[` / `]` change roles.
 
+- **Reading a candidate card.** The first line shows the model, reasoning effort, `fast` flag when enabled, and live score. The second line shows the provider’s color icon, the full readable account prefix and remaining quota. For a single account, the provider name can take the place of the prefix.
 - **Parallel accounts.** With two or more eligible accounts, an automatic row can yield several candidates for one model. D'Hondt rotation accounts for recent assignments and active jobs, first choosing a provider/account bucket, then a model. The two GPT Pro rows below have separate scores.
 - **Monthly-only plans.** With pacing and provider protection on, a plan without a native weekly window uses a rolling weekly allowance of 25% of its monthly quota. When that allowance runs out, `exhausted` excludes the candidate even from low-quota fallback. In the example, WorkBuddy still has 67% of its monthly credit, but its weekly allowance has run out.
 
@@ -334,7 +340,7 @@ Polling lanes and intervals (`polling_lanes`), provider assignments (`provider_l
 
 Each provider has its own switch and port. The guard is off by default, so polling follows your system network settings. When enabled, the daemon uses an HTTP `CONNECT` tunnel through `127.0.0.1:<port>` and sets the same local proxy for command-line tools. **If the port is unreachable, polling fails closed. The daemon skips providers on that port, keeps their last readings and never falls back to a direct connection.** Providers on other ports keep refreshing.
 
-- **Menu bar** — Right-click the icon and open **Polling Settings → Providers**. Enter a port or read the current local HTTP or HTTPS proxy port from macOS. Reading the port only fills in a draft. Turn on the provider’s switch and click **Save Settings**.
+- **Menu bar** — Right-click the icon, open **Polling Settings → Providers** and click **Local Proxy**. Dividers separate the providers. Each has its own switch and `127.0.0.1 : <port>` field. Enter a port or click **Read System Proxy** to copy the local HTTP or HTTPS port from macOS into the draft. Reading the port leaves the switches unchanged. Turn on the switch for your provider and click **Save Settings**. The switch stays blue when the HUD loses focus.
 - **Terminal** — Press `s` in `ai-quota-tui` and select the provider’s local proxy row. Type a port or press `p` to read the system proxy port. Press `Enter` to save it, then `Space` or `l` to enable the guard. Moving away or exiting discards an unconfirmed port.
 - **Config file** — Merge the following `proxy` entry into `~/.config/ai-quota-hud/daemon-config.json`, keeping other settings intact. Use an integer from `1` to `65535`. An omitted port defaults to `7890`. Changes take effect on the next poll.
 

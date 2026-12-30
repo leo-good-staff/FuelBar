@@ -67,7 +67,7 @@ struct ReadmeShots {
             let model = DaemonSettingsModel(snapshotURL: nil)
             try await shots.save("settings", DaemonSettingsView(model: model, icons: icons,
                 onBack: {}, onLayoutChange: {}).padding(14).frame(width: 420))
-            try await shots.save("routing", AORoutingPacingView(loader: loader, state: state))
+            try await shots.save("routing", AORoutingPacingView(loader: loader, state: state).environment(\.channelIcons, icons))
             if lang == "zh-Hans" {
                 try await shots.compare()
             }

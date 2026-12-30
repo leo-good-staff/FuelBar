@@ -255,6 +255,59 @@ final class DaemonSettingsModel: ObservableObject {
     }
 }
 
+struct HUDSwitch: View {
+    let title: String
+    @Binding var isOn: Bool
+
+    var body: some View {
+        Toggle(title, isOn: $isOn)
+            .toggleStyle(HUDSwitchToggleStyle())
+            // macOS otherwise replaces the style's localized value with a numeric checkbox state.
+            .accessibilityRepresentation {
+                HUDSwitchToggleStyle.button(isOn: $isOn) { Text(title) }
+            }
+    }
+}
+
+// Native switches lose their tint when the HUD isn't the key window.
+struct HUDSwitchToggleStyle: ToggleStyle {
+    @Environment(\.isEnabled) private var isEnabled
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    private static let active = PeriodColorStore.adaptive(light: 0x007AFF, dark: 0x0A84FF)
+
+    fileprivate static func button(isOn: Binding<Bool>, @ViewBuilder label: () -> some View) -> some View {
+        Button(action: { isOn.wrappedValue.toggle() }, label: label)
+            .buttonStyle(.plain)
+            .accessibilityValue(isOn.wrappedValue ? L10n.tr("已开启") : L10n.tr("已关闭"))
+    }
+
+    func makeBody(configuration: Configuration) -> some View {
+        Self.button(isOn: configuration.$isOn) {
+            HStack(spacing: 6) {
+                configuration.label
+                ZStack(alignment: configuration.isOn ? .trailing : .leading) {
+                    if configuration.isOn {
+                        Capsule().fill(Self.active)
+                    } else {
+                        Capsule().fill(Color(nsColor: .windowBackgroundColor))
+                            .overlay(Capsule().fill(Color.primary.opacity(0.16)))
+                            .overlay(Capsule().strokeBorder(Color.primary.opacity(0.10), lineWidth: 0.5))
+                    }
+                    Circle().fill(.white)
+                        .overlay(Circle().strokeBorder(Color.black.opacity(0.12), lineWidth: 0.5))
+                        .frame(width: 12, height: 12)
+                        .shadow(color: .black.opacity(0.16), radius: 1, y: 0.5)
+                        .padding(2)
+                }
+                .frame(width: 28, height: 16)
+            }
+            .contentShape(Rectangle())
+        }
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.14), value: configuration.isOn)
+        .opacity(isEnabled ? 1 : 0.45)
+    }
+}
+
 private enum SettingsLaneColors {
     static let fastText = PeriodColorStore.adaptive(light: 0x0F766E, dark: 0x2DD4BF)
     static let slowText = PeriodColorStore.adaptive(light: 0xB45309, dark: 0xFBBF24)
@@ -565,11 +618,10 @@ struct DaemonSettingsView: View {
         let port = Binding(get: { model.proxyPorts[id] ?? "7890" },
                            set: { model.setProxyPort(id, to: $0) })
         return HStack(spacing: 6) {
-            Toggle(L10n.tr("本地代理"), isOn: Binding(
+            HUDSwitch(title: L10n.tr("本地代理"), isOn: Binding(
                 get: { model.proxyEnabled[id] ?? false },
                 set: { model.setProxyEnabled(id, to: $0) }
             ))
-            .toggleStyle(.switch)
             Spacer()
             Text("127.0.0.1 :").foregroundStyle(.secondary)
             TextField("7890", text: port)

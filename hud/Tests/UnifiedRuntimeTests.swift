@@ -361,7 +361,99 @@ private struct EditorButtonStyle: PrimitiveButtonStyle {
     }
 }
 
+@Observable private final class PoolSwitchFixture {
+    var draft: AOPoolDraft
+
+    init(_ pools: AOPoolsPayload) {
+        draft = AOPoolDraft(row: nil, pools: pools)
+        draft.selectModel("three", in: pools)
+        draft.enabled = false
+    }
+}
+
 extension UnifiedRuntimeTests {
+    @MainActor static func testPoolSwitches(_ loader: DataLoader, _ pools: AOPoolsPayload,
+                                           _ check: (Bool, String) -> Void) async throws {
+        let catalog = LocaleCatalog()
+        defer { L10n.install(catalog.snapshot(for: "zh-Hans")) }
+        var failures: [String] = []
+        for mode in [NSAppearance.Name.aqua, .darkAqua] {
+            let english = mode == .darkAqua
+            L10n.install(catalog.snapshot(for: english ? "en" : "zh-Hans"))
+            @Bindable var fixture = PoolSwitchFixture(pools)
+            let form = AOPoolEntryForm(loader: loader, pools: pools, draft: $fixture.draft,
+                                       error: nil, save: { _ in }, cancel: {})
+                .controlSize(.small).font(.system(size: 11)).frame(width: 328)
+                .background(Color(nsColor: .windowBackgroundColor))
+                .environment(\.accessibilityEnabled, true)
+            let host = NSHostingView(rootView: form.disabled(false))
+            let panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
+                                backing: .buffered, defer: false)
+            panel.appearance = NSAppearance(named: mode)
+            panel.contentView = host
+            defer { panel.contentView = nil }
+            panel.setContentSize(host.fittingSize)
+            try await Task.sleep(for: .milliseconds(100))
+            host.layoutSubtreeIfNeeded()
+            func control(_ label: String) -> AnyObject? {
+                let nodes = (host.accessibilityChildren() ?? []).map { $0 as AnyObject }
+                // AppKit can expose the label as separate static text next to the switch.
+                let text = nodes.first {
+                    $0.accessibilityRole?() == .staticText && $0.accessibilityValue?() as String? == label
+                }?.accessibilityFrame?()
+                return nodes.first {
+                    guard $0.accessibilityValue?() != nil,
+                          $0.accessibilityRole?() == .button || $0.accessibilityRole?() == .checkBox else { return false }
+                    if $0.accessibilityLabel?() == label { return true }
+                    guard let text, let frame = $0.accessibilityFrame?() else { return false }
+                    return abs(frame.midY - text.midY) <= 2 && frame.minX >= text.maxX
+                }
+            }
+            let labels = ["Fast", english ? "On" : "启用"]
+            for label in labels {
+                for on in [false, true] {
+                    if on {
+                        if control(label)?.accessibilityPerformPress?() != true {
+                            failures.append("press \(label) \(mode) returned no success")
+                        }
+                        try await Task.sleep(for: .milliseconds(250))
+                        host.layoutSubtreeIfNeeded()
+                    }
+                    let binding = label == "Fast" ? fixture.draft.fast : fixture.draft.enabled
+                    check(!panel.isKeyWindow && binding == on, "non-key \(label) binding \(mode) \(on)")
+                    guard let node = control(label), let frame = node.accessibilityFrame?() else {
+                        check(false, "missing \(label) switch")
+                        return
+                    }
+                    let image = host.bitmapImageRepForCachingDisplay(in: host.bounds)!
+                    host.cacheDisplay(in: host.bounds, to: image)
+                    let rect = host.convert(panel.convertFromScreen(frame), from: nil)
+                    let scale = CGFloat(image.pixelsWide) / host.bounds.width
+                    let trackWidth = node.accessibilityLabel?() == label ? 28 : rect.width
+                    let color = image.colorAt(x: Int((rect.maxX - (on ? trackWidth - 8 : 8)) * scale),
+                                              y: Int(rect.midY * scale))!.usingColorSpace(.sRGB)!
+                    let value: Any? = node.accessibilityValue?()
+                    let expected = english ? (on ? "On" : "Off") : (on ? "已开启" : "已关闭")
+                    let tinted = color.blueComponent > color.redComponent + 0.25 && color.saturationComponent > 0.55
+                    if !(on ? tinted : color.saturationComponent < 0.10) ||
+                        node.accessibilityLabel?() != label || value as? String != expected {
+                        failures.append("\(label) \(mode) on=\(on) sRGB=\(color) AX=\(String(describing: value))")
+                    }
+                }
+            }
+            host.rootView = form.disabled(true)
+            try await Task.sleep(for: .milliseconds(100))
+            host.layoutSubtreeIfNeeded()
+            for label in labels {
+                check(control(label)?.isAccessibilityEnabled?() == false, "disabled \(label)")
+                _ = control(label)?.accessibilityPerformPress?()
+            }
+            try await Task.sleep(for: .milliseconds(250))
+            check(fixture.draft.fast && fixture.draft.enabled, "disabled form ignores presses")
+        }
+        check(failures.isEmpty, failures.joined(separator: "\n"))
+    }
+
     // Constant drafts miss the binding updates during teardown of a mounted editor.
     @MainActor static func testPoolEditorClosing(_ check: (Bool, String) -> Void) async throws {
         let pools = try JSONDecoder().decode(AOPoolsPayload.self, from: Data(PoolProtocol.payload.utf8))
@@ -425,6 +517,7 @@ extension UnifiedRuntimeTests {
         check(pools.capability("alpha", "model_one")?.effortHint == "由模型决定", "no effort")
         check(pools.capability("alpha", "two")?.allowedEfforts == ["disabled","enabled"], "binary options")
         check(pools.capability("alpha", "three")?.supportsFast == true, "level fast")
+        try await testPoolSwitches(loader, pools, check)
         check(pools.capability("alpha", "custom") == nil, "unknown model requires discovery")
         var picker = AOPoolDraft(row: nil, pools: pools)
         check(!picker.isCustomModel && picker.model == "model_one" &&

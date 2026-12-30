@@ -3,6 +3,8 @@
   "code": "en",
   "messages": {
     "本地代理": "Local Proxy",
+    "已开启": "On",
+    "已关闭": "Off",
     "采集配置须为不超过 256 KiB 的普通文件": "Polling settings must be a regular file no larger than 256 KiB.",
     "读取系统代理": "Read System Proxy",
     "未找到可用的本地系统代理": "No local system proxy found.",

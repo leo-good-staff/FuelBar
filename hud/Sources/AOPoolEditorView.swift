@@ -209,14 +209,14 @@ struct AOPoolEntryForm: View {
                 Button("+") { draft.weight = min(10, draft.weight + 0.5) }.disabled(draft.weight >= 10)
                 Spacer()
                 if capability?.supportsFast == true {
-                    Toggle("Fast", isOn: $draft.fast).toggleStyle(.switch)
+                    HUDSwitch(title: "Fast", isOn: $draft.fast)
                 }
             }
             if let error {
                 Text(error).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
             }
             HStack {
-                Toggle(L10n.tr("启用"), isOn: $draft.enabled).toggleStyle(.switch).fixedSize()
+                HUDSwitch(title: L10n.tr("启用"), isOn: $draft.enabled).fixedSize()
                 if draft.index != nil {
                     Button(confirming ? L10n.tr("确认删除") : L10n.tr("删除"), role: .destructive) {
                         if confirming { save(true) } else { confirming = true }

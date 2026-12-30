@@ -17,6 +17,7 @@ struct DaemonConfigTests {
         let plugin = DaemonProviderMeta(id: "fixture", displayName: "样例", channelIDs: channels.map(\.id),
                                         defaultLane: "fast", defaultTimeout: 10, defaultRetries: 0,
                                         detected: true, channels: channels)
+        var switchFailures: [String] = []
         for mode in [NSAppearance.Name.aqua, .darkAqua] {
             let model = DaemonSettingsModel(store: store, snapshotURL: nil)
             let view = DaemonSettingsView(model: model, onBack: {}, onLayoutChange: {})
@@ -110,6 +111,61 @@ struct DaemonConfigTests {
             layout()
             let ports = fields(host)
             check(ports.count == 7, "one editable proxy field per provider")
+            // The disclosure button has the same label, but no value or adjacent port.
+            guard let index = ports.firstIndex(where: { $0.visibleRect.contains($0.bounds) }) else {
+                check(false, "no visible proxy row")
+                return
+            }
+            let port = ports[index], id = model.providers[index].id
+            func proxySwitch() -> AnyObject? {
+                let row = panel.convertToScreen(port.convert(port.bounds, to: nil))
+                for x in stride(from: panel.frame.minX + left + 28, to: row.minX, by: 8) {
+                    let point = NSPoint(x: x, y: row.midY)
+                    guard let node = host.accessibilityHitTest(point) as AnyObject?,
+                          let frame = node.accessibilityFrame?(),
+                          abs(frame.midY - row.midY) <= 2, frame.maxX < row.minX else { continue }
+                    let value: Any? = node.accessibilityValue?()
+                    let role = node.accessibilityRole?()
+                    if value != nil && (role == .button || role == .checkBox) { return node }
+                }
+                return nil
+            }
+            for on in [false, true] {
+                if on {
+                    if proxySwitch()?.accessibilityPerformPress?() != true {
+                        switchFailures.append("press proxy switch \(mode) returned no success")
+                    }
+                    RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+                    host.layoutSubtreeIfNeeded()
+                }
+                check(!panel.isKeyWindow && model.proxyEnabled[id] == on, "non-key proxy binding \(mode) \(on)")
+                guard let node = proxySwitch(), let frame = node.accessibilityFrame?() else {
+                    check(false, "missing proxy switch next to \(id) port")
+                    return
+                }
+                let image = host.bitmapImageRepForCachingDisplay(in: host.bounds)!
+                host.cacheDisplay(in: host.bounds, to: image)
+                let rect = host.convert(panel.convertFromScreen(frame), from: nil)
+                let scale = CGFloat(image.pixelsWide) / host.bounds.width
+                // Sample the exposed track, opposite the thumb, in the flipped hosting view.
+                let trackWidth = node.accessibilityLabel?() == "本地代理" ? 28 : rect.width
+                let color = image.colorAt(x: Int((rect.maxX - (on ? trackWidth - 8 : 8)) * scale),
+                                          y: Int(rect.midY * scale))!.usingColorSpace(.sRGB)!
+                let value: Any? = node.accessibilityValue?()
+                let tinted = color.blueComponent > color.redComponent + 0.25 && color.saturationComponent > 0.55
+                if !(on ? tinted : color.saturationComponent < 0.10) || node.accessibilityLabel?() != "本地代理" ||
+                    value as? String != (on ? "已开启" : "已关闭") {
+                    switchFailures.append("proxy \(mode) on=\(on) sRGB=\(color) AX=\(String(describing: value))")
+                }
+            }
+            model.loadError = "fixture"
+            layout()
+            check(proxySwitch()?.isAccessibilityEnabled?() == false, "proxy disabled on load error")
+            _ = proxySwitch()?.accessibilityPerformPress?()
+            layout()
+            check(model.proxyEnabled[id] == true, "disabled proxy ignores presses")
+            model.loadError = nil
+            layout()
             var separated = Set<Int>()
             for end in [false, true] {
                 if end, let last = ports.last {
@@ -131,6 +187,7 @@ struct DaemonConfigTests {
             check(separated.count == 7, "header and channel boundaries through scroll: \(separated)")
             check(measured.count == 7, "proxy alignment measured for all providers through scroll")
         }
+        check(switchFailures.isEmpty, switchFailures.joined(separator: "\n"))
     }
 
     static func main() {
