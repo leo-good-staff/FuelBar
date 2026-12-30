@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 import fcntl
 from email.utils import parsedate_to_datetime
 import hashlib
+from html.parser import HTMLParser
 import http.client
 import json
 import math
@@ -25,12 +26,14 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 
-def decode_and_guard_rss_xml(raw: bytes) -> str:
+def _decode_utf8(raw: bytes) -> str:
     if not isinstance(raw, bytes):
-        raise TypeError("RSS input must be bytes")
+        raise TypeError("input must be bytes")
     if b"\x00" in raw or raw.startswith((b"\xff\xfe", b"\xfe\xff", b"\x00\x00\xfe\xff")):
-        raise ValueError("ambiguous RSS byte encoding")
-    xml_text = raw.removeprefix(b"\xef\xbb\xbf").decode("utf-8", errors="strict")
+        raise ValueError("ambiguous byte encoding")
+    return raw.removeprefix(b"\xef\xbb\xbf").decode("utf-8", errors="strict")
+def decode_and_guard_rss_xml(raw: bytes) -> str:
+    xml_text = _decode_utf8(raw)
     declaration = re.match(r"\s*<\?xml\b[^>]*\?>", xml_text, re.IGNORECASE)
     if declaration:
         encoding = re.search(r"\bencoding\s*=\s*(['\"])(.*?)\1", declaration.group(0), re.IGNORECASE)
@@ -48,7 +51,6 @@ _LAB_PROVIDERS = {
 }
 _LABS = "(?:" + "|".join(map(re.escape, _LAB_PROVIDERS)) + ")"
 _ALLOWED_PROVIDERS = frozenset().union(*_LAB_PROVIDERS.values())
-
 def _providers_for_lab(lab) -> list[str]:
     return list(_LAB_PROVIDERS.get(lab.strip().lower(), ())) if isinstance(lab, str) else []
 
@@ -60,7 +62,6 @@ _ENGLISH_TIME = re.compile(
     r"(\d{1,2}):(\d{2}(?::\d{2})?)(?:\s*(AM|PM))?\s*"
     r"(?:UTC(?:([+-]\d{1,2})(?::?([0-5]\d))?)?|Z|([+-]\d{2}:[0-5]\d))(?![\w:+-])", re.I | re.ASCII,
 )
-
 def _explicit_time(text: str, guid_date: str = "") -> str | None:
     if match := _ISO_TIME.search(text):
         value = match[0]
@@ -79,19 +80,17 @@ def _explicit_time(text: str, guid_date: str = "") -> str | None:
         return None
     ts = _parse_timestamp(value, explicit_zone=True)
     return _utc_iso(ts) if ts is not None else None
-
 def _published_time(text: str) -> str | None:
     try:
         dt = parsedate_to_datetime(re.sub(r" UTC$", " +0000", text, flags=re.I))
         return _utc_iso(dt.timestamp()) if dt and dt.tzinfo else None
     except (TypeError, ValueError, OverflowError):
         return None
-
 def _xml_child_text(item: ET.Element, name: str) -> str:
-    for child in item:
-        if child.tag.rsplit("}", 1)[-1].lower() == name.lower():
-            return "".join(child.itertext())
-    return ""
+    return next(("".join(child.itertext()) for child in item if child.tag.rsplit("}", 1)[-1].lower() == name.lower()), "")
+def _event(event_id, kind, providers, source, *, published=None, scheduled=None, deadline=None, occurred=None):
+    return {"event_id": event_id, "kind": kind, "providers": providers, "source": source, "published_at": published,
+            "scheduled_reset_at": scheduled, "redeem_deadline_at": deadline, "occurred_at": occurred}
 
 def parse_rss_feed(raw: bytes, *, now: float) -> list[dict]:
     root = ET.fromstring(decode_and_guard_rss_xml(raw))
@@ -112,11 +111,7 @@ def parse_rss_feed(raw: bytes, *, now: float) -> list[dict]:
         text = _xml_child_text(item, "title") + "\n" + _xml_child_text(item, "description")
         target = _explicit_time(text, date)
         target_ts = _parse_timestamp(target)
-        event = {
-            "event_id": event_id, "kind": kind, "providers": providers,
-            "published_at": _published_time(_xml_child_text(item, "pubDate").strip()),
-            "scheduled_reset_at": None, "redeem_deadline_at": None, "occurred_at": None, "source": "rss",
-        }
+        event = _event(event_id, kind, providers, "rss", published=_published_time(_xml_child_text(item, "pubDate").strip()))
         if kind == "banked":
             event["redeem_deadline_at"] = target
         elif kind == "advance_notice" or (target_ts is not None and target_ts > now):
@@ -127,7 +122,6 @@ def parse_rss_feed(raw: bytes, *, now: float) -> list[dict]:
             event["occurred_at"] = event["published_at"]
         events.append(event)
     return events
-
 def _safe_event_id(value) -> str | None:
     if not isinstance(value, str) or not (text := value.strip()):
         return None
@@ -137,13 +131,65 @@ def _safe_event_id(value) -> str | None:
         return "evt-" + _continuity_token(text).rstrip("=")
     return text
 
+class _UpcomingParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.stack, self.banners = [], []
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        classes = (attrs.get("class") or "").split()
+        if not self.stack:
+            if tag != "aside" or "upcoming-reset" not in classes:
+                return
+            self.banner = {"heading": [], "product": []}
+        role = self.stack[-1][1] if self.stack else None
+        if tag == "h2":
+            role = "heading"
+        elif tag == "span" and role == "heading" and attrs.get("translate") == "no":
+            role = "product"
+        elif tag == "div" and "announcement-post" in classes:
+            role = "post"
+        if tag in {"aside", "div", "h2", "span"}:
+            self.stack.append((tag, role))
+        for key in ("data-upcoming-at", "data-estimated-window-end"):
+            if key in attrs:
+                self.banner.setdefault(key, attrs[key])
+        if tag == "time" and "data-upcoming-time" not in attrs and "datetime" in attrs:
+            self.banner.setdefault("post" if role == "post" else "time", attrs["datetime"])
+    def handle_data(self, data):
+        if self.stack and (role := self.stack[-1][1]) in {"heading", "product"}:
+            self.banner[role].append(data)
+    def handle_endtag(self, tag):
+        if self.stack and self.stack[-1][0] == tag:
+            self.stack.pop()
+            if not self.stack:
+                self.banners.append(self.banner)
+
+def parse_upcoming_html(raw: bytes, *, now: float) -> list[dict]:
+    parser = _UpcomingParser()
+    parser.feed(_decode_utf8(raw))
+    parser.close()
+    events = {}
+    for banner in parser.banners:
+        lab = "".join(banner["product"]).strip() or "".join(banner["heading"]).partition("·")[0]
+        providers = _providers_for_lab(lab)
+        target = _parse_timestamp(banner.get("data-upcoming-at", banner.get("data-estimated-window-end")), explicit_zone=True)
+        if not providers or target is None or target <= now:
+            continue
+        published = _parse_timestamp(banner.get("post", banner.get("time")), explicit_zone=True)
+        canonical = "antigravity" if "agy-gemini" in providers else providers[0]
+        published_iso, target_iso = _utc_iso(published) if published else None, _utc_iso(target)
+        event_id = _safe_event_id(f"{canonical}:advance_notice:{(published_iso or target_iso)[:10]}")
+        if event_id not in events or target_iso < events[event_id]["scheduled_reset_at"]:
+            events[event_id] = _event(event_id, "advance_notice", providers, "html", published=published_iso, scheduled=target_iso)
+    return list(events.values())
+
 def parse_resets_json(raw: bytes, *, now: float) -> list[dict]:
     document = json.loads(raw.decode("utf-8", errors="strict"))
     rows = document.get("resets") if isinstance(document, dict) else document
     if not isinstance(rows, list):
         raise ValueError("reset JSON root must be a list")
-    events = []
-    seen = set()
+    events, seen = [], set()
     for row in rows:
         if not isinstance(row, dict) or row.get("type") not in {"global", "banked"}:
             continue
@@ -153,16 +199,10 @@ def parse_resets_json(raw: bytes, *, now: float) -> list[dict]:
             continue
         seen.add(event_id)
         kind = row["type"]
-        event = {
-            "event_id": event_id, "kind": kind, "providers": providers, "published_at": None,
-            "scheduled_reset_at": None, "redeem_deadline_at": None, "occurred_at": None, "source": "json",
-        }
+        event = _event(event_id, kind, providers, "json")
         at_ts = _parse_timestamp(row.get("atUtc"), explicit_zone=True)
         if kind == "global" and at_ts is not None:
-            if at_ts > now:
-                event["scheduled_reset_at"] = _utc_iso(at_ts)
-            else:
-                event["occurred_at"] = _utc_iso(at_ts)
+            event["scheduled_reset_at" if at_ts > now else "occurred_at"] = _utc_iso(at_ts)
         else:
             deadline = None
             for field in ("redeem_deadline_at", "redeemDeadlineAt", "deadline_at", "deadlineAt"):
@@ -178,7 +218,6 @@ def parse_resets_json(raw: bytes, *, now: float) -> list[dict]:
 
 def _utc_iso(ts: float) -> str:
     return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
 def _parse_timestamp(value, *, explicit_zone: bool = False) -> float | None:
     if value is None or isinstance(value, bool):
         return None
@@ -216,27 +255,20 @@ def _remaining_pct(value) -> float | None:
         return None
     number = float(value)
     return number if math.isfinite(number) else None
-
 def _continuity_token(claim_digest: str) -> str:
     encoded = base64.urlsafe_b64encode(hashlib.sha256(claim_digest.encode("utf-8")).digest()).decode("ascii")
     return "-".join(encoded[i : i + 8] for i in range(0, len(encoded), 8))
-
 def _safe_key(value) -> str | None:
-    if (
-        isinstance(value, str)
-        and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,47}", value)
-        and re.search(r"[0-9a-fA-F]{16}", value) is None
-    ):
+    if (isinstance(value, str) and re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,47}", value)
+            and re.search(r"[0-9a-fA-F]{16}", value) is None):
         return value
     return None
-
 def _gauge_period_id(gauge: dict) -> str | None:
     period_id = gauge.get("period_id")
     if period_id is not None:
         return _safe_key(period_id)
     period = gauge.get("period")
     return _safe_key({"周": "week", "月": "month", "日": "day"}.get(period, period))
-
 def _is_display_only(gauge: dict, period_id: str) -> bool:
     minutes = gauge.get("window_minutes")
     return (
@@ -245,7 +277,6 @@ def _is_display_only(gauge: dict, period_id: str) -> bool:
         or str(gauge.get("period")).endswith("h")
         or (type(minutes) is int and 1 <= minutes <= 1440)
     )
-
 def _long_window_slot(gauge: dict, period_id: str) -> str | None:
     minutes = gauge.get("window_minutes")
     if type(minutes) is int:
@@ -263,7 +294,7 @@ def _long_window_slot(gauge: dict, period_id: str) -> str | None:
     return None
 
 def _normalize_external_events(events: list[dict], now: float) -> list[dict]:
-    normalized = []
+    candidates, latest_reset = [], {}
     for event in events if isinstance(events, list) else []:
         if not isinstance(event, dict) or event.get("kind") not in {"advance_notice", "banked", "global"}:
             continue
@@ -274,55 +305,42 @@ def _normalize_external_events(events: list[dict], now: float) -> list[dict]:
             continue
         def norm_time(field: str) -> float | None:
             return _parse_timestamp(event.get(field), explicit_zone=True)
-
-        published = norm_time("published_at")
-        scheduled = norm_time("scheduled_reset_at")
-        deadline = norm_time("redeem_deadline_at")
-        occurred = norm_time("occurred_at")
         kind = event["kind"]
-        active_at = None
-        if kind == "advance_notice":
-            deadline = None
-            occurred = None
-            if scheduled is not None and scheduled > now:
-                active_at = scheduled
-        elif kind == "banked":
-            scheduled = None
-            occurred = None
-            if deadline is not None and deadline > now:
-                active_at = deadline
-        else:
-            deadline = None
-            if scheduled is not None:
+        published = norm_time("published_at")
+        scheduled = norm_time("scheduled_reset_at") if kind != "banked" else None
+        deadline = norm_time("redeem_deadline_at") if kind == "banked" else None
+        occurred = norm_time("occurred_at") if kind == "global" else None
+        if kind == "global":
+            # Count fulfilled notices even after the six-hour card expires.
+            for reset in (scheduled, occurred):
+                if reset is not None and reset <= now:
+                    for provider in providers:
+                        latest_reset[provider] = max(reset, latest_reset.get(provider, 0))
+            if scheduled or (occurred and occurred > now):
                 occurred = None
-                if scheduled > now or 0 <= now - scheduled <= 21600:
-                    active_at = scheduled
-            elif occurred is not None and 0 <= now - occurred <= 21600:
-                active_at = occurred
-        if active_at is None:
+        active = scheduled or deadline or occurred
+        if active is None or (active <= now and (kind != "global" or now - active > 21600)):
             continue
-        normalized.append({
-            "event_id": event_id, "kind": kind, "providers": providers,
-            "published_at": _utc_iso(published) if published is not None else None,
-            "scheduled_reset_at": _utc_iso(scheduled) if scheduled is not None else None,
-            "redeem_deadline_at": _utc_iso(deadline) if deadline is not None else None,
-            "occurred_at": _utc_iso(occurred) if occurred is not None else None,
-            "source": event.get("source") if event.get("source") in {"rss", "json"} else "json",
-            "_active_at": active_at,
-        })
-    normalized.sort(key=lambda event: (
-        0 if event["_active_at"] > now else 1,
-        event["_active_at"] if event["_active_at"] > now else -event["_active_at"], event["event_id"],
-    ))
-    for event in normalized:
-        event.pop("_active_at")
+        source = event.get("source") if event.get("source") in _PARSERS else "json"
+        candidates.append(_event(event_id, kind, providers, source,
+            published=_utc_iso(published) if published else None, scheduled=_utc_iso(scheduled) if scheduled else None,
+            deadline=_utc_iso(deadline) if deadline else None, occurred=_utc_iso(occurred) if occurred else None))
+    normalized = []
+    for event in candidates:
+        if event["kind"] == "advance_notice":
+            cutoff = _parse_timestamp(event["published_at"])
+            if cutoff is None and event["source"] == "html":
+                cutoff = now - 21600
+            if cutoff is not None:
+                event["providers"] = [p for p in event["providers"] if latest_reset.get(p, -math.inf) < cutoff]
+        if event["providers"]:
+            normalized.append(event)
     return _prioritize_external_events(normalized, now)[:256]
-def _external_priority(event: dict, now: float) -> int:
-    scheduled = _parse_timestamp(event.get("scheduled_reset_at"), explicit_zone=True)
-    if scheduled is not None and scheduled > now:
-        return 0
-    deadline = _parse_timestamp(event.get("redeem_deadline_at"), explicit_zone=True)
-    return 1 if deadline is not None and deadline > now else 2
+def _external_priority(event: dict, now: float) -> tuple:
+    active = _parse_timestamp(event["scheduled_reset_at"] or event["redeem_deadline_at"] or event["occurred_at"])
+    if active <= now:
+        return 2, -active, event["event_id"]
+    return (1 if event["kind"] == "banked" else 0), active, event["event_id"]
 def _prioritize_external_events(events: list[dict], now: float) -> list[dict]:
     prioritized, remaining, covered = [], [], set()
     for event in sorted(events, key=lambda item: _external_priority(item, now)):
@@ -333,54 +351,35 @@ def _prioritize_external_events(events: list[dict], now: float) -> list[dict]:
             remaining.append(event)
     return prioritized + remaining
 def _fit_state_external_cache(state: dict, now: float) -> None:
-    events = _prioritize_external_events(state["external_events"], now)
-    kept = []
-    for event in events:
-        state["external_events"] = kept + [event]
-        if len(json.dumps(state, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode()) > 262144:
-            break
-        kept.append(event)
-    state["external_events"] = kept
+    state["external_events"] = _prioritize_external_events(state["external_events"], now)
+    while state["external_events"] and len(json.dumps(state, separators=(",", ":")).encode()) > 262144:
+        state["external_events"].pop()
 def _project_external_events(radar: dict, events: list[dict], now: float, display_providers=None) -> None:
-    best, surge_targets = {}, {}
-    for event in events:
-        scheduled = _parse_timestamp(event.get("scheduled_reset_at"), explicit_zone=True)
-        deadline = _parse_timestamp(event.get("redeem_deadline_at"), explicit_zone=True)
-        occurred = _parse_timestamp(event.get("occurred_at"), explicit_zone=True)
-        if scheduled is not None and scheduled > now:
-            kind, target, rank, ordering = "advance_notice", scheduled, 0, scheduled
-        elif event.get("kind") == "global" and scheduled is not None and 0 <= now - scheduled <= 21600:
-            kind, target, rank, ordering = "recent_reset", None, 2, -scheduled
-            occurred = scheduled
-        elif deadline is not None and deadline > now:
-            kind, target, rank, ordering = "banked_deadline", deadline, 1, deadline
-        elif occurred is not None and 0 <= now - occurred <= 21600:
-            kind, target, rank, ordering = "recent_reset", None, 2, -occurred
+    for event in sorted(events, key=lambda item: _external_priority(item, now)):
+        target = event["scheduled_reset_at"] or event["redeem_deadline_at"]
+        if target and _parse_timestamp(target) > now:
+            kind = "banked_deadline" if event["kind"] == "banked" else "advance_notice"
         else:
-            continue
+            kind, target = "recent_reset", None
         for provider in event["providers"]:
             if provider == "claude-code" and (display_providers is None or provider not in display_providers):
                 continue
-            official = {
-                "event_id": event["event_id"], "kind": kind,
-                "target_at": _utc_iso(target) if target is not None else None,
-                "occurred_at": _utc_iso(occurred) if kind == "recent_reset" and occurred is not None else None,
-            }
-            candidate_key = (rank, ordering, event["event_id"])
             if display_providers is None or provider in display_providers:
-                if provider not in best or candidate_key < best[provider][0]:
-                    best[provider] = (candidate_key, official)
-            if kind == "advance_notice" and target is not None:
-                if provider not in surge_targets or target < surge_targets[provider]:
-                    surge_targets[provider] = target
-    for provider, (_, official) in best.items():
-        channel = radar["channels"].setdefault(provider, {"official_event": None, "accounts": {}})
-        channel["official_event"] = official
-    for provider, target in surge_targets.items():
-        radar["ao_surge"]["providers"][provider] = {"target_at": _utc_iso(target), "kind": "advance_notice"}
+                channel = radar["channels"].setdefault(provider, {"official_event": None, "accounts": {}})
+                if channel["official_event"] is None:
+                    channel["official_event"] = {
+                        "event_id": event["event_id"], "kind": kind, "target_at": target,
+                        "occurred_at": None if target else event["occurred_at"] or event["scheduled_reset_at"],
+                    }
+            if kind == "advance_notice":
+                radar["ao_surge"]["providers"].setdefault(provider, {"target_at": target, "kind": kind})
 
 _ALLOWED_HOSTS = {"reset-tracker.com", "theresetwars.com"}
-_EXTERNAL_SOURCES = (("rss", "https://reset-tracker.com/feed.xml"), ("json", "https://theresetwars.com/api/resets.json"))
+_EXTERNAL_SOURCES = (("rss", "https://reset-tracker.com/feed.xml"), ("html", "https://reset-tracker.com/"),
+                     ("json", "https://theresetwars.com/api/resets.json"))
+_PARSER_REV = 2
+_PARSERS = {"rss": parse_rss_feed, "html": parse_upcoming_html, "json": parse_resets_json}
+_VALIDATORS = (("etag", "ETag", "If-None-Match"), ("last_modified", "Last-Modified", "If-Modified-Since"))
 _REDIRECT_STATUSES = {301, 302, 303, 307, 308}
 class _DeadlineHTTPSConnection(http.client.HTTPSConnection):
     def connect(self):
@@ -461,49 +460,52 @@ def fetch_external_events(*, now: float, prev_state: dict | None = None) -> tupl
     previous_events = previous.get("external_events") if isinstance(previous.get("external_events"), list) else []
     urllib.request.ProxyHandler({})
     context = ssl.create_default_context()
-    all_events = []
-    new_cache = {}
-    degraded = False
+    all_events, new_cache, degraded = [], {}, False
     for source, url in _EXTERNAL_SOURCES:
         deadline = time.monotonic() + 8.0
         cached = previous_cache.get(source) if isinstance(previous_cache.get(source), dict) else {}
-        headers = {"Accept": "application/rss+xml, application/json;q=0.9", "User-Agent": "ai-quota-reset-radar/1"}
-        for field, header in (("etag", "If-None-Match"), ("last_modified", "If-Modified-Since")):
-            validator = _decode_validator(cached.get(field))
-            if validator:
+        if cached.get("rev") != _PARSER_REV:
+            cached = {}
+        headers = {"Accept": "application/rss+xml, text/html, application/json", "User-Agent": "ai-quota-reset-radar/1"}
+        for field, _, header in _VALIDATORS:
+            if validator := _decode_validator(cached.get(field)):
                 headers[header] = validator
         try:
             raw, response_headers = _open_external(url, deadline, headers, context)
-            events = parse_rss_feed(raw, now=now) if source == "rss" else parse_resets_json(raw, now=now)
-            cache_entry = {}
-            etag = response_headers.get("ETag")
-            modified = response_headers.get("Last-Modified")
-            if isinstance(etag, str) and etag:
-                cache_entry["etag"] = _encode_validator(etag)
-            if isinstance(modified, str) and modified:
-                cache_entry["last_modified"] = _encode_validator(modified)
+            events = _PARSERS[source](raw, now=now)
+            cache_entry = {"rev": _PARSER_REV}
+            for field, header, _ in _VALIDATORS:
+                value = response_headers.get(header)
+                if isinstance(value, str) and value:
+                    cache_entry[field] = _encode_validator(value)
             new_cache[source] = cache_entry
         except urllib.error.HTTPError as exc:
-            if exc.code != 304:
+            if exc.code != 304 or not cached:
                 degraded = True
                 continue
             events = [event for event in previous_events if isinstance(event, dict) and event.get("source") == source]
+            for reset in cached.get("last_resets", []):
+                if isinstance(reset, dict) and reset not in events:
+                    events.append(reset)
             new_cache[source] = dict(cached)
         except Exception:
             degraded = True
             continue
+        # A 304 can outlive the six-hour card while another source refreshes a stale notice.
+        latest = {}
+        for event in events:
+            stamp = _parse_timestamp(event.get("occurred_at") or event.get("scheduled_reset_at"), explicit_zone=True)
+            if event.get("kind") == "global" and stamp and stamp <= now:
+                group = tuple(event.get("providers") or ())
+                if group not in latest or stamp > latest[group][0]:
+                    latest[group] = stamp, event
+        if latest and ("etag" in new_cache[source] or "last_modified" in new_cache[source]):
+            new_cache[source]["last_resets"] = [event for _, event in latest.values()]
         all_events.extend(events)
     return all_events, "degraded" if degraded else "ok", new_cache
 
-def evaluate_radar_snapshot(
-    quota_doc: dict | None,
-    external_events: list[dict],
-    prev_state: dict | None,
-    *,
-    now: float,
-    external_status: str = "ok",
-    ttl_sec: int = 900,
-) -> tuple[dict, dict]:
+def evaluate_radar_snapshot(quota_doc: dict | None, external_events: list[dict], prev_state: dict | None,
+                            *, now: float, external_status: str = "ok", ttl_sec: int = 900) -> tuple[dict, dict]:
     if not math.isfinite(now) or type(ttl_sec) is not int or ttl_sec < 1:
         raise ValueError("invalid radar clock or TTL")
     previous = prev_state if isinstance(prev_state, dict) else {}
@@ -653,7 +655,6 @@ def _load_previous_state(path: Path) -> dict:
     except (ValueError, UnicodeDecodeError, json.JSONDecodeError):
         return {}
     return document if isinstance(document, dict) else {}
-
 def _execute_once(*, offline: bool, external_data=None, now: float | None = None) -> dict:
     snapshot_path, radar_path, state_path, _, _ = _radar_paths()
     timestamp = now if now is not None else time.time()
@@ -679,7 +680,6 @@ def _execute_once(*, offline: bool, external_data=None, now: float | None = None
             if source not in previous_sources or source in active_sources
         }
         target_state["external_status"] = previous.get("external_status", "ok")
-
     radar, state = evaluate_radar_snapshot(quota_doc, events, previous, now=timestamp, external_status=status)
     if offline:
         preserve_offline_cache(state)
