@@ -524,6 +524,8 @@ class AOSnapshot:
     pools_path: str = ""
     pools_revision: str = ""
     pools_source_mismatch: bool = False
+    rotation_error: str = ""
+    snapshot_error: str = ""
     ao_fetched_at: datetime | None = None
     radar_next_boundary_ts: datetime | None = None
 
@@ -2361,7 +2363,9 @@ def parse_ao_snapshot(
     omitted_count = worker_pool.omitted_count
 
     return AOSnapshot(
-        online=True,
+        online=root.get("error") not in ("snapshot_unavailable", "snapshot_stale"),
+        rotation_error=_text(rotation.get("error")),
+        snapshot_error=_text(root.get("error")),
         pools_path=_text(root.get("pools_path"), 4096),
         pools_revision=_text(root.get("pools_revision"), 128),
         pools_source_mismatch=root.get("error") == "POOLS_SOURCE_MISMATCH",
@@ -2419,7 +2423,16 @@ def fetch_json_no_proxy(url: str, timeout: float = 2.0) -> dict[str, Any] | None
         headers={"Cache-Control": "no-cache", "Accept": "application/json"},
     )
     try:
-        with _NO_PROXY_OPENER.open(req, timeout=timeout) as resp:
+        try:
+            response = _NO_PROXY_OPENER.open(req, timeout=timeout)
+        except urllib.error.HTTPError as exc:
+            with exc:
+                if exc.code == 503 and url.endswith("/v1/snapshot"):
+                    obj = json.load(exc)
+                    if isinstance(obj, dict) and obj.get("error") in ("snapshot_unavailable", "snapshot_stale"):
+                        return {"error": obj["error"]}
+                return None
+        with response as resp:
             if getattr(resp, "status", 200) >= 400:
                 return None
             raw = resp.read().decode("utf-8")
@@ -4130,16 +4143,19 @@ def save_pool(ao_url: str, change: dict) -> tuple[dict | None, str]:
                                      headers={"Content-Type": "application/json"})
     try:
         try:
-            with _NO_PROXY_OPENER.open(request, timeout=10) as response:
+            with _NO_PROXY_OPENER.open(request, timeout=25) as response:
                 result = json.load(response)
         except urllib.error.HTTPError as exc:
-            if exc.code == 400:
+            if exc.code in (400, 503):
                 with exc:
                     return None, public_text(json.load(exc).get("error")) or "提交失败"
             raise
         if result.get("ok") and isinstance(result.get("pools"), dict):
             return result["pools"], "已保存"
-    except (OSError, ValueError, AttributeError):
+    except OSError as exc:
+        if isinstance(exc, TimeoutError) or isinstance(getattr(exc, "reason", None), TimeoutError):
+            return None, "保存请求超时，配置可能已写入，请刷新后核对"
+    except (ValueError, AttributeError):
         pass
     return None, "未确认保存结果，请刷新后检查"
 
@@ -4257,8 +4273,15 @@ class PoolPanel:
         self.message = "没有其他可用账号，不能重复启用相同配置"
         return None
 
+    def preview_error(self, ao: AOSnapshot) -> str:
+        if ao.snapshot_error in ("snapshot_unavailable", "snapshot_stale"):
+            return "路由快照暂不可用或已过期，请稍后重试（未保存）"
+        if not ao.snapshot_error and not ao.pools_path and ao.rotation_error == "timeout":
+            return "路由预览刷新超时，暂无法核对来源，请稍后重试（未保存）"
+        return ""
+
     def source_matches(self, ao: AOSnapshot) -> bool:
-        if not ao.online or ao.pools_source_mismatch:
+        if not ao.online or ao.pools_source_mismatch or ao.snapshot_error or ao.rotation_error:
             return False
         if ao.pools_path:
             return ao.pools_path == self.data.get("pools_path")
@@ -4349,6 +4372,8 @@ class PoolPanel:
         if (not latest or not self.source_matches(preview) or latest.get("pools_path") != old_path
                 or (not old_path and "channel_accounts" in latest)):
             self.message = "预览和编辑配置来源不一致，无法保存"
+            if latest and latest.get("pools_path") == old_path:
+                self.message = self.preview_error(preview) or self.message
             return False
         if latest.get("revision") != change["revision"] or (
             preview.pools_revision and preview.pools_revision != change["revision"]
@@ -4875,7 +4900,7 @@ class TUIController:
                 self.refresh_data()
             elif not panel.source_matches(self.ao):
                 self.pool_panel = None
-                self.set_status(_t("预览和编辑配置来源不一致，无法编辑"))
+                self.set_status(_t(panel.preview_error(self.ao) or "预览和编辑配置来源不一致，无法编辑"))
             elif not panel.handle(key, self.ao_url):
                 self.pool_panel = None
                 self.pools = None
@@ -4891,7 +4916,7 @@ class TUIController:
         if key == "m" and self.pools:
             panel = PoolPanel(self.pools, account_hints=self.account_hints)
             if not panel.source_matches(self.ao):
-                self.set_status(_t("预览和编辑配置来源不一致，无法编辑"))
+                self.set_status(_t(panel.preview_error(self.ao) or "预览和编辑配置来源不一致，无法编辑"))
                 return True
             self.pool_panel = panel
             if self.ao.pools_revision and self.ao.pools_revision != self.pools.get("revision"):

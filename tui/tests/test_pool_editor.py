@@ -1,6 +1,8 @@
 import json
 import sys
 import threading
+import urllib.error
+import urllib.request
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 
@@ -37,12 +39,15 @@ def api(monkeypatch, tmp_path):
             if self.path == "/v1/pools":
                 self.respond(200 if payload["ok"] else 404, payload)
             else:
-                self.respond(200, payload.get("snapshot", {"ok": True, "rotation": {}}))
+                self.respond(payload.get("snapshot_status", 200), payload.get("snapshot", {"ok": True, "rotation": {}}))
 
         def do_POST(self):
             assert self.path == "/v1/pools/update"
             change = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             changes.append(change)
+            if "update_error" in payload:
+                self.respond(503, payload["update_error"])
+                return
             if change.get("weight") == 0.5:
                 self.respond(400, {"error": payload.get("error", "权重冲突")})
                 return
@@ -329,6 +334,48 @@ def test_pool_source_checked_at_entry_and_before_post(api, preview, already_open
     out = screen(controller)
     assert "来源不一致" in out and "已保存" not in out
     assert "pool-a" not in out and "pool-b" not in out
+
+
+@pytest.mark.parametrize("status, preview, message", [
+    (200, {"rotation": {"error": "timeout"}}, "路由预览刷新超时，暂无法核对来源，请稍后重试（未保存）"),
+    (503, {"error": "snapshot_stale"}, "路由快照暂不可用或已过期，请稍后重试（未保存）"),
+    (503, {"error": "snapshot_unavailable"}, "路由快照暂不可用或已过期，请稍后重试（未保存）"),
+    (503, {"error": "POOLS_SOURCE_MISMATCH"}, "预览和编辑配置来源不一致，无法保存"),
+    (200, {"pools_path": "pool-b", "rotation": {"error": "timeout"}}, "预览和编辑配置来源不一致，无法保存"),
+])
+def test_pool_save_preview_error(api, status, preview, message):
+    create, payload, changes = api
+    payload.update(pools_path="pool-a", snapshot={"pools_path": "pool-a", "pools_revision": "v"})
+    controller = create()
+    controller.handle_key("m")
+    payload.update(snapshot_status=status, snapshot=preview)
+    controller.handle_key("+")
+    assert changes == []
+    assert message in screen(controller)
+
+
+def test_pool_refresh_timeout_after_write(api):
+    create, payload, changes = api
+    message = "已写入模型池，但路由快照刷新超时，请稍后刷新核对"
+    payload["update_error"] = dict(ok=False, updated=True, code="POOL_REFRESH_TIMEOUT", error=message)
+    controller = create()
+    controller.handle_key("m")
+    controller.handle_key("+")
+    assert len(changes) == 1 and message in screen(controller)
+
+
+@pytest.mark.parametrize("error", [TimeoutError(), urllib.error.URLError(TimeoutError())])
+def test_pool_request_timeout(monkeypatch, error):
+    calls = []
+
+    def timeout(self, request, timeout):
+        calls.append(timeout)
+        raise error
+
+    monkeypatch.setattr(urllib.request.OpenerDirector, "open", timeout)
+    result = tui.save_pool("http://127.0.0.1", {})
+    assert result == (None, "保存请求超时，配置可能已写入，请刷新后核对")
+    assert calls == [25]
 
 
 def test_pool_source_post_and_switched_file(api):

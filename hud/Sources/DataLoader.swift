@@ -223,12 +223,12 @@ final class DataLoader: ObservableObject {
         self.pacingConfigURL = pacingConfigURL
         let config = URLSessionConfiguration.ephemeral
         config.connectionProxyDictionary = [:] // never go through a system proxy
-        config.timeoutIntervalForRequest = 4
-        config.timeoutIntervalForResource = 6
+        config.timeoutIntervalForRequest = 8
+        config.timeoutIntervalForResource = 12
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         self.session = injectedSession ?? URLSession(configuration: config)
-        config.timeoutIntervalForRequest = 10
-        config.timeoutIntervalForResource = 25
+        config.timeoutIntervalForRequest = 25
+        config.timeoutIntervalForResource = 35
         self.poolSession = injectedSession ?? URLSession(configuration: config)
     }
 
@@ -1208,6 +1208,7 @@ final class DataLoader: ObservableObject {
 
     private struct PoolResponse: Decodable {
         let ok: Bool
+        let code: String?
         let error: String?
         let pools: AOPoolsPayload?
     }
@@ -1227,9 +1228,20 @@ final class DataLoader: ObservableObject {
         // A source mismatch response deliberately omits the path. Never reuse a previous probe.
         do {
             let (data, response) = try await session.data(from: aoURL)
-            guard (response as? HTTPURLResponse)?.statusCode == 200,
-                  let root = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  root["error"] as? String == nil else { return mismatch }
+            let status = (response as? HTTPURLResponse)?.statusCode
+            guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else { return mismatch }
+            if status == 503, let error = root["error"] as? String,
+               error == "snapshot_unavailable" || error == "snapshot_stale" {
+                return L10n.tr("路由快照暂不可用或已过期，请稍后重试（未保存）")
+            }
+            guard status == 200, root["error"] == nil else { return mismatch }
+            if let error = (root["rotation"] as? [String: Any])?["error"] as? String, !error.isEmpty {
+                guard root["pools_path"] == nil, error != "POOLS_SOURCE_MISMATCH" else { return mismatch }
+                if error == "timeout" {
+                    return L10n.tr("路由预览刷新超时，暂无法核对来源，请稍后重试（未保存）")
+                }
+                return L10n.tr("路由预览暂不可用，请稍后重试（未保存）")
+            }
             if pools.requiresSource || root["pools_path"] != nil || root["pools_revision"] != nil {
                 guard let path = pools.poolsPath, !path.isEmpty, path == root["pools_path"] as? String,
                       let revision = pools.revision, !revision.isEmpty else { return mismatch }
@@ -1266,6 +1278,9 @@ final class DataLoader: ObservableObject {
             loadAOSnapshot()
             return nil
         } catch {
+            if (error as? URLError)?.code == .timedOut {
+                return L10n.tr("保存请求超时，配置可能已写入，请刷新后核对")
+            }
             return L10n.tr("未确认保存结果，请刷新后检查")
         }
     }

@@ -7,6 +7,9 @@ private final class AccountFixture: URLProtocol {
     static var payload: String?
     static var writes = 0
     static var refreshTimeouts: [TimeInterval] = []
+    static var previewStatus = 200
+    static var updateTimeout = false
+    static var updateFailure: String?
     static var preview = #"{"pools_path":"/fixture/one","pools_revision":"rev1","rotation":{}}"#
     static var body: [String:Any] = [:]
     override func startLoading() {
@@ -15,10 +18,20 @@ private final class AccountFixture: URLProtocol {
             return
         }
         let response: String
+        var status = 200
         switch (url.path, request.httpMethod) {
         case ("/v1/pools", "GET"): response = payload
         case ("/v1/pools/update", "POST"):
             Self.writes += 1
+            if Self.updateTimeout {
+                client?.urlProtocol(self, didFailWithError: URLError(.timedOut))
+                return
+            }
+            if let failure = Self.updateFailure {
+                status = 503
+                response = failure
+                break
+            }
             var data = request.httpBody
             if let stream = request.httpBodyStream {
                 stream.open()
@@ -27,14 +40,16 @@ private final class AccountFixture: URLProtocol {
             }
             Self.body = (try? JSONSerialization.jsonObject(with: data ?? Data()) as? [String:Any]) ?? [:]
             response = #"{"ok":true,"pools":"# + payload + "}"
-        case ("/v1/snapshot", "GET"): response = Self.preview
+        case ("/v1/snapshot", "GET"):
+            status = Self.previewStatus
+            response = Self.preview
         case ("/v1/snapshot/refresh", "POST"):
             Self.refreshTimeouts.append(request.timeoutInterval)
             response = "{}"
         case ("/health", "GET"): response = "{}"
         default: fatalError("unexpected bridge endpoint")
         }
-        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!,
+        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!,
                             cacheStoragePolicy: .notAllowed)
         client?.urlProtocol(self, didLoad: Data(response.utf8))
         client?.urlProtocolDidFinishLoading(self)
@@ -1054,6 +1069,24 @@ struct AccountTests {
             let error = await loader.updatePoolEntry(request)
             check(error != nil && AccountFixture.writes == before, "rejected before POST")
         }
+        let unavailable = "路由快照暂不可用或已过期，请稍后重试（未保存）"
+        let mismatch = "模型池与路由预览的配置来源不一致，未保存"
+        for (status, response, expected) in [
+            (200, #"{"rotation":{"error":"timeout"}}"#, "路由预览刷新超时，暂无法核对来源，请稍后重试（未保存）"),
+            (200, #"{"rotation":{"error":"exit_1"}}"#, "路由预览暂不可用，请稍后重试（未保存）"),
+            (503, #"{"error":"snapshot_stale"}"#, unavailable),
+            (503, #"{"error":"snapshot_unavailable"}"#, unavailable),
+            (503, #"{"error":"POOLS_SOURCE_MISMATCH"}"#, mismatch),
+            (200, #"{"pools_path":"/fixture/two","rotation":{"error":"timeout"}}"#, mismatch),
+            (200, #"{"rotation":{"error":"POOLS_SOURCE_MISMATCH"}}"#, mismatch),
+            (200, #"{"rotation":{}}"#, mismatch)
+        ] {
+            AccountFixture.previewStatus = status
+            AccountFixture.preview = response
+            let error = await loader.updatePoolEntry(request)
+            check(error == expected && AccountFixture.writes == before, "preview rejected before POST: " + response)
+        }
+        AccountFixture.previewStatus = 200
         AccountFixture.preview = #"{"pools_path":"/fixture/one","pools_revision":"\#(revision)"}"#
         let result = await loader.updatePoolEntry(request)
         check(result == nil && AccountFixture.writes == before + 1 && loader.pools?.revision == revision,
@@ -1083,6 +1116,19 @@ struct AccountTests {
               "read back new revision and disabled row")
         check(disabled == nil && Set(AccountFixture.body.keys) == ["role","action","index","revision","pools_path","enabled"] &&
               AccountFixture.body["enabled"] as? Bool == false, "disable alone omits binding")
+        AccountFixture.payload = modern
+        await loader.loadPools()
+        let writes = AccountFixture.writes
+        AccountFixture.updateTimeout = true
+        let timeout = await loader.updatePoolEntry(request)
+        AccountFixture.updateTimeout = false
+        check(timeout == "保存请求超时，配置可能已写入，请刷新后核对" && AccountFixture.writes == writes + 1,
+              "POST timeout leaves save unconfirmed")
+        AccountFixture.updateFailure = #"{"ok":false,"updated":true,"code":"POOL_REFRESH_TIMEOUT","error":"已写入模型池，但路由快照刷新超时，请稍后刷新核对"}"#
+        let refreshError = await loader.updatePoolEntry(request)
+        AccountFixture.updateFailure = nil
+        check(refreshError == "已写入模型池，但路由快照刷新超时，请稍后刷新核对" && AccountFixture.writes == writes + 2,
+              "refresh timeout after write must not retry")
         if failures > 0 { print("Account regression failures:", failures); exit(1) }
         print("Account regressions passed:", assertions)
     }
