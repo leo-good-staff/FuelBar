@@ -2,7 +2,7 @@
 
 # FuelBar (AIQuotaHUD)
 
-**FuelBar is a native Mac app that puts an AI quota fuel gauge in the menu bar, with optional Reset Radar and routing that paces usage across models.**
+**See how much AI quota you have left and when it resets, right in your Mac menu bar.**
 
 [![GitHub Stars](https://img.shields.io/github/stars/leo-good-staff/FuelBar?style=flat-square&logo=github&label=Stars&color=F59E0B)](https://github.com/leo-good-staff/FuelBar)
 [![Latest Release](https://img.shields.io/github/v/release/leo-good-staff/FuelBar?style=flat-square&color=2563EB)](https://github.com/leo-good-staff/FuelBar/releases)
@@ -15,7 +15,7 @@
 
 **English** | [简体中文](README.zh-CN.md)
 
-[Quick start](#quick-start) · [Reset Radar](#hot-pluggable-reset-radar--24h-pre-reset-surge) · [Reading the rings](#reading-the-rings) · [Languages](#hot-pluggable-language-packs) · [Period colors](#period-colors) · [Polling lanes](#custom-polling-lanes) · [Layout & icons](#layout-and-icons) · [Providers](#supported-providers) · [Local proxy](#per-provider-local-proxy-guard) · [Multi-account & bridge updates](#multi-account--reliability-updates) · [Toolbox & MCP](#extensible-toolbox-and-ai-native-workflow) · [Architecture](#architecture--plugin-ecosystem) · [Shortcuts](#keyboard-shortcuts)
+[Quick Start](#quick-start) · [Providers](#supported-providers) · [Interface](#interface--customization) · [Accounts](#multi-account-management) · [Polling & Proxy](#polling-settings--local-proxy) · [Plugins](#optional-plugins) · [Toolbox & MCP](#toolbox--ai-native-workflow) · [Architecture](#architecture--extending)
 
 <p align="center">
 <picture>
@@ -31,144 +31,157 @@
 </picture>
 </p>
 
-<sub>Both themes use the native heads-up display (HUD) and synthetic data. Gemini and Claude share one Antigravity card with a single account switcher.</sub>
+<sub>Native macOS heads-up display (HUD) in light and dark mode, shown with sample data. One account switcher controls both Antigravity columns.</sub>
 
-If FuelBar helps you avoid surprise 5-hour or weekly limits, please consider [giving it a ★ on GitHub](https://github.com/leo-good-staff/FuelBar) so other Mac developers can find it.
+[Star FuelBar on GitHub](https://github.com/leo-good-staff/FuelBar) to help other Mac users find it.
 
 </div>
 
 ## Why FuelBar?
 
-| Feature | What you get |
+| Feature | What You Get |
 |---|---|
-| Native macOS HUD | SwiftUI keeps the menu bar widget lightweight by avoiding the memory overhead of an Electron runtime. |
-| Seven built-in providers | Concentric rings show quota for Codex, Claude Code, Antigravity, Kimi, Bailian, MiniMax and WorkBuddy. Hover to see when each limit resets. |
-| Separate logins | Codex and Antigravity keep OAuth profiles in separate directories. Switching the displayed account leaves your CLI login unchanged. |
-| Local storage | Quota snapshots stay on your Mac in owner-only files (`0600`). The app sends no telemetry. |
-| Extensions | Add tools with the optional zero-dependency Model Context Protocol (MCP) server and Agent Skill. Load JSON language packs without restarting. |
+| Native Mac app | SwiftUI keeps the menu bar widget lightweight without loading Electron. |
+| Seven built-in plugins | Compare up to eight channels at a glance. Hover over a ring to see the next reset. |
+| Separate accounts | Switch Codex or Antigravity accounts without changing your CLI login. |
+| Local storage | Only your user can read and write quota snapshots. FuelBar sends no telemetry. |
+| Optional extensions | Track reset announcements, route tasks by quota, add tools or load a language pack. |
 
 ## Quick Start
 
-> Requires macOS 14+, Xcode Command Line Tools (`xcode-select --install` for `swiftc`), Python `>= 3.11` (`rich` is required for `ai-quota-tui`, e.g. `pip install rich`).
+You need macOS 14 or later on Apple silicon or Intel, Xcode Command Line Tools (`xcode-select --install` for `swiftc`) and Python 3.11 or later.
+Install Rich for the terminal dashboard (TUI) with `pip install rich`.
 
-For a first install in `~/.local/src`, run this one line.
+### Install FuelBar
+
+For a one-line install in `~/.local/src/fuelbar`, run the following command.
 
 ```bash
 git clone --depth 1 https://github.com/leo-good-staff/FuelBar.git ~/.local/src/fuelbar && ~/.local/src/fuelbar/install.sh
 ```
 
-Or clone into the current directory and install step by step.
+To install in the current directory instead, run each step separately.
 
 ```bash
-git clone https://github.com/leo-good-staff/FuelBar.git && cd FuelBar
+git clone https://github.com/leo-good-staff/FuelBar.git
+cd FuelBar
 ./install.sh
 ```
 
-The installer sets up the collector (`ai-quota-daemon`), the native HUD (`/Applications/AIQuotaHUD.app`) and the terminal dashboard (`ai-quota-tui`). User LaunchAgents start the collector and HUD at login.
+The installer sets up the collector (`ai-quota-daemon`), the HUD (`/Applications/AIQuotaHUD.app`) and the TUI (`ai-quota-tui`).
+User LaunchAgents start the collector and HUD at login.
 
-1. **Click the menu bar icon** to show or hide the HUD. Sign in to your providers, then click refresh. Unconfigured channels stay hidden. Right-click the icon to connect WorkBuddy.
-2. **Click the up arrow** at the top right to collapse the HUD into the concentric-ring capsule. Hover over a ring for details, click the refresh button to update all channels in place, or click the down arrow to expand.
-3. **Choose Edit Layout** to arrange cards. Open **Polling Settings** from the right-click menu or Toolbox to customize period colors, channel icons, and custom polling lanes. Run `ai-quota-tui --once` to see the same local snapshot in your terminal.
+### Your First Three Steps
 
-**Updating?** Open your existing checkout (`cd ~/.local/src/fuelbar` for the one-line install above). Older checkouts can keep their original directory. Run `git pull --ff-only && ./install.sh`. Add `--with-mcp` if you use MCP. Reopen the terminal dashboard, restart any connected MCP server and refresh once to load the new channel definitions.
+1. **Connect**: Click the menu bar icon to show the HUD. Sign in to the services you use and click refresh.
+   Unconfigured channels stay hidden. For WorkBuddy, right-click the icon and choose **Connect WorkBuddy**.
+2. **Check your quota**: Click the up arrow to collapse the HUD into a capsule.
+   Hover over a ring for details, refresh on the right or click the down arrow to expand.
+3. **Make it yours**: Choose **Edit Layout** to arrange cards.
+   Open **Polling Settings** from the context menu or Toolbox to change colors, icons and polling intervals.
+   Run `ai-quota-tui --once` to see the same readings in Terminal.
+
+### Upgrade
+
+From your existing checkout (use `cd ~/.local/src/fuelbar` for the one-line install), run `git pull --ff-only && ./install.sh`.
+Include `--with-mcp` if you use MCP.
+Relaunch the HUD, reopen the TUI, restart connected MCP servers and refresh once to load the updated channel definitions.
 
 <details>
-<summary>Installer options and uninstall commands</summary>
+<summary>Installer Options and Uninstall Commands</summary>
 
-| Flag | Description |
+| Option | What It Does |
 |---|---|
-| `./install.sh` | Core suite only (`daemon` + `HUD` + `TUI`) |
-| `--with-mcp` | Also install the zero-dependency stdio MCP server (`~/.local/bin/ai-quota-mcp`) |
-| `--with-skill` | Install the Agent Skill to `~/.agents/skills/mac-ai-quota-widget` (override with `--skill-dir`) |
-| `--all` | Install core suite + MCP + Agent Skill |
-| `--with-ao-bridge` | Install optional multi-role model routing bridge (requires local pool config) |
-| `--with-reset-radar` | Install the optional [Reset Radar](plugins/reset-radar/README.md) plugin (excluded from `--all`). |
-| `--dry-run` | Preview planned steps without modifying the system |
+| `./install.sh` | Install the collector, HUD and TUI. |
+| `--with-mcp` | Add the dependency-free stdio MCP server at `~/.local/bin/ai-quota-mcp`. |
+| `--with-skill` | Install the Agent Skill in `~/.agents/skills/mac-ai-quota-widget`. Use `--skill-dir DIR` to choose another location. |
+| `--all` | Install the core apps, MCP and Agent Skill. Both plugins below are opt-in. |
+| `--with-ao-bridge` | Add the routing bridge, which uses a local model pool configuration. |
+| `--with-reset-radar` | Add Reset Radar for reset announcements and countdowns. |
+| `--dry-run` | Preview the steps without changing your Mac. |
 
 ```bash
-# Remove LaunchAgents, AIQuotaHUD.app, MCP, and symlinks (preserves ~/.config/ai-quota-hud/)
+# Remove LaunchAgents, AIQuotaHUD.app, MCP and symlinks. Keep local data.
 ./uninstall.sh
 
-# Also remove configuration and local snapshots in ~/.config/ai-quota-hud/
+# Also remove configuration and snapshots in ~/.config/ai-quota-hud/
 ./uninstall.sh --purge-config
 ```
 
-The additional cleanup by `--purge-config` is limited to the directory above. Custom icons, period colors, and layout preferences are stored separately on this Mac.
+`--purge-config` only clears that directory. Custom icons, period colors and layout preferences live elsewhere on your Mac.
 
 </details>
 
-## Hot-Pluggable Reset Radar & 24h Pre-Reset Surge
+## Supported Providers
 
-Run `./install.sh --with-reset-radar` for a new install.
-If FuelBar is already running, use `./plugins/reset-radar/install.sh` from the repository root to add just the plugin.
-The HUD and terminal pick it up without a restart.
+The collector checks local logins and command-line tools (CLIs).
+Seven plugins cover eight channels because Antigravity reports Gemini and Claude separately on one card.
+The available windows depend on each service.
 
-**Where to look**
+| Provider | How FuelBar Connects | Quota and Reset Information |
+|---|---|---|
+| Codex | `~/.codex/auth.json` | Usually 5h and weekly, sometimes daily or monthly |
+| Claude Code | Existing Claude.ai Pro, Max or Team OAuth login in Claude Code | Native Anthropic 5h and weekly (`7d`) quota |
+| Antigravity | `agy` via `$AGY_BIN`, `PATH` or `~/.local/bin/agy` | Separate 5h and weekly readings for Gemini and Claude |
+| Kimi | `~/.kimi/credentials/kimi-code.json` with automatic token renewal | Shared monthly total, weekly, daily and 5h balances with reset times |
+| Alibaba Bailian (Token Plan) | `bl` via `$BL_BIN`, `PATH` or `~/.local/bin/bl` | Monthly, weekly and 5h percentages, plus credits when available |
+| MiniMax | `$MINIMAX_CODING_API_KEY`, `~/.config/ai-quota-hud/minimax.json` or `~/.kimi/config.toml` | Weekly and 5h quota with reset times |
+| WorkBuddy | Built-in WKWebView sign-in from the menu bar or Toolbox | Remaining and total monthly credits, plus the reset date |
 
-- Expand the HUD to see countdowns such as `2d14h` or `42m` under each gauge with a known reset time. In `ai-quota-tui`, look to the right of the remaining percentage. An unused five-hour window shows `Ready`.
-- Look for a `⚡` countdown in the card header when a reset is announced. A `banked` reset card only shows the redemption deadline and never triggers a surge.
+- **Claude Code**: The native `claude-code` card appears only for a detected account.
+  FuelBar reads the login without renewing or rewriting credentials. If you see **Relogin**, sign in again in Claude Code.
+  Reset Radar sends `@ClaudeDevs` notices only to this card. Antigravity’s `agy-claude` quota is independent.
+- **Antigravity**: For a registered default login or an isolated account with a token file, a transient `auth_blocked` triggers one brief wait and retry within the remaining timeout.
+  If it persists, the card shows **Relogin**.
+  Only a sanitized reason (`browser_blocked` or `cli_keyword:<keyword>`) goes into `daemon.log`.
+- **WorkBuddy**: The **Sync** button waits up to `15s` for a background refresh to release the lock. If it stays busy, try again later.
+  Even after repeated conflicts, a failed verification can restore the last verified session, provided no other login has replaced the pending one.
 
-Reset Radar reads official reset announcements from `reset-tracker.com/api/v1/status.json`, `reset-tracker.com/feed.xml` and `theresetwars.com/api/resets.json`.
+<details>
+<summary>How Kimi and Kimi Code Share a Monthly Limit</summary>
 
-The plugin writes `~/.config/ai-quota-hud/reset-radar.json` by default with owner-only permissions (`0600`). If updates stop for 15 minutes, the usual reset times and routing return automatically.
-Run `./plugins/reset-radar/install.sh --uninstall` to stop the plugin, remove its files and restore the usual display and routing without restarting.
+FuelBar calculates the remaining percentage as `(1 - used_ratio) × 100%` from `usages.limit_month_total` in `/coding/v1/usages`.
+Only that entry’s `reset_time` sets the monthly reset. A missing or invalid time stays blank.
+The total includes `limit_month_code`, so the breakdown never counts twice or competes for the lowest reading.
 
-**How the 24h surge works**
+If the total is invalid or only the Code breakdown is present, other valid windows stay visible.
+No previous monthly reading or web coding quota fills the gap.
+If both fields are absent, a legacy monthly window from the same response still works.
+A failed request preserves the old timestamp and flags the error.
 
-With pacing enabled in the optional [Agent Orchestrator (AO) bridge](plugins/ao-bridge/README.md), AO routes new tasks to eligible accounts first when a weekly or monthly reset is at most 24 hours away.
-Daily and five-hour resets alone never trigger a surge.
+Matching weekly and 5h reset times cannot identify an account.
+FuelBar leaves `kimi-monthly-source.json` and its target files untouched and no longer reads them.
+If you relied on those files, the monthly gauge returns when the API supplies a valid monthly window.
 
-For a reset notice, the countdown uses the scheduled time (`scheduledAt`) or, if unavailable, the end of the estimated window (`estimatedWindowEnd`). In the final 24 hours before either reset time, the HUD shows a `⚡` countdown and AO can boost eligible accounts.
-When a full reset occurs at or after the notice was published (`latestResetAt >= publishedAt`), Reset Radar automatically clears that notice to prevent a surge from using fresh quota.
+</details>
 
-- Overall quota, the applicable weekly or monthly quota and any calculated weekly budget must each have `>5%` left. If there’s a `5h` window, it must have at least `20%` left.
-- AO selects an available flagship model authorized for the same account and uses its highest supported reasoning effort. If no flagship qualifies, AO uses the current model at its highest supported effort.
+## Interface & Customization
 
-**Pacing monthly-only plans**
+### Reading the Rings
 
-Even without Reset Radar, AO can slow down early spending on plans without a native weekly window, such as Bailian Token Plan and WorkBuddy.
-With provider protection on, AO checks spending against three budgets. It tracks the full month, a rolling week (`25%` of the monthly quota) and a shorter window (`8%`).
-When the short-term budget has `5%` or less left, AO prefers other accounts. If all candidates are low, AO can still use the account unless its weekly budget is exhausted.
+Start with the caption under each ring.
+If Codex has 76% left this month, 38% this week and 92% in the five-hour window, you’ll see **W 38%** and the weekly reset time.
+The lowest percentage wins. Ties follow declaration order. Missing reset times stay blank.
 
-## Hot-Pluggable Language Packs
+- **Periods**: Each expanded card has one gauge per window.
+  On the capsule, arcs and labels use purple for monthly (`M`), blue for weekly (`W`), teal for daily (`D`), pink for hours (`5h`) and gray for other periods.
+- **Ring order**: Known windows (`month`, `week`, `day`, `<N>h`) run from longest outside to shortest inside.
+  Custom windows keep their declared positions.
+  Up to three rings appear per channel, with priority given to month, week and the lowest reading.
+- **Warnings**: Percentage text, hover dots and the `+N` count use green at 50% or above, orange from 20% to below 50% and red for positive readings below 20%.
+  Period colors never change these thresholds or colors.
+- **Empty readings**: An empty track means `0%`. A dashed track with `—` means no data. Positive readings below 0.1% appear as `<0.1%`.
+- **Hover details**: See all periods, percentages, warning dots, local reset times (`MM-dd HH:mm`), available credits, stale readings and alerts.
+  Period labels here stay gray unless customized. Colors update even while the pointer stays still.
+- **Overflow**: The capsule follows your saved card order.
+  Above seven channels, it shows the first six and a `+N` slot colored by the lowest hidden reading.
+  Hover there for each hidden channel’s lowest percentage and reset time.
+- **Refresh**: The capsule stays collapsed. The button spins and ignores clicks until all channels finish.
+  If you paused automatic polling, it stays paused.
 
-Right-click the HUD and choose **Language**, or press `[s] -> [g]` in the terminal dashboard to cycle languages. Both interfaces share `~/.config/ai-quota-hud/ui-preferences.json` and follow the system by default. A valid `AI_QUOTA_LANG` override such as `AI_QUOTA_LANG=en ai-quota-tui` takes priority for that process.
+### Period Colors, Layout & Icons
 
-To add Japanese, save this minimal pack as `ja.json`. Back up any existing file with that name first.
-
-```bash
-mkdir -p ~/.config/ai-quota-hud/locales
-cat > ~/.config/ai-quota-hud/locales/ja.json <<'JSON'
-{"version": 1, "code": "ja", "display_name": "日本語", "match_prefixes": ["ja"], "fallback": "en", "messages": {"当前显示": "表示中", "当前显示  {0}": "表示中  {0}"}}
-JSON
-```
-
-Select **日本語**. “Showing” becomes “表示中”. The `{0}` slot keeps the account label, and “Show in HUD” comes from the English fallback. Add, edit or remove a JSON pack while the apps are running. No rebuild or restart is needed for pack changes. After upgrading the programs themselves, relaunch the HUD and reopen the terminal dashboard once.
-
-<p align="center">
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/en/languages-dark.png">
-  <img src="docs/assets/en/languages-light.png" width="1100" alt="The same snapshot in English and Simplified Chinese">
-</picture>
-</p>
-
-## Reading the rings
-
-Set the capsule scale in **Polling Settings**. It starts at **80%**, defaults to **115%** and tops out at **250%** when the screen is wide enough. Hover over Codex and use `‹ 1/2 ›` to switch the account shown on both the capsule and the overview.
-
-The capsule stacks up to three rings per channel. The expanded cards show one gauge per period. Compact labels `M / W / D / 5h` mean monthly, weekly, daily and five-hour windows.
-
-- **Concentric arcs and period labels** use the **period color** so you can tell windows apart at a glance: built-in adaptive defaults are purple for monthly, blue for weekly, teal for daily, magenta/pink for hour windows (`5h`, etc.), and neutral gray for other custom periods.
-- **Percentage warning colors** apply separately to the **percentage text** under each ring and the **status dots** in the hover card (plus the `+N` overflow count): green at `50%` or above, orange from `20%` to below `50%`, and red for positive values below `20%`. Customizing period colors never alters warning thresholds or warning colors.
-- **Ring order and the 3-ring cap.** Known windows (`month`, `week`, `day`, `<N>h`) sort from longest on the outside to shortest on the inside; custom periods keep their declared positions. If a channel has more than three periods, up to three appear on the rings—prioritizing `month`, `week`, and the lowest remaining period—while hovering always shows the full list.
-- **Read the lowest window first.** Codex has 76% monthly, 38% weekly and 92% over five hours. The caption shows `W 38%` and the weekly reset time. Ties follow declaration order. Missing reset times stay blank.
-- **Zero and missing readings.** An empty track means `0%`. A dashed track with `—` means no reading. Positive values below 0.1% show as `<0.1%`.
-- **Up to seven slots and `+N` overflow.** Slots follow your saved card order. With more than seven channels, the first six keep their concentric rings and the last slot shows `+N`, colored by the lowest remaining warning threshold across the hidden channels. Hover over `+N` to list each hidden channel’s lowest quota and reset time.
-- **Refresh in place.** Click the refresh button on the right to update all channels without expanding. The button spins and ignores further clicks until the refresh finishes. If automatic polling is paused, a manual refresh leaves it paused.
-
-### Period colors
-
-Open **Polling Settings → Period Colors** to customize ring and label colors globally or override them for individual channels. Changes are stored locally in `~/Library/Application Support/AIQuotaHUD/period-colors.json` (`0700` dir / `0600` file, atomic replace), take effect **immediately** without clicking **Save Settings**, and remain completely independent of polling configuration (`daemon-config.json`).
+Open **Polling Settings** to scale the capsule from 80% to 250% (default 115%). Screen width limits the maximum.
 
 <p align="center">
 <picture>
@@ -177,48 +190,46 @@ Open **Polling Settings → Period Colors** to customize ring and label colors g
 </picture>
 </p>
 
-- **Global defaults.** Pick a color for any declared period across installed providers (Monthly, Weekly, Daily, 5h, or custom plugin periods; scrolls when more than four exist).
-- **Per-channel overrides.** Expand **Channel Overrides** (`X/Y changed`) to override individual channels independently—including separating Gemini and Claude under Antigravity. Precedence is **channel override → global custom color → built-in adaptive default**.
-- **Reset controls.** Each customized period has an undo button; each modified channel offers **Reset Channel**; **Reset All** clears every override (and also unlocks editing if the palette file is damaged).
-- **Hover details.** Hovering any ring shows every declared period, its remaining %, warning dot, local `MM-dd HH:mm` reset time when valid, credits when available, stale state, and alert details. Customized period colors tint their period labels in the hover card (default uncustomized labels stay neutral gray) and update live even while the pointer stays still.
+- **Period Colors**: Set global colors for any declared period, including custom ones. Scroll when there are more than four.
+  In **Channel Overrides** (`X/Y changed`), you can even set different colors for Gemini and Claude.
+  Channel colors take precedence over global choices, then adaptive defaults.
+- **Restore colors**: Undo one period, choose **Reset Channel** or use **Reset All** to clear the palette and restore editing if the file is damaged.
+  Changes apply immediately without **Save Settings**.
+  FuelBar atomically replaces `~/Library/Application Support/AIQuotaHUD/period-colors.json` (directory `0700`, file `0600`) independently of polling settings.
+- **Edit Layout**: Choose two or three columns. Name a **New Group** and drag cards between groups using the blue insertion line.
+  **Done** saves locally, **Undo** reverses one step and **Cancel** discards edits. Narrow screens temporarily use two columns.
+- **Icons**: In **Polling Settings → Providers**, click an icon and select a local PNG or JPEG up to 5 MiB and 4096 pixels on its longest side.
+  Changes apply immediately on this Mac. Gemini and Claude have separate icons. Undo restores the selected channel’s plugin icon.
 
-## Layout and icons
+### Hot-Pluggable Language Packs
 
-Choose **Edit Layout** and select two or three columns. Use **New Group** to name a group, then drag cards to the blue insertion line. **Done** saves the layout locally. **Undo** reverses one step and **Cancel** discards the edit. Narrow screens temporarily use two columns.
+Right-click the HUD and choose **Language**, or press `s` then `g` in the TUI.
+Both follow the system by default and share `~/.config/ai-quota-hud/ui-preferences.json`.
+A valid `AI_QUOTA_LANG` takes priority for one process, as in `AI_QUOTA_LANG=en ai-quota-tui`.
 
-Right-click the menu bar icon and open **Polling Settings → Providers**. Click an icon to select a local PNG or JPEG up to 5 MiB and 4096 pixels on its longest side. Your image overrides the plugin icon for that channel and applies immediately on this Mac. Gemini and Claude have separate icons; the undo button restores the default for just that channel.
+<p align="center">
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/en/languages-dark.png">
+  <img src="docs/assets/en/languages-light.png" width="1100" alt="The same snapshot in English and Simplified Chinese">
+</picture>
+</p>
 
-## Supported Providers
+To try Japanese, back up any existing `ja.json` before running this example.
 
-`ai-quota-daemon` detects local sign-ins and command-line tools. Seven built-in provider plugins cover up to eight quota channels. Antigravity shows Gemini and third-party Claude side by side on one card. Native Claude Code has its own card. The windows shown depend on what each service returns.
+```bash
+mkdir -p ~/.config/ai-quota-hud/locales
+cat > ~/.config/ai-quota-hud/locales/ja.json <<'JSON'
+{"version": 1, "code": "ja", "display_name": "日本語", "match_prefixes": ["ja"], "fallback": "en", "messages": {"当前显示": "表示中", "当前显示  {0}": "表示中  {0}"}}
+JSON
+```
 
-| Provider | Detection Source | Displayed Windows & Credits |
-|---|---|---|
-| **Codex** | `~/.codex/auth.json` | Usually 5h / weekly, also recognizes daily or monthly windows |
-| **Claude Code** (native Anthropic) | Existing Claude Code sign-in with a Claude.ai Pro, Max or Team subscription (OAuth) | Read-only five-hour (`5h`) and weekly (`7d`) quota. Hidden automatically when no account is detected. |
-| **Antigravity (Gemini / Claude)** | `agy` CLI (`$AGY_BIN` / `PATH` / `~/.local/bin/agy`) | Gemini and Claude side by side (5h / weekly) |
-| **Kimi** | `~/.kimi/credentials/kimi-code.json` (auto-refresh supported) | Shared monthly / weekly / daily / 5h balances and their reset times |
-| **Alibaba Bailian (Token Plan)** | `bl` CLI (`$BL_BIN` / `PATH` / `~/.local/bin/bl`) | Monthly / weekly / 5h remaining % and credits when available |
-| **MiniMax** | `$MINIMAX_CODING_API_KEY` / `~/.config/ai-quota-hud/minimax.json` / `~/.kimi/config.toml` | Weekly / 5h quotas & reset times |
-| **WorkBuddy** | Built-in WKWebView sign-in via menu bar / Toolbox | Monthly credits (remaining / total) & reset date |
+Select **日本語**. “Showing” becomes “表示中”, `{0}` keeps the account label and the untranslated “Show in HUD” falls back to English.
+Add, edit or remove packs without rebuilding or restarting either app.
 
-**Native Claude Code** (`claude-code`) reads your existing sign-in without refreshing or rewriting credentials. If you see **Relogin**, sign in again in Claude Code. Reset Radar shows `@ClaudeDevs` notices only on this card, and only when it detects a local Claude Code account. Antigravity’s third-party Claude channel (`agy-claude`) has a separate quota and receives none of these notices.
+## Multi-Account Management
 
-Kimi reports a shared monthly limit for Kimi and Kimi Code. The monthly gauge uses `usages.limit_month_total` from `/coding/v1/usages`, with `(1 - used_ratio) × 100%` remaining. Its reset time comes only from that entry’s `reset_time` and stays blank if missing or invalid. The `limit_month_code` breakdown is already included and never counts as a separate limit.
-
-If the total is invalid or only the Code breakdown is present, valid weekly, 5h, and other returned windows remain visible. Neither a previous monthly gauge nor the web coding quota fills that gap. When both shared monthly fields are absent, the collector still accepts legacy monthly windows from the same API response. Failed requests keep the prior timestamp and flag the error.
-
-Matching weekly and 5h reset times cannot establish that a local snapshot belongs to the current account. The collector no longer reads `kimi-monthly-source.json` or its target files and leaves them in place. Users who relied on those files will see no monthly gauge until the API reports a valid monthly window.
-
----
-
-## Multi-Account & Reliability Updates
-
-Codex and Antigravity use isolated per-account probes. Each registered account has its own readings. You can use them without installing the routing bridge.
-
-1. Open **Accounts → + Sign In**. Choose **Sign In via Browser** or **Sign In via Terminal**. Advanced import also accepts an existing configuration directory.
-2. **Showing** marks the selected account. Choose **Show in HUD** on another row, or use the arrows on the hover card. This changes the displayed quota and leaves the CLI default login alone.
-3. In the terminal UI (TUI), `ai-quota-tui` shows readable account prefixes. Use `,` and `.` to move backward or forward on the first channel that supports switching. For another channel, press `a`, select it with `[` or `]`, then choose an account with the arrow keys and press Enter.
+FuelBar stores Codex and Antigravity OAuth profiles in separate directories and checks each account independently.
+Switching changes the quota shown in the capsule and overview. Your CLI default login stays the same. No routing plugin is required.
 
 <p align="center">
 <picture>
@@ -227,13 +238,117 @@ Codex and Antigravity use isolated per-account probes. Each registered account h
 </picture>
 </p>
 
-### Optional AO routing
+1. **Sign in**: Open **Accounts → + Sign In** and choose **Sign In via Browser** or **Sign In via Terminal**.
+   Advanced import accepts an existing configuration directory.
+2. **Switch in the HUD**: **Showing** marks the current account.
+   Choose **Show in HUD** on another row or use the hover arrows (`‹ 1/2 ›`).
+3. **Switch in the TUI**: Look for the readable account prefix. Press `,` or `.` for the first switchable channel.
+   For another channel, press `a`, choose it with `[` or `]`, then select an account with the arrow keys and press `Enter`.
 
-The optional [Agent Orchestrator (AO) bridge](plugins/ao-bridge/README.md) exposes **Worker / Researcher / Planner / Reviewer**. Researcher has a separate pool for top-tier reasoning models. In the terminal dashboard, `/` cycles pools, `m` opens the editor and `[` / `]` change roles.
+## Polling Settings & Local Proxy
 
-- **Reading a candidate card.** The first line shows the model, reasoning effort, `fast` flag when enabled, and live score. The second line shows the provider’s color icon, the full readable account prefix and remaining quota. For a single account, the provider name can take the place of the prefix.
-- **Parallel accounts.** With two or more eligible accounts, an automatic row can yield several candidates for one model. D'Hondt rotation accounts for recent assignments and active jobs, first choosing a provider/account bucket, then a model. The two GPT Pro rows below have separate scores.
-- **Monthly-only plans.** With pacing and provider protection on, a plan without a native weekly window uses a rolling weekly allowance of 25% of its monthly quota. When that allowance runs out, `exhausted` excludes the candidate even from low-quota fallback. In the example, WorkBuddy still has 67% of its monthly credit, but its weekly allowance has run out.
+The collector rereads `~/.config/ai-quota-hud/daemon-config.json` between polls.
+Changes to lanes (`polling_lanes`), provider assignments (`provider_lanes`), `proxy`, timeouts and retries take effect without restarting a LaunchAgent.
+
+### Per-Provider Local Proxy Guard
+
+Each provider has a separate switch and port. With the guard off (default), polling follows system network settings.
+Turn it on to use HTTP `CONNECT` through `127.0.0.1:<port>`. FuelBar sets the same proxy for CLI probes.
+
+**If the port is unreachable, FuelBar skips affected providers and keeps their last readings.
+It never retries directly.** Providers on other ports keep refreshing.
+
+- **HUD**: Right-click the menu bar icon and open **Polling Settings → Providers → Local Proxy**. Dividers separate providers.
+  Enter a port or click **Read System Proxy** to copy the local macOS HTTP or HTTPS port into the draft without changing any switches.
+  Enable the provider and click **Save Settings**. Enabled switches stay bright blue even when the HUD loses focus.
+- **TUI**: Press `s` and select the provider’s proxy row. Type a port or press `p` to read it from macOS.
+  Press `Enter` to save, then `Space` or `l` to toggle the guard. Moving away or exiting discards an unconfirmed port.
+- **File**: Merge the following entry into `daemon-config.json`, preserving other settings. Ports are integers from 1 to 65535.
+  An omitted port defaults to `7890`.
+
+```json
+{
+  "proxy": {"codex": {"enabled": true, "port": 7892}}
+}
+```
+
+If your proxy maps ports to regional exit IPs, you could use `7892` for Codex and `7893` for `claude-code`.
+All accounts and channels of one provider share a port, including both Antigravity channels.
+Reset Radar uses no account credentials and has no proxy switch.
+
+### Custom Polling Lanes & Budgets
+
+| Provider | Default Lane | Interval | Timeout | Retries |
+|---|---|---|---|---|
+| Antigravity | `slow` | 10 min (600s) | 75s | 1 |
+| Codex | `fast` | 5 min (300s) | 30s | 1 |
+| Bailian | `fast` | 5 min (300s) | 30s | 0 |
+| Other built-ins | `fast` | 5 min (300s) | 15s | 0 |
+
+Set intervals to 1–120 minutes (60–7200s), timeouts to 5–180s and retries to 0–3.
+The HUD allows `90s–360s` for a manual refresh, calculated as `clamp(max(timeout × (retries + 1)) + 30s, 90s, 360s)`.
+
+- **Manage lanes**: In **Polling Settings**, click **+ Add Lane**.
+  Use the pencil to rename a lane (1–24 printable characters) or choose a preset (1, 5, 10, 20 or 60 minutes).
+  Fine-tune with `−` and `+`.
+- **Delete a lane**: Unused lanes disappear immediately from the draft. For an occupied lane, choose **Move to** and confirm deletion.
+  Keep at least one lane.
+- **Assign providers**: Under **Providers**, choose a **Lane** and click **Save Settings**.
+  Each `provider_id` maps to one `lane.id`, so Gemini and Claude share Antigravity’s schedule.
+  **Restore Defaults** stages the original two lanes and turns off all proxy guards when saved.
+- **TUI**: Press `s` to edit intervals, timeouts and retries. On a lane row, `l` or `Space` cycles existing lanes.
+  Use the HUD to create, rename or delete lanes.
+- **CLI**: `config get` shows the effective settings, file path and lane IDs.
+  Use `--lane PROVIDER=LANE_ID` with a plugin ID or an alias (`agy`, `bailian`, `codebuddy`, `kimi-code`).
+  Use `--fast-interval` or `--slow-interval` only with the corresponding `fast` or `slow` lane.
+
+```bash
+ai-quota-daemon config get
+ai-quota-daemon config set --fast-interval 240 --slow-interval 600 \
+    --timeout antigravity=50 --retry kimi=2 --lane bailian=slow
+```
+
+Use `ai-quota-daemon config reset` to restore default lanes and disable all proxy guards.
+
+`ai-quota-daemon refresh-now --lock-timeout SEC` accepts `0..30` seconds for acquiring the refresh lock.
+The CLI defaults to `0` (return immediately if busy).
+To match the WorkBuddy HUD action, run `ai-quota-daemon refresh-now --provider workbuddy --lock-timeout 15 --json`.
+
+All three editors share `daemon-config.json.lock`, preserve unknown keys and refuse to overwrite corrupt JSON. Writes are atomic.
+The collector emits `fast_interval_sec` and `slow_interval_sec` when those lanes exist.
+
+## Optional Plugins
+
+### Reset Radar & 24h Pre-Reset Surge
+
+Install with `./install.sh --with-reset-radar`.
+If FuelBar is already running, use `./plugins/reset-radar/install.sh` from the repository root to add just the plugin.
+The HUD and TUI pick it up without restarting.
+
+- **Regular resets**: Look below an expanded gauge or beside the TUI percentage for countdowns like `2d14h` or `42m`.
+  An unused five-hour window shows **Ready**.
+- **Announcements**: In the final 24 hours, the ⚡ countdown in the card header uses `scheduledAt` or, if unavailable, `estimatedWindowEnd`.
+  A full reset at or after publication (`latestResetAt >= publishedAt`) clears the notice.
+  A `banked` card shows only the redemption deadline and never triggers a surge.
+- **Data sources**: Radar reads public announcements from `reset-tracker.com/api/v1/status.json`, `reset-tracker.com/feed.xml` and `theresetwars.com/api/resets.json`.
+  It writes `~/.config/ai-quota-hud/reset-radar.json` with permissions `0600`.
+- **Fallback**: After 15 minutes without updates, normal display and routing resume.
+  Run `./plugins/reset-radar/install.sh --uninstall` to remove the plugin and its files without restarting.
+
+With pacing enabled in the [routing bridge](#ao-multi-role-routing-bridge), eligible accounts get priority for new tasks in the last 24 hours before a weekly, monthly or announced full reset.
+A daily or five-hour reset alone cannot trigger a surge.
+
+Overall quota, the relevant weekly or monthly balance and any [rolling weekly budget](#monthly-only-plans) must each have more than 5% left.
+A five-hour window must have at least 20% left if present.
+
+The bridge chooses an available flagship model authorized for that account, or keeps the current model if none qualifies.
+Either way, it selects the highest supported reasoning effort.
+
+### AO Multi-Role Routing Bridge
+
+Install with `./install.sh --with-ao-bridge` to connect Agent Orchestrator (AO) to your local model pools.
+**Worker**, **Researcher**, **Planner** and **Reviewer** each have a pool.
+Researcher has its own selection of top-tier reasoning models.
 
 <p align="center">
 <picture>
@@ -242,31 +357,73 @@ The optional [Agent Orchestrator (AO) bridge](plugins/ao-bridge/README.md) expos
 </picture>
 </p>
 
-- **Dynamic timeouts & non-blocking snapshots.** Default provider budgets are now **Codex `30s` / `1` retry**, **Antigravity `75s` / `1` retry**, and **Bailian `30s` / `0` retries** (with the previous `15s` Bailian fallback clamp removed); other built-in providers stay at `15s` / `0` retries. `AIQuotaHUD.app` computes its manual refresh deadline dynamically from the active config as `clamp(max(timeout × (retries + 1)) + 30s, 90s, 360s)`. In the optional `ao-bridge`, `GET /v1/snapshot` tracks post-build stamps for self-written files and performs byte/generation-idempotent cache writes to avoid rebuild loops, while external `account-links.json` updates still invalidate immediately.
-- **Transient Antigravity auth retry & pool save error separation.** When a registered Antigravity account (default login or isolated slot with an existing token file) hits a transient `auth_blocked` probe, the daemon waits briefly and retries once within the remaining timeout budget before marking the account **Relogin**, recording only a sanitized reason code (`browser_blocked` or `cli_keyword:<keyword>`) in `daemon.log`. In the HUD and TUI model-pool editors, `POST /v1/pools/update` allows `25s` and stays fail-closed while clearly separating preview/snapshot timeouts (`rotation.error`, `snapshot_stale`, `snapshot_unavailable`, `503 POOL_REFRESH_TIMEOUT`, and request timeouts) from true configuration source mismatches.
-- **Account-link routing & `codebuddy-cli` model discovery.** Optional `plugins/ao-bridge` supports verified bijective account links (`ao-pool.py accounts link/unlink`), passes real anonymous single-account quota readings through to unpaired default accounts without claiming pairing, hides raw automatic account hashes (such as `aoa_*`) on single-account HUD candidate rows while keeping aliases, organizations, strict bindings, and multi-account labels visible, and discovers `codebuddy-cli` models dynamically from the local CLI (`8s` timeout, `300s` success TTL cache) alongside non-blocking background catalog fetches on `GET /v1/pools`.
+- **Read a candidate**: The first line shows model, reasoning effort, the `fast` flag when enabled and live score.
+  The second shows a color icon, readable account prefix and remaining quota.
+  For a single automatic account, the HUD can show the provider name in place of a raw identifier.
+  Aliases, organizations, explicit bindings and multi-account labels remain visible.
+- **Compare accounts**: One automatic entry can yield several eligible candidates for the same model, like the two separately scored GPT Pro rows above.
+  D’Hondt rotation factors in recent assignments and active jobs, choosing a provider and account first, then a model.
+- **Link accounts**: Pair an execution account with a quota account using [`ao-pool.py accounts link` or `accounts unlink`](plugins/ao-bridge/README.md).
+  The bridge verifies both sides and enforces one-to-one links.
+  An unpaired default account can still show a real anonymous single-account reading without being marked as paired.
 
----
+#### Monthly-Only Plans
 
-## Extensible Toolbox and AI-Native Workflow
+With pacing and provider protection enabled, AO tracks spending against the full month, a rolling week (25% of monthly quota) and a short window (8%) for plans without weekly limits, such as WorkBuddy and some Bailian Token Plans.
+This works without [Reset Radar](#reset-radar--24h-pre-reset-surge).
 
-- `native` includes **2FA TOTP** (shared securely via macOS Keychain), **WorkBuddy sign-in** and **Polling Settings**.
-- `web_url` embeds a web page with optional health checks (`healthUrl`) and auto-launch (`startCmd`).
-- `web_bundle` runs local HTML/JS apps under `aihud-bundle://` with `window.AIHUD` theme and clipboard bridge.
-- `command` renders a script’s `CommandCardPayload` JSON as native metric tiles, progress bars, status badges, and action buttons.
+At 5% or less of the short budget, AO prefers other accounts but can fall back if all candidates are low.
+An empty weekly budget rules out fallback.
+That’s why the screenshot shows WorkBuddy as `exhausted` with 67% of its monthly credits left.
 
-### Adding tools with MCP and the Agent Skill
+#### Refresh the Catalog and Save a Pool
 
-Run `./install.sh --with-mcp --with-skill` to install the Model Context Protocol (MCP) server and Agent Skill. Configure a client to use **8 MCP tools** (`quota_status`, `quota_refresh`, `toolbox_list`, `toolbox_scaffold`, `toolbox_validate`, `toolbox_add`, `toolbox_update`, `toolbox_remove`) to scaffold, test-run, and register custom tools.
+In the HUD, open routing details and choose **Configure Pools**.
+In the TUI, press `/` to cycle pools, `m` to edit and `[` or `]` to change roles.
 
-> Try asking your assistant to create a Docker status card, validate it and add it to the toolbox.
+- **Browse models**: `GET /v1/pools` loads catalogs in the background. You can use existing models while waiting.
+  For `codebuddy-cli`, the bridge queries the local CLI with an `8s` timeout and caches successful results for `300s`.
+- **Refresh Catalog**: Click to update the lists for enabled channels. Your unsaved draft stays intact.
+  Refreshing leaves third-party CLI settings and the pool file untouched. This requires `POST /v1/pools/refresh-catalog`.
+  With the bundled bridge, the HUD reports that manual refresh is unavailable. Background discovery still works.
+- **Save**: The HUD and TUI allow `25s` for `POST /v1/pools/update`. Saving stops if the preview cannot be verified.
+  The editor distinguishes a configuration mismatch from a preview error (`rotation.error`), a stale or missing snapshot (`snapshot_stale`, `snapshot_unavailable`) or a request timeout.
+- **Check before retrying**: After `503 POOL_REFRESH_TIMEOUT`, reopen the pool.
+  The write may have succeeded even though the preview timed out.
+
+The bridge caches `GET /v1/snapshot` previews.
+It records timestamps after each build and skips writes when the content and generation match.
+This avoids rebuild loops while still picking up external changes to `account-links.json` immediately.
+
+## Toolbox & AI-Native Workflow
+
+- **Native tools**: Use `native` for WorkBuddy sign-in, Polling Settings and two-factor authentication (2FA).
+  Import a QR code or secret to generate time-based one-time passwords (TOTP).
+- **Web pages**: Embed a page using `web_url` with optional health checks (`healthUrl`) and automatic startup (`startCmd`).
+- **Local web apps**: Run a local `web_bundle` of HTML and JavaScript under `aihud-bundle://` with theme and clipboard access through `window.AIHUD`.
+- **Command cards**: A `command` tool turns a script’s `CommandCardPayload` JSON into native metrics, progress bars, badges and buttons.
+
+### Add Tools with MCP and the Agent Skill
+
+Run `./install.sh --with-mcp --with-skill` to install the Model Context Protocol (MCP) server and Agent Skill.
+The server exposes eight tools.
+
+| Task | Tools |
+|---|---|
+| Check or refresh quota | `quota_status`, `quota_refresh` |
+| List, scaffold and test tools | `toolbox_list`, `toolbox_scaffold`, `toolbox_validate` |
+| Manage tools | `toolbox_add`, `toolbox_update`, `toolbox_remove` |
+
+Try asking your assistant to build a Docker container status card, validate it and add it to the Toolbox.
 
 <details>
-<summary>MCP client configuration (Claude Desktop / Cursor / Claude Code / Codex)</summary>
+<summary>MCP Client Configuration</summary>
 
-Use the configuration for your client after running `./install.sh --with-mcp` or `bash mcp/install.sh`. If the client does not expand `~`, use the absolute path printed by the installer.
+Install the server with `./install.sh --with-mcp` or `bash mcp/install.sh`.
+If your client does not expand `~`, use the absolute path printed by the installer.
 
 **Claude Desktop / Cursor (JSON)**
+
 ```json
 {
   "mcpServers": {
@@ -278,11 +435,13 @@ Use the configuration for your client after running `./install.sh --with-mcp` or
 ```
 
 **Claude Code (CLI)**
+
 ```bash
 claude mcp add --transport stdio ai-quota -- ~/.local/bin/ai-quota-mcp
 ```
 
 **Codex (`~/.codex/config.toml`)**
+
 ```toml
 [mcp_servers.ai-quota]
 command = "$HOME/.local/bin/ai-quota-mcp" # Replace with the absolute path printed by bash mcp/install.sh
@@ -290,11 +449,11 @@ command = "$HOME/.local/bin/ai-quota-mcp" # Replace with the absolute path print
 
 </details>
 
----
+## Architecture & Extending
 
-## Architecture & Plugin Ecosystem
-
-The SwiftUI HUD, Rich terminal dashboard and MCP server read the same local snapshot. Automatic polling pauses when the screen locks. Failed probes can retain the last reading and mark it stale. When the optional routing bridge is online, the overview can show a separate routing card. It takes no ring slot.
+The collector pauses automatic polling while the screen is locked. If a probe fails, it can retain the last reading and mark it stale.
+The SwiftUI HUD, Rich TUI and MCP server read the same local snapshot.
+When the bridge is online, the overview can show a routing card without using a capsule slot.
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/assets/en/architecture-dark.png">
@@ -302,88 +461,60 @@ The SwiftUI HUD, Rich terminal dashboard and MCP server read the same local snap
   <img src="docs/assets/en/architecture-light.png" alt="FuelBar collects quota through seven built-in plugins and an optional per-provider proxy guard. The HUD, terminal and MCP server share one local snapshot. Reset Radar and the routing bridge are optional.">
 </picture>
 
-### Adding a provider
+### Add a Provider
 
-Add one reviewed Python file to the [providers package](daemon/ai_quota_daemon/providers/). The collector discovers modules directly in this package at startup. Plugins run with the collector’s permissions, so install only code you trust.
+Place a reviewed Python module directly in the [providers package](daemon/ai_quota_daemon/providers/).
+The collector discovers it at startup. Install only trusted code because plugins run with the collector’s permissions.
 
-With the proxy guard on, a plugin must explicitly accept and use `proxy_route`. The daemon skips older plugins that lack this parameter and keeps their last readings.
+Declare each channel’s name, ordered windows and default icon. The collector writes these into `provider_registry` in the snapshot.
+The HUD and TUI use these definitions, and MCP recognizes custom windows.
+With current clients, restart the collector and refresh after adding a module. No HUD rebuild is needed.
 
-A plugin can define multiple channels, each with its own name, ordered windows and default icon. The HUD and terminal read these declarations from `provider_registry` in the snapshot. MCP also recognizes custom windows. Once all components are up to date, install the new module, restart the collector and refresh. No HUD rebuild is needed. See the [contribution guide](CONTRIBUTING.md) and [two-channel example](daemon/tests/fixtures/orbit.py).
+A plugin must explicitly accept and use `proxy_route` to work with the [local proxy guard](#per-provider-local-proxy-guard).
+When the guard is on, the collector skips older plugins without that parameter and retains their previous readings.
 
-### Ecosystem and extension guides
+### Extension Guides
 
-| Module | Purpose | Documentation |
-|---|---|---|
-| **AO Routing Bridge** | Four role pools, account rotation and pacing previews | [plugins/ao-bridge/README.md](plugins/ao-bridge/README.md) |
-| **MCP Server** | Zero-dependency Python stdlib JSON-RPC 2.0 server | [mcp/README.md](mcp/README.md) |
-| **Agent Skill & Tool Dev** | `CommandCardPayload`, `window.AIHUD`, and starter templates | [SKILL.md](skills/mac-ai-quota-widget/SKILL.md) · [tool-development.md](skills/mac-ai-quota-widget/references/tool-development.md) |
-| **Contributing** | Add provider cards, optional plugins, or toolbox templates | [CONTRIBUTING.md](CONTRIBUTING.md) · [docs/README.md](docs/README.md) |
-
----
+| Guide | Topics |
+|---|---|
+| [Reset Radar](plugins/reset-radar/README.md) | Announcement sources, countdowns and surge eligibility |
+| [AO Bridge](plugins/ao-bridge/README.md) | Pools, account rotation and pacing previews |
+| [MCP Server](mcp/README.md) | Dependency-free JSON-RPC 2.0 server built on the Python standard library |
+| [Agent Skill](skills/mac-ai-quota-widget/SKILL.md) · [Tool Development](skills/mac-ai-quota-widget/references/tool-development.md) | `CommandCardPayload`, `window.AIHUD` and templates |
+| [Contributing](CONTRIBUTING.md) · [Two-Channel Example](daemon/tests/fixtures/orbit.py) · [Developer Index](docs/README.md) | Add providers, optional plugins and Toolbox templates |
 
 ## Keyboard Shortcuts
 
 <details>
-<summary>Menu Bar HUD & Terminal TUI Controls</summary>
+<summary>Menu Bar and Terminal Controls</summary>
 
-- **Menu Bar HUD (`AIQuotaHUD.app`)**: Left-click icon to toggle popover; right-click icon or card to stream-refresh, pause/resume auto-refresh, open Toolbox / 2FA / Polling Settings, sign in to WorkBuddy, launch TUI, snap under menu bar, or toggle desktop/always-on-top pinning.
+Click the menu bar icon to toggle the HUD. It remembers visibility and position.
+Right-click the icon or a card to stream parallel updates, pause or resume polling, open Toolbox, 2FA or Polling Settings, connect WorkBuddy, launch the TUI, snap below the menu bar or switch between desktop and always-on-top modes.
 
-- **Account and language shortcuts** — `,` / `.` switch accounts, `s` then `g` changes the language, and `/` cycles role pools.
-- **Terminal dashboard (`ai-quota-tui`)** — `--once` for one frame · `--compact` for compact mode · `r` reload snapshot · `R` probe all providers · `p` pause/resume auto-refresh · `s` open/close the Polling Settings panel (`↑`/`↓` or `j`/`k` select row, `-`/`+` or `[`/`]` adjust, `l`/`Space` cycle lanes on a lane row or toggle the guard on a [proxy row](#per-provider-local-proxy-guard), `r` restores defaults, `0` types a digit on proxy rows and restores defaults elsewhere, `s`/`Esc` back) · `v` compact/full view · `Tab` / `[` / `]` switch routing tabs & pools (when bridge is active) · `q` / `Esc` quit.
+| TUI Context | Controls |
+|---|---|
+| Start | `ai-quota-tui` opens the live view. Use `--once` for one frame or `--compact` for a smaller view. |
+| Dashboard | `r` reloads the snapshot, `R` probes all providers, `p` pauses or resumes polling, `v` changes view and `q` or `Esc` quits. |
+| Accounts and routing | `,` / `.` switch accounts and `a` opens account details. With the bridge active, `Tab` / `[` / `]` switch panels or pools, `/` cycles roles and `m` opens the editor. |
+| Settings | `s` opens settings, `g` cycles languages. Select with `↑` / `↓` or `j` / `k`, adjust with `-` / `+` or `[` / `]`. Return with `s` or `Esc`. |
+| Settings rows | `l` or `Space` cycles lanes or toggles the proxy. `r` restores defaults. `0` types a digit on proxy rows and restores defaults elsewhere. |
 
 </details>
 
-## Hot Collection Config (`~/.config/ai-quota-hud/daemon-config.json`)
-
-Polling lanes and intervals (`polling_lanes`), provider assignments (`provider_lanes`), local proxy settings (`proxy`), timeouts and retries live in one hot-reloadable file. The daemon exports `provider_registry` in each snapshot so HUD and TUI sync dynamically with registered plugins, and re-reads the config between polls. **Changing polling settings requires no LaunchAgent restart.**
-
-### Per-Provider Local Proxy Guard
-
-Each provider has its own switch and port. The guard is off by default, so polling follows your system network settings. When enabled, the daemon uses an HTTP `CONNECT` tunnel through `127.0.0.1:<port>` and sets the same local proxy for command-line tools. **If the port is unreachable, polling fails closed. The daemon skips providers on that port, keeps their last readings and never falls back to a direct connection.** Providers on other ports keep refreshing.
-
-- **Menu bar** — Right-click the icon, open **Polling Settings → Providers** and click **Local Proxy**. Dividers separate the providers. Each has its own switch and `127.0.0.1 : <port>` field. Enter a port or click **Read System Proxy** to copy the local HTTP or HTTPS port from macOS into the draft. Reading the port leaves the switches unchanged. Turn on the switch for your provider and click **Save Settings**. The switch stays blue when the HUD loses focus.
-- **Terminal** — Press `s` in `ai-quota-tui` and select the provider’s local proxy row. Type a port or press `p` to read the system proxy port. Press `Enter` to save it, then `Space` or `l` to enable the guard. Moving away or exiting discards an unconfirmed port.
-- **Config file** — Merge the following `proxy` entry into `~/.config/ai-quota-hud/daemon-config.json`, keeping other settings intact. Use an integer from `1` to `65535`. An omitted port defaults to `7890`. Changes take effect on the next poll.
-
-```json
-{
-  "proxy": {"codex": {"enabled": true, "port": 7892}}
-}
-```
-
-If your proxy maps different ports to fixed exit IPs in different regions, you can use `7892` for Codex and set `claude-code` to `7893`. All accounts under a provider share its port, as do both Antigravity channels. Reset Radar uses no account credentials and has no proxy switch.
-
-### Custom polling lanes
-
-- **Defaults & ranges.** Out of the box there are two lanes: `fast` (Fast, 300s / 5 min) and `slow` (Slow, 600s / 10 min). Antigravity defaults to `slow` (75s timeout, 1 retry); Codex defaults to `fast` (30s timeout, 1 retry); Bailian defaults to `fast` (30s timeout, 0 retries); other built-in providers default to `fast` (15s timeout, 0 retries). Every lane accepts **1–120 minutes (60–7200s)**, timeouts **5–180s**, and retries **0–3**. Manual refresh in the HUD dynamically scales its deadline from those configured budgets (`90s–360s`).
-- **Manage lanes in the HUD.** In **Polling Settings**, click **+ Add Lane** to add a custom lane, use the pencil icon to rename it (1–24 printable characters) or pick presets (`1`, `5`, `10`, `20`, `60` min), and adjust minutes with `−` / `+`. Deleting an unused lane removes it immediately; deleting an in-use lane prompts you inline (**Move to**) to reassign its providers first (at least one lane must remain).
-- **Provider-level dropdown assignment.** Under **Providers**, assign each provider through its **Lane** dropdown, then click **Save Settings** to hot-reload. Bindings stay keyed by `provider_id` and `lane.id`, so all channels from the same provider (such as Antigravity’s Gemini and Claude) share one polling schedule. **Restore Defaults** stages a reset back to `fast` and `slow` until you save.
-- **TUI & CLI support.** Press `s` in `ai-quota-tui` to adjust intervals (1–120 min) for all existing lanes, timeouts, and retries, and press `l` / `Space` on a lane row to cycle through existing lanes. Restoring polling defaults also turns off all proxy guards. From the CLI, run `ai-quota-daemon config get` to list lane IDs, then assign any existing lane with `--lane PROVIDER=LANE_ID`. Creating, renaming, and deleting custom lanes is done in the HUD Polling Settings page.
-- **Locking & independence.** All three interfaces share the `daemon-config.json.lock` file lock, preserve unknown keys, and never overwrite corrupt JSON. Legacy `fast_interval_sec` / `slow_interval_sec` keys remain emitted when those lanes exist. Period colors (`period-colors.json`) and custom icons are separate from collection settings, and manual refresh stays independent of auto-refresh pause.
-
-```bash
-ai-quota-daemon config get                                   # merged effective config + lane IDs + file path
-ai-quota-daemon config set --fast-interval 240 \
-    --timeout antigravity=50 --retry kimi=2 \
-    --lane bailian=slow                                      # validated, atomic write (0700 dir / 0600 file)
-ai-quota-daemon config reset                                 # restore default lanes and disable proxy guards
-```
-
-Providers accept aliases (`agy` / `bailian` / `codebuddy` / `kimi-code`) plus any valid plugin ID. `--fast-interval` and `--slow-interval` apply when the `fast` or `slow` lanes exist.
-
 ## Privacy & Security
 
-1. **Local execution.** Snapshots stay on your Mac. The app sends no telemetry. Quota checks contact the relevant providers, and external pages and scripts may use the network.
-2. **Least-Privilege Persistence**: Snapshots, polling configs, and sessions are written atomically (`0700` dir / `0600` file) under `~/.config/ai-quota-hud/`. Period colors are stored locally with the same permissions at `~/Library/Application Support/AIQuotaHUD/period-colors.json`.
-3. **Keychain Storage**: 2FA TOTP secrets are stored in macOS Keychain with in-session memory caching to minimize prompts.
-4. **Redaction & Sandbox**: Error logs redact credentials automatically, and `web_bundle` pages are strictly confined to their bundle root via `aihud-bundle://`.
+- **Network**: Quota checks contact providers. Optional plugins, web pages and scripts can also use the network.
+  FuelBar sends no telemetry.
+- **Storage**: FuelBar writes snapshots, polling settings and sessions atomically under `~/.config/ai-quota-hud/` (directory `0700`, files `0600`).
+- **Keychain**: TOTP secrets stay in macOS Keychain with an in-memory session cache to reduce prompts.
+- **Isolation**: Error logs redact credentials.
+  Local `web_bundle` pages can only access files within their bundle root via `aihud-bundle://`.
 
-## Support & Contributing
+## Support & License
 
-To give the project a **★ Star**, open [the repository](https://github.com/leo-good-staff/FuelBar) and click **Star**. The HUD and menu bar context menus, Toolbox, and terminal settings (`s` then uppercase `G`) open the same page. Only you can star it.
+[Open an issue](https://github.com/leo-good-staff/FuelBar/issues/new) with the provider and quota windows you’d like to see, or contribute a [language pack](#hot-pluggable-language-packs) as `locales/<code>.json`.
 
-[Open an issue](https://github.com/leo-good-staff/FuelBar/issues/new) to request a provider and tell us which quota windows you need. To share a translation, submit your [language pack](#hot-pluggable-language-packs) as `locales/<code>.json`.
+The HUD and menu bar context menus, Toolbox and TUI (`s` then uppercase `G`) open the [GitHub repository](https://github.com/leo-good-staff/FuelBar).
+Only you can click **Star**.
 
-## License
-
-Licensed under the [MIT License](LICENSE).
+FuelBar is available under the [MIT License](LICENSE).
