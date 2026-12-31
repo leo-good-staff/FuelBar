@@ -89,7 +89,8 @@ struct OverviewLayoutTests {
         if !ok { print("FAIL: \(message)"); failures += 1 }
     }
 
-    static func fixture(_ directory: URL, multipleAccounts: Bool = false) async throws -> DataLoader {
+    static func fixture(_ directory: URL, multipleAccounts: Bool = false,
+                        radarURL: URL = ResetRadarSnapshot.defaultURL) async throws -> DataLoader {
         let url = directory.appendingPathComponent("quota.json")
         let ids = ["codex", "agy-gemini", "agy-claude", "kimi", "alibabatokenplan", "minimax", "workbuddy"]
         let names = ["Codex", "Gemini", "Claude", "Kimi", "百炼", "MiniMax", "WorkBuddy"]
@@ -121,7 +122,7 @@ struct OverviewLayoutTests {
         let loader = DataLoader(quotaURL: url, manualSnapshotURL: directory.appendingPathComponent("manual.json"),
                                 aoURL: URL(string: "http://fixture.invalid/v1/snapshot")!,
                                 pacingConfigURL: directory.appendingPathComponent("pacing.json"),
-                                injectedSession: URLSession(configuration: config))
+                                injectedSession: URLSession(configuration: config), radarURL: radarURL)
         loader.refresh()
         for _ in 0..<150 {
             try await Task.sleep(for: .milliseconds(20))
@@ -1044,17 +1045,25 @@ struct OverviewLayoutTests {
         channel.radarExpiresAt = now.addingTimeInterval(600)
 
         func member(_ key: String, default isDefault: Bool) -> QuotaAccount {
-            QuotaAccount(id: key, name: AccountName(key, alias: key, organization: nil), claimDigest: nil,
+            QuotaAccount(id: key, name: AccountName(key, alias: "Long account display name", organization: nil), claimDigest: nil,
                          identityVerified: true, isDefault: isDefault, reading: channel, removed: false, updatedAt: nil, round: nil)
         }
         channel.accounts = [member("acc_a", default: true), member("acc_b", default: false)]
         channel.selectedKey = "acc_a"
-        let width = OverviewPlan.card.width
-        func render(_ card: ChannelQuota) async throws -> [String] {
-            let view = ProviderCard(channel: card, alert: card.alert,
-                                    account: OverviewAccount(channel: card, directory: nil),
-                                    onCycle: { _ in }, radarNow: now)
-                .frame(width: width, height: OverviewPlan.card.height)
+        let catalog = LocaleCatalog()
+        defer { L10n.install(catalog.snapshot(for: "zh-Hans")) }
+        let alert = ChannelAlert(badge: "需重登", detail: "登录已失效，请重新连接账号", isError: true)
+        let size = OverviewPlan.card
+        check(size == CGSize(width: 162, height: 94), "fixed provider dimensions")
+        func render(_ card: ChannelQuota, dark: Bool, credits: String? = nil, paired: OverviewCards.Reading? = nil,
+                    refreshing: Bool = false, expected: String?, footer: Bool = false, action: Bool = true) async throws -> CGFloat? {
+            let width: CGFloat = paired == nil ? size.width : 332
+            let provider = ProviderCard(channel: card, subTextOverride: credits, tooltipOverride: "base",
+                                        isRefreshing: refreshing, alert: card.alert,
+                                        account: OverviewAccount(channel: card, directory: nil), paired: paired,
+                                        onCycle: { _ in }, radarNow: now)
+            let view = provider.frame(width: width, height: size.height)
+                .environment(\.colorScheme, dark ? .dark : .light)
                 .environment(\.accessibilityEnabled, true)
             let host = NSHostingView(rootView: view)
             let panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
@@ -1062,29 +1071,309 @@ struct OverviewLayoutTests {
             panel.contentView = host
             defer { panel.contentView = nil }
             panel.setContentSize(host.fittingSize)
-            try await Task.sleep(for: .milliseconds(50))
+            try await Task.sleep(for: .milliseconds(40))
             host.layoutSubtreeIfNeeded()
+            check(host.bounds.size == CGSize(width: width, height: 94), "card fits the viewport")
             let buttons = descendants(host).compactMap { $0 as? OverviewButton.Button }
-            check(buttons.count == 2 && buttons.allSatisfy { host.bounds.contains($0.convert($0.bounds, to: host)) },
-                  "radar bolt keeps both account arrows inside the narrow card")
-            return (host.accessibilityChildren() ?? []).compactMap { ($0 as AnyObject).accessibilityValue?() as String? }
+            for title in ["‹", "›"] {
+                let arrows = buttons.filter { $0.title == title }
+                check(arrows.count == (card.accounts.count > 1 ? 1 : 0) &&
+                      arrows.allSatisfy { host.bounds.contains($0.convert($0.bounds, to: host)) },
+                      "account arrow \(title) in bounds")
+            }
+            let texts = (host.accessibilityChildren() ?? []).compactMap { item -> (String, CGRect)? in
+                let node = item as AnyObject
+                guard let text = node.accessibilityValue?() as String?, let frame = node.accessibilityFrame?() else { return nil }
+                return (text, host.convert(panel.convertFromScreen(frame), from: nil))
+            }
+            let signs = buttons.filter { $0.title.isEmpty }
+            check(signs.count == (action ? 1 : 0), "only the visible official notice gets an action")
+            if let expected {
+                let frames = texts.filter { $0.0 == expected }.map(\.1)
+                check(frames.count == 1 && frames.allSatisfy { host.bounds.contains($0) && (footer ? $0.midY > 79 : $0.midY < 22) },
+                      "one \(expected) in the \(footer ? "footer" : "header")")
+                let current = card.radarSign(now: now, narrow: false) ?? paired?.channel.radarSign(now: now, narrow: false)
+                check(provider.tooltip == "base\n" + (current?.detail ?? ""), "card help appends just the selected detail")
+                if let button = signs.first {
+                    let rect = button.convert(button.bounds, to: host)
+                    check(button.toolTip == nil && button.accessibilityLabel() == current?.detail, "label without independent help")
+                    check(host.bounds.contains(rect) && (footer ? rect.height == 11 && rect.minY == 79 : rect.maxY <= 22),
+                          "action fits the sign")
+                }
+            } else {
+                let warning = (card.alert ?? paired?.alert)?.displayDetail
+                check(!texts.contains { $0.0.hasPrefix("⚡") } && provider.tooltip == ["base", warning].compactMap { $0 }.joined(separator: "\n"),
+                      "hidden notice has no label")
+            }
+            if let credits { check(texts.contains { $0.0 == credits && $0.1.midY > 79 }, "credits own their row") }
+            if let warning = card.alert ?? paired?.alert {
+                check(provider.tooltip?.contains(warning.displayDetail) == true, "alert help retained")
+                check(texts.contains { $0.0 == "!" || $0.0 == warning.displayBadge } == !refreshing,
+                      "refresh wins over alert, alert over radar")
+            }
+            return texts.first { $0.0.hasPrefix("· ") }?.1.width
         }
-        let narrowTexts = try await render(channel)
-        check(narrowTexts.contains("⚡") && !narrowTexts.contains { $0.contains("14h22m") },
-              "multi-account narrow header shows only the bolt")
-        check(narrowTexts.contains { $0.hasPrefix("⚡") && $0.count == 1 }, "bolt is a single glyph")
+        var plain = channel
+        plain.radarEvent = nil
+        var soon = channel
+        soon.radarEvent = RadarOfficialEvent(eventID: "soon", kind: "advance_notice_tbd", targetAt: nil,
+                                             occurredAt: nil, untilAt: now.addingTimeInterval(600))
+        var single = soon
+        single.accounts = []
+        single.selectedKey = nil
+        for code in ["zh-Hans", "en"] {
+            L10n.install(catalog.snapshot(for: code))
+            let label = code == "en" ? "⚡ Soon" : "⚡ 即将重置"
+            for dark in [false, true] {
+                let normal = try await render(plain, dark: dark, expected: nil, action: false)
+                let shown = try await render(soon, dark: dark, expected: label, footer: true)
+                check(normal != nil && normal == shown, "footer consumes no title width in \(code)")
+                _ = try await render(channel, dark: dark, expected: "⚡ 14h22m", footer: true)
+                _ = try await render(soon, dark: dark, credits: "87/100", expected: "⚡")
+                _ = try await render(single, dark: dark, expected: label)
+                _ = try await render(plain, dark: dark, paired: .init(channel: single, alert: nil), expected: label)
+                _ = try await render(channel, dark: dark, paired: .init(channel: single, alert: nil), expected: "⚡ 14h22m")
+            }
+        }
         var alerted = channel
-        alerted.alert = ChannelAlert(badge: "需重登", detail: "登录已失效，请重新连接账号", isError: true)
-        let alertTexts = try await render(alerted)
-        check(!alertTexts.contains("⚡") && (alertTexts.contains("!") || alertTexts.contains("需重登")),
-              "alert badge outranks the radar sign")
-        // R1-P1-2: a silent refill on the same narrow card also collapses to the single bolt.
+        alerted.alert = alert
+        _ = try await render(alerted, dark: false, expected: nil, action: false)
+        _ = try await render(channel, dark: false, paired: .init(channel: single, alert: alert), expected: nil, action: false)
+        _ = try await render(alerted, dark: false, refreshing: true, expected: nil, action: false)
         var refilled = channel
-        refilled.radarEvent = nil
         refilled.justResetUntil = now.addingTimeInterval(600)
-        let refilledTexts = try await render(refilled)
-        check(refilledTexts.contains("⚡") && !refilledTexts.contains(L10n.tr("已重置")),
-              "narrow header collapses 已重置 to the bolt")
+        _ = try await render(refilled, dark: false, expected: "Reset", footer: true, action: false)
+        refilled.radarEvent = nil
+        _ = try await render(refilled, dark: false, expected: "Reset", footer: true, action: false)
+        var recent = channel
+        recent.radarEvent = RadarOfficialEvent(eventID: "latest", kind: "recent_reset", targetAt: nil, occurredAt: now)
+        _ = try await render(recent, dark: false, expected: "Reset", footer: true)
+        var deadline = channel
+        deadline.radarEvent = RadarOfficialEvent(eventID: "redeem", kind: "banked_deadline",
+                                                 targetAt: now.addingTimeInterval(51720), occurredAt: nil)
+        _ = try await render(deadline, dark: false, expected: "⚡ 14h22m", footer: true)
+    }
+
+    static func radarWindowTests() async throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("reset-radar.json")
+        let source = "https://x.com/example/status/1234567890123456789"
+        let stamp = ISO8601DateFormatter()
+        func write(_ key: String, url: String? = nil, seconds: TimeInterval = 300) throws {
+            let now = Date()
+            let published = stamp.string(from: now.addingTimeInterval(-5))
+            var event = ["kind": "advance_notice_tbd", "event_id": key,
+                         "until_at": stamp.string(from: now.addingTimeInterval(seconds))]
+            if let url {
+                event["url"] = url
+                event["published_at"] = published
+                event["summary"] = "**Tomorrow** = Reset"
+            }
+            let root: [String: Any] = ["schema_version": 1, "generated_at": published,
+                "expires_at": stamp.string(from: now.addingTimeInterval(600)),
+                "channels": ["codex": ["official_event": event],
+                             "agy-claude": ["official_event": ["event_id": "second", "kind": "recent_reset",
+                                                               "occurred_at": published, "summary": "second column"]]]]
+            try JSONSerialization.data(withJSONObject: root).write(to: file, options: .atomic)
+        }
+        try write("first", url: source + "?tracking=1#part")
+        let loader = try await fixture(dir, multipleAccounts: true, radarURL: file)
+        loader.start()
+        defer { loader.stop() }
+        let state = HUDState(defaults: LayoutDefaults())
+        state.observeOverview(loader)
+        let root = HUDRootView(loader: loader, state: state,
+            toolboxModel: ToolboxModel(store: ToolboxStore(fileURL: dir.appendingPathComponent("tools.json"))),
+            totpModel: TOTPModel(store: EmptyAccounts()),
+            daemonSettingsModel: DaemonSettingsModel(
+                store: DaemonConfigStore(fileURL: dir.appendingPathComponent("daemon.json")), snapshotURL: nil),
+            prefs: UIPreferencesStore(home: dir.appendingPathComponent("ui")))
+        let host = DraggableHostingView(rootView: root.environment(\.accessibilityEnabled, true))
+        loader.observePreferences(root.prefs)
+        let panel = HUDPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
+                             backing: .buffered, defer: false)
+        var opened: [URL] = []
+        panel.openAnnouncement = { opened.append($0); return false }
+        panel.isMovableByWindowBackground = true
+        panel.becomesKeyOnlyIfNeeded = true
+        OverviewInput(session: state.overview, viewport: state.viewport).attach(to: panel)
+        panel.contentView = host
+        panel.alphaValue = 0
+        panel.setFrameOrigin(CGPoint(x: -50000, y: -50000))
+        panel.order(.below, relativeTo: 0)
+        defer { panel.orderOut(nil); panel.contentView = nil }
+        func settle() async throws {
+            try await Task.sleep(for: .milliseconds(100))
+            panel.setContentSize(host.fittingSize)
+            host.layoutSubtreeIfNeeded()
+        }
+        var child: NSWindow? { panel.childWindows?.first }
+        func button(_ window: NSWindow?, _ label: String) -> OverviewButton.Button? {
+            guard let view = window?.contentView else { return nil }
+            return descendants(view).compactMap { $0 as? OverviewButton.Button }.first { $0.accessibilityLabel() == label }
+        }
+        func content() -> [String] {
+            // The child has its own SwiftUI environment, like CapsuleCardPanel.
+            guard let mounted = child?.contentView as? NSHostingView<RadarNoticeDetail> else { return [] }
+            let sample = NSHostingView(rootView: mounted.rootView.environment(\.accessibilityEnabled, true))
+            let window = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
+                                 backing: .buffered, defer: false)
+            window.contentView = sample
+            defer { window.contentView = nil }
+            window.setContentSize(sample.fittingSize)
+            sample.layoutSubtreeIfNeeded()
+            return (sample.accessibilityChildren() ?? []).compactMap { ($0 as AnyObject).accessibilityValue?() as String? }
+        }
+        let detail = L10n.tr("官方已预告重置（时间待定）")
+        func click(_ label: String, in window: NSWindow?) async throws {
+            guard let window, let target = button(window, label) else {
+                check(false, "missing announcement control \(label)")
+                return
+            }
+            let point = target.convert(CGPoint(x: target.bounds.midX, y: target.bounds.midY), to: nil)
+            func event(_ type: NSEvent.EventType) -> NSEvent {
+                NSEvent.mouseEvent(with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                                   windowNumber: window.windowNumber, context: nil, eventNumber: 1,
+                                   clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0)!
+            }
+            let parentOrigin = panel.frame.origin
+            let down = event(.leftMouseDown)
+            check(!window.isKeyWindow && !NSApp.isActive && target.acceptsFirstMouse(for: down) &&
+                  !target.mouseDownCanMoveWindow, "inactive first click is not a drag")
+            NSApp.postEvent(event(.leftMouseUp), atStart: true)
+            window.sendEvent(down)
+            _ = NSApp.nextEvent(matching: .leftMouseUp, until: .distantPast, inMode: .default, dequeue: true)
+            try await Task.sleep(for: .milliseconds(50))
+            check(!NSApp.isActive && !window.isKeyWindow && panel.frame.origin == parentOrigin,
+                  "announcement control keeps focus and parent position")
+        }
+        func present() async throws {
+            try await click(detail, in: panel)
+            check(child?.isVisible == true, "official notice is visible before testing dismissal")
+        }
+        try await settle()
+        try await present()
+        guard let first = child else { check(false, "first mouse opens detail"); return }
+        check(panel.childWindows?.count == 1 && !first.canBecomeKey && !first.canBecomeMain &&
+              first.styleMask.contains(.nonactivatingPanel) && !first.ignoresMouseEvents &&
+              first.level == panel.level && opened.isEmpty, "one interactive nonactivating child only")
+        check(content().contains(detail) && content().contains("**Tomorrow** = Reset") &&
+              content().contains { $0.hasPrefix("发布于 ") }, "verbatim same-source summary and local date")
+        let open = L10n.tr("打开公告")
+        if let action = button(first, open) {
+            let point = action.convert(CGPoint(x: action.bounds.midX, y: action.bounds.midY), to: nil)
+            first.sendEvent(NSEvent.mouseEvent(with: .mouseMoved, location: point, modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: first.windowNumber,
+                context: nil, eventNumber: 0, clickCount: 0, pressure: 0)!)
+        }
+        check(first === child && opened.isEmpty, "moving into child keeps it open without navigation")
+        try await click(open, in: first)
+        check(opened.map(\.absoluteString) == [source] && content().contains(L10n.tr("无法打开公告")),
+              "one sanitized open attempt with visible failure")
+        // Let the test preference take precedence over the build script's forced start language.
+        let language = ProcessInfo.processInfo.environment["AI_QUOTA_LANG"]
+        unsetenv("AI_QUOTA_LANG")
+        defer { if let language { setenv("AI_QUOTA_LANG", language, 1) } }
+        try root.prefs.select("en")
+        try await settle()
+        let translated = content()
+        check(child === first && button(first, "Open announcement") != nil && translated.contains("**Tomorrow** = Reset") &&
+              translated.contains("Official reset announced (time TBD)") && translated.contains("Could not open announcement") &&
+              translated.contains { $0.hasPrefix("Published ") }, "live language change preserves summary and refreshes detail")
+        try root.prefs.select("zh-Hans")
+        try await settle()
+        try await click(L10n.tr("关闭"), in: first)
+        check(child == nil && !first.isVisible, "close detaches child")
+        try await present()
+        try await click(detail, in: panel)
+        check(child == nil, "repeat toggles off")
+        try await present()
+        try await click(L10n.tr("已重置"), in: panel)
+        check(panel.childWindows?.count == 1 && content().contains("second column") && button(child, open) == nil,
+              "switching to the merged card follows its secondary column")
+        panel.setFrameOrigin(panel.frame.origin.applying(CGAffineTransform(translationX: 1, y: 1)))
+        try await settle()
+        check(child == nil, "parent movement closes")
+        try await present()
+        try await click(L10n.tr("下一个账号"), in: panel)
+        try await settle()
+        check(child == nil, "switching account closes")
+        try await present()
+        state.overview.begin()
+        try await settle()
+        check(child == nil && button(panel, detail) == nil, "editing removes notice hit area")
+        state.overview.cancel()
+        try await settle()
+        try await present()
+        state.collapsed = true
+        try await settle()
+        check(child == nil, "collapse dismisses")
+        state.collapsed = false
+        try await settle()
+        try await present()
+        state.activePage = .totp
+        try await settle()
+        check(child == nil, "page switch dismisses")
+        state.activePage = .overview
+        try await settle()
+        try await present()
+        panel.orderOut(nil)
+        check(child == nil, "orderOut dismisses")
+        panel.order(.below, relativeTo: 0)
+        try await settle()
+        try await present()
+        try write("legacy")
+        try await settle()
+        check(child == nil, "same kind but new event dismisses")
+        try await present()
+        check(content().contains(detail) && button(child, open) == nil, "legacy notice has only its description")
+        try write("bad", url: "https://%78.com/bad")
+        try await settle()
+        try await present()
+        check(child != nil && button(child, open) == nil && opened.count == 1, "bad link has no action")
+        let removed = Date()
+        try fm.removeItem(at: file)
+        while child != nil && Date().timeIntervalSince(removed) < 1 { try await Task.sleep(for: .milliseconds(20)) }
+        check(child == nil && Date().timeIntervalSince(removed) <= 1, "file revocation dismisses within one second")
+        try write("scroll", url: source)
+        state.overview.setSafe(CGRect(x: 0, y: 0, width: 400, height: 300))
+        try await settle()
+        try await present()
+        guard let scroll = state.viewport.scrollView else { check(false, "scrollable overview"); return }
+        scroll.contentView.scroll(to: CGPoint(x: 0, y: scroll.documentView!.bounds.height - scroll.contentSize.height))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        try await settle()
+        check(child == nil, "scrolling anchor out of sight closes")
+        scroll.contentView.scroll(to: .zero)
+        scroll.reflectScrolledClipView(scroll.contentView)
+        try await settle()
+        try await present()
+        panel.contentView = nil
+        try await settle()
+        check(child == nil, "anchor removal dismisses")
+        panel.contentView = host
+        try await settle()
+        try write("expiry", url: source, seconds: 3)
+        try await settle()
+        try await present()
+        guard let until = loader.radar?.channels["codex"]?.officialEvent?.untilAt else {
+            check(false, "short-lived notice loaded"); return
+        }
+        let stale = button(child, open)
+        while Date() < until { try await Task.sleep(for: .milliseconds(20)) }
+        stale?.performClick(nil)
+        check(stale != nil && opened.count == 1, "opening rechecks expiry between clock ticks")
+        try write("silent", url: source, seconds: 3)
+        try await settle()
+        try await present()
+        guard let expiry = loader.radar?.channels["codex"]?.officialEvent?.untilAt else {
+            check(false, "quiet notice loaded"); return
+        }
+        while child != nil && Date().timeIntervalSince(expiry) < 10 { try await Task.sleep(for: .milliseconds(30)) }
+        check(child == nil && Date().timeIntervalSince(expiry) <= 10 && opened.count == 1, "silent expiry on the existing 10s clock")
     }
 
     static func radarMaskBeforeBridgeReplyTests() async throws {
@@ -1521,6 +1810,7 @@ struct OverviewLayoutTests {
         try preferenceTests()
         modelTests()
         try await radarHeaderTests()
+        try await radarWindowTests()
         try await radarMaskBeforeBridgeReplyTests()
         try await radarLateEarlyWindowReplyTests()
         try await radarMissingSidecarDoesNotSpinTests()

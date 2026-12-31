@@ -20,6 +20,7 @@ import stat
 import sys
 import threading
 import time
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -87,9 +88,57 @@ def _published_time(text: str) -> str | None:
         return None
 def _xml_child_text(item: ET.Element, name: str) -> str:
     return next(("".join(child.itertext()) for child in item if child.tag.rsplit("}", 1)[-1].lower() == name.lower()), "")
-def _event(event_id, kind, providers, source, *, published=None, scheduled=None, deadline=None, occurred=None):
+
+_NOTICE_HOSTS = {"reset-tracker.com", "x.com", "twitter.com", "theresetwars.com"}
+_SENSITIVE = re.compile(
+    r"(?<![\w-])(?:api[_-]?key|secret|token|password|passwd|pwd|auth|credential|access[_-]?key|client[_-]?secret)\s*[:=]"
+    r"|\bbearer\b|(?<![a-z0-9])(?:sk-|sess_|gh[pousr]_|github_pat_)[a-z0-9_-]+"
+    r"|eyj[a-z0-9_-]+\.[a-z0-9_-]+|[0-9a-f]{16}", re.I,
+)
+
+def _notice_summary(text):
+    if not isinstance(text, str):
+        return None
+    text = text.replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    text = "".join(c for c in text if unicodedata.category(c) not in ("Cc", "Cf", "Cs"))
+    if _SENSITIVE.search(text) or re.search(r"\S@\S|://|www\.|[\w-]\.[a-z]{2,}\b", text, re.I):
+        return None
+    text = " ".join(word for word in text.split() if not re.fullmatch(r"@\w+", word))
+    return text[:160] if text and "@" not in text else None
+
+def _notice_url(value):
+    if not isinstance(value, str):
+        return None
+    try:
+        decoded = urllib.parse.unquote(value, errors="strict")
+        if "%" in decoded or "\\" in decoded:
+            return None
+        if any(c.isspace() or unicodedata.category(c) in ("Cc", "Cf", "Cs") for c in decoded):
+            return None
+        parts = urllib.parse.urlsplit(value)
+    except ValueError:
+        return None
+    host = parts.netloc.lower()
+    if parts.scheme != "https" or not parts.netloc.isascii() or host not in _NOTICE_HOSTS:
+        return None
+    for path in (parts.path, urllib.parse.unquote(parts.path)):
+        if host in ("x.com", "twitter.com") and re.fullmatch(r"/[a-zA-Z0-9_]+/status/[0-9]+", path):
+            path = path.rpartition("/")[0]
+        if "@" in path or _SENSITIVE.search(path):
+            return None
+    return f"https://{host}{parts.path}"
+
+def _event(event_id, kind, providers, source, *, published=None, scheduled=None, deadline=None, occurred=None,
+           until=None, text=None, url=None, page=None):
+    details = {}
+    if source == "status" and kind in ("advance_notice", "advance_notice_tbd"):
+        if summary := _notice_summary(text):
+            details["summary"] = summary
+        if link := _notice_url(url) or _notice_url(page):
+            details["url"] = link
     return {"event_id": event_id, "kind": kind, "providers": providers, "source": source, "published_at": published,
-            "scheduled_reset_at": scheduled, "redeem_deadline_at": deadline, "occurred_at": occurred}
+            "scheduled_reset_at": scheduled, "redeem_deadline_at": deadline, "occurred_at": occurred,
+            **({"until_at": until} if until is not None else {}), **details}
 
 def parse_rss_feed(raw: bytes, *, now: float) -> list[dict]:
     root = ET.fromstring(decode_and_guard_rss_xml(raw))
@@ -124,27 +173,28 @@ def parse_rss_feed(raw: bytes, *, now: float) -> list[dict]:
 def _safe_event_id(value) -> str | None:
     if not isinstance(value, str) or not (text := value.strip()):
         return None
-    if re.fullmatch(_LABS + r":(?:advance_notice|banked|global|reset):\d{4}-\d{2}-\d{2}", text):
+    if re.fullmatch(_LABS + r":(?:advance_notice(?:_tbd)?|banked|global|reset):\d{4}-\d{2}-\d{2}", text):
         return text
     if not re.fullmatch(r"[A-Za-z0-9_.:-]{1,80}", text) or re.search(r"[0-9a-fA-F]{16}", text):
         return "evt-" + _continuity_token(text).rstrip("=")
     return text
 
 def parse_status_json(raw: bytes, *, now: float) -> list[dict]:
+    return _status_events(raw, now)[0]
+def _status_events(raw: bytes, now: float) -> tuple[list[dict], bool]:
     document = json.loads(_decode_utf8(raw))
     if not isinstance(document, dict) or not isinstance(document.get("products"), dict):
         raise ValueError("status JSON products must be an object")
-    events, notices = [], {}
+    events, notices, retry = [], {}, False
     for product_key, product in document["products"].items():
-        if not isinstance(product, dict):
-            continue
+        if not isinstance(product, dict): continue
         providers = _providers_for_lab(product_key) or _providers_for_lab(product.get("name"))
-        if not providers:
-            continue
+        if not providers: continue
         canonical = "antigravity" if "agy-gemini" in providers else providers[0]
         latest = product.get("latestEvent") if isinstance(product.get("latestEvent"), dict) else {}
-        announced = _parse_timestamp(latest.get("announcedAt"), explicit_zone=True)
-        published = _utc_iso(announced) if announced is not None else None
+        stamps = (product.get("latestResetAt"), latest.get("completedAt"), latest.get("announcedAt"))
+        times = [_parse_timestamp(t, explicit_zone=True) for t in stamps]
+        published = _utc_iso(times[2]) if times[2] else None
         if latest.get("type") == "banked":
             # Card issuance also updates latestResetAt but does not fulfill a reset notice.
             date = latest.get("at")
@@ -158,29 +208,41 @@ def parse_status_json(raw: bytes, *, now: float) -> list[dict]:
                 deadline_iso = _utc_iso(deadline)
                 event_id = _safe_event_id(f"{canonical}:banked:{date or (published or deadline_iso)[:10]}")
                 events.append(_event(event_id, "banked", providers, "status", published=published, deadline=deadline_iso))
-        elif latest.get("type") in (None, "reset", "global"):
-            reset = product.get("latestResetAt") or latest.get("completedAt") or latest.get("announcedAt")
-            reset_ts = _parse_timestamp(reset, explicit_zone=True)
-            if reset_ts is not None and reset_ts <= now:
-                occurred = _utc_iso(reset_ts)
-                event_id = _safe_event_id(f"{canonical}:reset:{occurred[:10]}")
-                events.append(_event(event_id, "global", providers, "status", published=published, occurred=occurred))
-
+        else:
+            retry |= any(t is not None and now < t <= now + _CLOCK_SKEW_RETRY_SEC for t in times)
+            reset = next((t for raw_time, t in zip(stamps, times) if raw_time), None)
+            if latest.get("type") in (None, "reset", "global") and reset and reset <= now:
+                occurred = _utc_iso(reset)
+                events.append(_event(f"{canonical}:reset:{occurred[:10]}", "global", providers, "status",
+                                     published=published, occurred=occurred))
         scheduled = product.get("scheduledReset")
         if not isinstance(scheduled, dict) or scheduled.get("kind") not in (None, "reset", "global", "advance_notice"):
             continue
-        target = (_parse_timestamp(scheduled.get("scheduledAt"), explicit_zone=True)
-                  or _parse_timestamp(scheduled.get("estimatedWindowEnd"), explicit_zone=True))
-        if target is None or target <= now:
-            continue
+        exact, estimate = scheduled.get("scheduledAt"), scheduled.get("estimatedWindowEnd")
         published_ts = _parse_timestamp(scheduled.get("publishedAt"), explicit_zone=True)
-        published_iso = _utc_iso(published_ts) if published_ts is not None else None
-        target_iso = _utc_iso(target)
-        event_id = _safe_event_id(f"{canonical}:advance_notice:{(published_iso or target_iso)[:10]}")
-        if event_id not in notices or target_iso < notices[event_id]["scheduled_reset_at"]:
-            notices[event_id] = _event(event_id, "advance_notice", providers, "status",
-                                       published=published_iso, scheduled=target_iso)
-    return events + list(notices.values())
+        published_iso = _utc_iso(published_ts) if published_ts else None
+        until = target_iso = None
+        if exact is None and estimate is None:
+            if published_ts is None or not published_ts <= now < published_ts + _TBD_NOTICE_TTL_SEC:
+                retry |= published_ts is not None and now < published_ts <= now + _CLOCK_SKEW_RETRY_SEC
+                continue
+            kind = "advance_notice_tbd"
+            until = _utc_iso(published_ts + _TBD_NOTICE_TTL_SEC)
+        else:
+            target = _parse_timestamp(exact, explicit_zone=True) or _parse_timestamp(estimate, explicit_zone=True)
+            if target is None or target <= now: continue
+            kind = "advance_notice"
+            target_iso = _utc_iso(target)
+        event_id = f"{canonical}:{kind}:{(published_iso or target_iso)[:10]}"
+        previous = notices.get(event_id)
+        if previous and until and until <= previous["until_at"]:
+            continue
+        if previous and target_iso and target_iso >= previous["scheduled_reset_at"]:
+            continue
+        notices[event_id] = _event(event_id, kind, providers, "status", published=published_iso,
+                                   scheduled=target_iso, until=until, text=scheduled.get("text"),
+                                   url=scheduled.get("url"), page=product.get("pageUrl"))
+    return events + list(notices.values()), retry
 
 def parse_resets_json(raw: bytes, *, now: float) -> list[dict]:
     document = json.loads(raw.decode("utf-8", errors="strict"))
@@ -294,51 +356,49 @@ def _long_window_slot(gauge: dict, period_id: str) -> str | None:
 def _normalize_external_events(events: list[dict], now: float) -> list[dict]:
     candidates, latest_reset = [], {}
     for event in events if isinstance(events, list) else []:
-        if not isinstance(event, dict) or event.get("kind") not in {"advance_notice", "banked", "global"}:
+        if not isinstance(event, dict) or event.get("kind") not in {"advance_notice", "advance_notice_tbd", "banked", "global"}:
             continue
         event_id = _safe_event_id(event.get("event_id"))
         raw_providers = event.get("providers") if isinstance(event.get("providers"), list) else []
         providers = [p for p in raw_providers if p in _ALLOWED_PROVIDERS]
-        if event_id is None or not providers:
-            continue
+        if event_id is None or not providers: continue
         def norm_time(field: str) -> float | None:
             return _parse_timestamp(event.get(field), explicit_zone=True)
         kind = event["kind"]
         published = norm_time("published_at")
-        scheduled = norm_time("scheduled_reset_at") if kind != "banked" else None
+        until = norm_time("until_at") if kind == "advance_notice_tbd" else None
+        if kind == "advance_notice_tbd" and not (published and until and published <= now < until <= published + _TBD_NOTICE_TTL_SEC):
+            continue
+        scheduled = norm_time("scheduled_reset_at") if kind in ("global", "advance_notice") else None
         deadline = norm_time("redeem_deadline_at") if kind == "banked" else None
         occurred = norm_time("occurred_at") if kind == "global" else None
         if kind == "global":
-            # Count fulfilled notices even after the six-hour card expires.
-            for reset in (scheduled, occurred):
-                if reset is not None and reset <= now:
-                    for provider in providers:
-                        latest_reset[provider] = max(reset, latest_reset.get(provider, 0))
+            # Fulfilled notices stay suppressed beyond the six-hour card.
+            reset = max((t for t in (scheduled, occurred) if t and t <= now), default=0)
+            for provider in providers:
+                latest_reset[provider] = max(reset, latest_reset.get(provider, 0))
             if scheduled or (occurred and occurred > now):
                 occurred = None
-        active = scheduled or deadline or occurred
+        active = until or scheduled or deadline or occurred
         if active is None or (active <= now and (kind != "global" or now - active > 21600)):
             continue
         source = event.get("source") if event.get("source") in _PARSERS else "json"
         candidates.append(_event(event_id, kind, providers, source,
             published=_utc_iso(published) if published else None, scheduled=_utc_iso(scheduled) if scheduled else None,
-            deadline=_utc_iso(deadline) if deadline else None, occurred=_utc_iso(occurred) if occurred else None))
-    normalized = []
+            deadline=_utc_iso(deadline) if deadline else None, occurred=_utc_iso(occurred) if occurred else None,
+            until=_utc_iso(until) if until else None, text=event.get("summary"), url=event.get("url")))
     for event in candidates:
-        if event["kind"] == "advance_notice":
-            cutoff = _parse_timestamp(event["published_at"])
-            if cutoff is None and event["source"] == "status":
-                cutoff = now - 21600
+        if event["kind"] in ("advance_notice", "advance_notice_tbd"):
+            cutoff = _parse_timestamp(event["published_at"]) or (now - 21600 if event["source"] == "status" else None)
             if cutoff is not None:
                 event["providers"] = [p for p in event["providers"] if latest_reset.get(p, -math.inf) < cutoff]
-        if event["providers"]:
-            normalized.append(event)
-    return _prioritize_external_events(normalized, now)[:256]
+    return _prioritize_external_events([e for e in candidates if e["providers"]], now)[:256]
 def _external_priority(event: dict, now: float) -> tuple:
+    if event["kind"] == "advance_notice_tbd":
+        return 1, -_parse_timestamp(event["until_at"]), event["event_id"]
     active = _parse_timestamp(event["scheduled_reset_at"] or event["redeem_deadline_at"] or event["occurred_at"])
-    if active <= now:
-        return 2, -active, event["event_id"]
-    return (1 if event["kind"] == "banked" else 0), active, event["event_id"]
+    if active <= now: return 3, -active, event["event_id"]
+    return (2 if event["kind"] == "banked" else 0), active, event["event_id"]
 def _prioritize_external_events(events: list[dict], now: float) -> list[dict]:
     prioritized, remaining, covered = [], [], set()
     for event in sorted(events, key=lambda item: _external_priority(item, now)):
@@ -348,34 +408,56 @@ def _prioritize_external_events(events: list[dict], now: float) -> list[dict]:
         else:
             remaining.append(event)
     return prioritized + remaining
+
+def _compact_json(payload: dict) -> str:
+    return json.dumps(payload, ensure_ascii=True, allow_nan=False, sort_keys=True, separators=(",", ":"))
+
+def _strip_details(events, keys=("summary", "url")):
+    for event in events:
+        if isinstance(event, dict):
+            for key in keys:
+                event.pop(key, None)
+
 def _fit_state_external_cache(state: dict, now: float) -> None:
+    for entry in state["http_cache"].values():
+        if isinstance(entry, dict) and isinstance(entry.get("last_resets"), list):
+            _strip_details(entry["last_resets"])
+    if len(_compact_json(state)) <= 262144:
+        return
+    _strip_details(state["external_events"])
     state["external_events"] = _prioritize_external_events(state["external_events"], now)
-    while state["external_events"] and len(json.dumps(state, separators=(",", ":")).encode()) > 262144:
+    while state["external_events"] and len(_compact_json(state)) > 262144:
         state["external_events"].pop()
 def _project_external_events(radar: dict, events: list[dict], now: float, display_providers=None) -> None:
     for event in sorted(events, key=lambda item: _external_priority(item, now)):
         target = event["scheduled_reset_at"] or event["redeem_deadline_at"]
-        if target and _parse_timestamp(target) > now:
-            kind = "banked_deadline" if event["kind"] == "banked" else "advance_notice"
+        if event["kind"] == "advance_notice_tbd":
+            info = {"kind": "advance_notice_tbd", "target_at": None, "until_at": event["until_at"]}
+        elif target and _parse_timestamp(target) > now:
+            info = {"kind": "banked_deadline" if event["kind"] == "banked" else "advance_notice", "target_at": target}
         else:
-            kind, target = "recent_reset", None
+            info = {"kind": "recent_reset", "target_at": None}
         for provider in event["providers"]:
             if provider == "claude-code" and (display_providers is None or provider not in display_providers):
                 continue
             if display_providers is None or provider in display_providers:
                 channel = radar["channels"].setdefault(provider, {"official_event": None, "accounts": {}})
                 if channel["official_event"] is None:
-                    channel["official_event"] = {
-                        "event_id": event["event_id"], "kind": kind, "target_at": target,
-                        "occurred_at": None if target else event["occurred_at"] or event["scheduled_reset_at"],
-                    }
-            if kind == "advance_notice":
-                radar["ao_surge"]["providers"].setdefault(provider, {"target_at": target, "kind": kind})
+                    occurred = (event["occurred_at"] or target) if info["kind"] == "recent_reset" else None
+                    official = {**info, "event_id": event["event_id"], "occurred_at": occurred}
+                    if (_parse_timestamp(event["published_at"]) or math.inf) <= now:
+                        official["published_at"] = event["published_at"]
+                    official.update({key: event[key] for key in ("summary", "url") if key in event})
+                    channel["official_event"] = official
+            if info["kind"] in ("advance_notice", "advance_notice_tbd"):
+                radar["ao_surge"]["providers"].setdefault(provider, info.copy())
 
 _ALLOWED_HOSTS = {"reset-tracker.com", "theresetwars.com"}
 _EXTERNAL_SOURCES = (("rss", "https://reset-tracker.com/feed.xml"), ("status", "https://reset-tracker.com/api/v1/status.json"),
                      ("json", "https://theresetwars.com/api/resets.json"))
-_PARSER_REV = 3
+_PARSER_REV = 5
+_TBD_NOTICE_TTL_SEC = 129600
+_CLOCK_SKEW_RETRY_SEC = 300
 _PARSERS = {"rss": parse_rss_feed, "status": parse_status_json, "json": parse_resets_json}
 _VALIDATORS = (("etag", "ETag", "If-None-Match"), ("last_modified", "Last-Modified", "If-Modified-Since"))
 _REDIRECT_STATUSES = {301, 302, 303, 307, 308}
@@ -461,30 +543,25 @@ def fetch_external_events(*, now: float, prev_state: dict | None = None) -> tupl
     all_events, new_cache, degraded = [], {}, False
     for source, url in _EXTERNAL_SOURCES:
         deadline = time.monotonic() + 8.0
-        cached = previous_cache.get(source) if isinstance(previous_cache.get(source), dict) else {}
-        if cached.get("rev") != _PARSER_REV:
+        cached = previous_cache.get(source)
+        if not isinstance(cached, dict) or cached.get("rev") != _PARSER_REV:
             cached = {}
         headers = {"Accept": "application/rss+xml, application/json", "User-Agent": "ai-quota-reset-radar/1"}
-        for field, _, header in _VALIDATORS:
-            if validator := _decode_validator(cached.get(field)):
-                headers[header] = validator
+        headers.update({header: v for field, _, header in _VALIDATORS if (v := _decode_validator(cached.get(field)))})
         try:
             raw, response_headers = _open_external(url, deadline, headers, context)
-            events = _PARSERS[source](raw, now=now)
-            cache_entry = {"rev": _PARSER_REV}
-            for field, header, _ in _VALIDATORS:
-                value = response_headers.get(header)
-                if isinstance(value, str) and value:
-                    cache_entry[field] = _encode_validator(value)
-            new_cache[source] = cache_entry
+            events, retry = _status_events(raw, now) if source == "status" else (_PARSERS[source](raw, now=now), False)
+            if not retry:
+                new_cache[source] = {"rev": _PARSER_REV, **{
+                    field: _encode_validator(value) for field, header, _ in _VALIDATORS
+                    if isinstance(value := response_headers.get(header), str) and value}}
         except urllib.error.HTTPError as exc:
-            if exc.code != 304 or not cached:
+            if exc.code != 304 or not any(header in headers for _, _, header in _VALIDATORS):
                 degraded = True
                 continue
             events = [event for event in previous_events if isinstance(event, dict) and event.get("source") == source]
-            for reset in cached.get("last_resets", []):
-                if isinstance(reset, dict) and reset not in events:
-                    events.append(reset)
+            events.extend(r for r in cached.get("last_resets", []) if isinstance(r, dict)
+                          and r.get("source") == source and r.get("kind") == "global" and r not in events)
             new_cache[source] = dict(cached)
         except Exception:
             degraded = True
@@ -497,7 +574,7 @@ def fetch_external_events(*, now: float, prev_state: dict | None = None) -> tupl
                 group = tuple(event.get("providers") or ())
                 if group not in latest or stamp > latest[group][0]:
                     latest[group] = stamp, event
-        if latest and ("etag" in new_cache[source] or "last_modified" in new_cache[source]):
+        if latest and source in new_cache and new_cache[source].keys() & {"etag", "last_modified"}:
             new_cache[source]["last_resets"] = [event for _, event in latest.values()]
         all_events.extend(events)
     return all_events, "degraded" if degraded else "ok", new_cache
@@ -598,11 +675,14 @@ def evaluate_radar_snapshot(quota_doc: dict | None, external_events: list[dict],
     _project_external_events(radar, state["external_events"], now, display_providers)
     return radar, state
 
+class _RadarTooLarge(ValueError):
+    """The encoded radar document exceeds the reader's byte limit."""
+
 def write_radar_atomic(path: Path, payload: dict) -> None:
     path = Path(path)
-    encoded = json.dumps(payload, ensure_ascii=True, allow_nan=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    encoded = _compact_json(payload).encode("ascii")
     if len(encoded) > 262144:
-        raise ValueError("radar document exceeds 256 KiB")
+        raise _RadarTooLarge("radar document exceeds 256 KiB")
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
         current = path.lstat()
@@ -698,7 +778,16 @@ def _execute_once(*, offline: bool, external_data=None, now: float | None = None
             write_radar_atomic(state_path, state)
         except ValueError:
             pass
-    write_radar_atomic(radar_path, radar)
+    try:
+        write_radar_atomic(radar_path, radar)
+    except _RadarTooLarge:
+        _strip_details((channel["official_event"] for channel in radar["channels"].values()),
+                       ("published_at", "summary", "url"))
+        try:
+            write_radar_atomic(radar_path, radar)
+        except _RadarTooLarge:
+            print("reset-radar: public_sidecar_too_large", file=sys.stderr)
+            raise
     return radar
 
 def trim_error_log() -> None:
@@ -767,6 +856,8 @@ def _run_forever() -> None:
                 else:
                     external_data = (previous.get("external_events", []), previous.get("external_status", "ok"), previous.get("http_cache", {}))
                 _execute_once(offline=False, external_data=external_data)
+            except _RadarTooLarge:
+                pass  # The failed public write was logged. Keep the normal poll interval.
             finally: os.close(writer_fd)
             stop.wait(30)
     finally: os.close(run_fd)
@@ -786,10 +877,12 @@ def main(argv: list[str] | None = None) -> int:
         try:
             radar = _execute_once(offline=args.offline)
             if args.json:
-                print(json.dumps(radar, ensure_ascii=True, allow_nan=False, sort_keys=True, separators=(",", ":")))
+                print(_compact_json(radar))
             return 0
         finally:
             os.close(lock_fd)
+    except _RadarTooLarge:
+        return 1
     except (OSError, ValueError):
         print("reset-radar: operation failed", file=sys.stderr)
         return 1

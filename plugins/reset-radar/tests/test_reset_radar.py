@@ -167,6 +167,7 @@ def test_status_schedule_lights_card_and_surge(monkeypatch, exact, estimate):
     radar, state = reset_radar.evaluate_radar_snapshot({"channels": [channel([])]}, events, None, now=BEFORE_RESET)
     assert radar["channels"]["codex"]["official_event"] == {
         "event_id": "codex:advance_notice:2026-12-29", "kind": "advance_notice",
+        "published_at": "2026-12-29T00:58:05Z",
         "target_at": TARGET, "occurred_at": None,
     }
     assert radar["ao_surge"]["providers"] == {"codex": {"target_at": TARGET, "kind": "advance_notice"}}
@@ -177,6 +178,86 @@ def test_status_schedule_lights_card_and_surge(monkeypatch, exact, estimate):
     }]
 
 
+def test_tbd_projection_priority_expiry_and_provider_gating():
+    latest = {"scheduledReset": {"publishedAt": utc(NOW)}}
+    prior = scheduled_product(estimate=None, published=utc(NOW - 1))
+    prior.update(latestResetAt=utc(NOW), latestEvent={"type": "banked", "deadlineAt": utc(NOW + 30)})
+    events = reset_radar.parse_status_json(status_document(codex=latest, openai=prior, claude=latest), now=NOW)
+    assert len(events) == 3
+    radar, state = evaluate(None, events)
+    notice = {"kind": "advance_notice_tbd", "target_at": None, "until_at": utc(NOW + 129600)}
+    assert radar["ao_surge"]["providers"] == {"codex": notice}
+    assert radar["channels"]["codex"]["official_event"] == {
+        **notice, "occurred_at": None, "published_at": utc(NOW),
+        "event_id": f"codex:advance_notice_tbd:{utc(NOW)[:10]}"}
+    assert "claude-code" not in radar["channels"]
+    native, _ = evaluate({"channels": [channel([], cid="claude-code")]}, events)
+    assert native["ao_surge"]["providers"]["claude-code"] == notice
+    timed = reset_radar.parse_status_json(status_document(codex=scheduled_product(exact=utc(NOW + 90))), now=NOW)
+    assert evaluate(None, events + timed)[0]["ao_surge"]["providers"]["codex"]["kind"] == "advance_notice"
+    for offset in (129600, 129601):
+        expired, _ = reset_radar.evaluate_radar_snapshot(None, state["external_events"], None, now=NOW + offset)
+        assert expired["channels"] == {} and expired["ao_surge"]["providers"] == {}
+    for invalid in ({"published_at": utc(NOW + 1)}, {"until_at": utc(NOW + 129601)}, {"until_at": None}):
+        assert evaluate(None, [{**state["external_events"][0], **invalid}])[1]["external_events"] == []
+
+
+@pytest.mark.parametrize("published", [None, "invalid", utc(NOW)[:-1], utc(NOW + 1), utc(NOW - 129600)])
+def test_tbd_rejects_unknown_future_or_expired_publication(published):
+    raw = status_document(codex=scheduled_product(published=published, estimate=None))
+    assert reset_radar.parse_status_json(raw, now=NOW) == []
+
+
+@pytest.mark.parametrize("field", ["publishedAt", "latestResetAt", "completedAt", "announcedAt"])
+@pytest.mark.parametrize("delay", [3, 300, 301])
+def test_tbd_clock_skew_rechecks_without_losing_other_products(monkeypatch, field, delay):
+    future = utc(NOW + delay)
+    product = scheduled_product(published=future if field == "publishedAt" else utc(NOW), estimate=None)
+    if field == "latestResetAt":
+        product[field] = future
+    elif field != "publishedAt":
+        product["latestEvent"] = {"type": "global", field: future}
+    raw = status_document(codex=product, google={"latestResetAt": utc(NOW)})
+    state = {}
+    for now in (NOW, NOW + 900):
+        opener, _ = install_fake_opener(monkeypatch, {
+            RSS_URL: FakeResponse(rss_document()),
+            STATUS_URL: FakeResponse(raw, headers={"ETag": "a", "Last-Modified": "b"}),
+            "https://theresetwars.com/api/resets.json": FakeResponse(b"[]"),
+        })
+        events, status, cache = reset_radar.fetch_external_events(now=now, prev_state=state)
+        assert status == "ok"
+        radar, state = reset_radar.evaluate_radar_snapshot(None, events, state, now=now)
+        state["http_cache"] = cache
+        assert radar["channels"]["agy-gemini"]["official_event"]["kind"] == "recent_reset"
+        expected_notice = now >= NOW + delay if field == "publishedAt" else now < NOW + delay
+        assert ("codex" in radar["ao_surge"]["providers"]) == expected_notice
+        if delay == 301:
+            assert cache["status"]["etag"] and cache["status"]["last_resets"]
+            break
+        if now == NOW:
+            assert set(cache) == {"rss", "json"}
+        else:
+            request, = [req for req, _ in opener.calls if req.full_url == STATUS_URL]
+            assert not request.get_header("If-None-Match") and not request.get_header("If-Modified-Since")
+            assert cache["status"]["last_modified"] and cache["status"]["last_resets"]
+
+
+def test_tbd_fulfilled_at_publication_and_banked_clock_skew(monkeypatch):
+    notice = scheduled_product(published=utc(NOW), estimate=None)
+    raw = status_document(codex={**notice, "latestResetAt": utc(NOW)},
+                          google={**notice, "latestResetAt": utc(NOW + 3), "latestEvent": {"type": "banked"}})
+    install_fake_opener(monkeypatch, {
+        RSS_URL: FakeResponse(rss_document()), STATUS_URL: FakeResponse(raw, headers={"ETag": "a"}),
+        "https://theresetwars.com/api/resets.json": FakeResponse(b"[]"),
+    })
+    events, status, cache = reset_radar.fetch_external_events(now=NOW)
+    assert status == "ok" and cache["status"]["etag"]
+    radar, _ = evaluate(None, events)
+    assert set(radar["ao_surge"]["providers"]) == {"agy-gemini", "agy-claude"}
+    assert radar["channels"]["codex"]["official_event"]["kind"] == "recent_reset"
+
+
 def test_status_stale_schedule_with_rss_reset_and_later_announcement():
     feed = rss_document(rss_item("codex:reset:2026-12-30", "Codex reset", pub_date="Wed, 30 Dec 2026 01:37:03 GMT"))
     resets = reset_radar.parse_rss_feed(feed, now=AFTER_RESET)
@@ -185,6 +266,7 @@ def test_status_stale_schedule_with_rss_reset_and_later_announcement():
     radar, state = reset_radar.evaluate_radar_snapshot(None, stale + resets, None, now=AFTER_RESET)
     assert radar["channels"]["codex"]["official_event"] == {
         "kind": "recent_reset", "event_id": "codex:reset:2026-12-30",
+        "published_at": "2026-12-30T01:37:03Z",
         "occurred_at": "2026-12-30T01:37:03Z", "target_at": None,
     }
     assert "codex" not in radar["ao_surge"]["providers"]
@@ -196,14 +278,14 @@ def test_status_stale_schedule_with_rss_reset_and_later_announcement():
     assert radar["ao_surge"]["providers"]["codex"] == {"target_at": TARGET, "kind": "advance_notice"}
 
 
-@pytest.mark.parametrize("cached_source", ["rss", "status"])
+@pytest.mark.parametrize("cached_source", ["rss", "status", "rss_tbd"])
 def test_status_cached_reset_outlives_card_when_other_source_refreshes(monkeypatch, cached_source):
     import urllib.error
 
-    if cached_source == "rss":
+    if cached_source.startswith("rss"):
         url, other_url = RSS_URL, STATUS_URL
         reset = rss_document(rss_item("codex:reset:2026-12-30", "Codex reset", pub_date="Wed, 30 Dec 2026 01:37:03 GMT"))
-        notice = status_document(codex=scheduled_product())
+        notice = status_document(codex=scheduled_product(estimate=None if cached_source == "rss_tbd" else TARGET))
     else:
         url, other_url = STATUS_URL, RSS_URL
         reset = status_document(codex={"latestResetAt": "2026-12-30T01:37:03.000+00:00"})
@@ -219,7 +301,7 @@ def test_status_cached_reset_outlives_card_when_other_source_refreshes(monkeypat
         })
         events, status, cache = reset_radar.fetch_external_events(now=now, prev_state=state)
         assert status == "ok"
-        assert cache[cached_source]["last_resets"][0]["occurred_at"] == "2026-12-30T01:37:03Z"
+        assert cache[cached_source.removesuffix("_tbd")]["last_resets"][0]["occurred_at"] == "2026-12-30T01:37:03Z"
         if state:
             request, = [req for req, _ in opener.calls if req.full_url == url]
             assert request.get_header("If-None-Match") == "reset"
@@ -351,6 +433,7 @@ def test_status_fulfilled_schedule_suppressed_even_when_rss_fails(monkeypatch, p
     radar, state = reset_radar.evaluate_radar_snapshot(None, events, None, now=AFTER_RESET, external_status=status)
     assert radar["channels"]["codex"]["official_event"] == {
         "kind": "recent_reset", "event_id": "codex:reset:2026-12-30",
+        "published_at": "2026-12-30T01:37:03Z",
         "occurred_at": "2026-12-30T01:37:03Z", "target_at": None,
     }
     assert radar["ao_surge"]["providers"] == {}
@@ -400,6 +483,7 @@ def test_status_banked_issue_never_fulfills_an_unrelated_schedule(deadline):
     assert radar["ao_surge"]["providers"] == {"claude-code": {"target_at": TARGET, "kind": "advance_notice"}}
     radar, _ = reset_radar.evaluate_radar_snapshot(doc, [banked], None, now=AFTER_RESET)
     assert radar["channels"]["claude-code"]["official_event"]["kind"] == "banked_deadline"
+    assert radar["channels"]["claude-code"]["official_event"]["published_at"] == "2026-12-30T01:37:03Z"
     assert radar["ao_surge"]["providers"] == {}
 
 
@@ -419,16 +503,17 @@ def test_status_yearless_banked_summary_needs_event_date():
     assert reset_radar.parse_status_json(raw, now=AFTER_RESET) == []
 
 
-def test_status_posts_never_reach_events_or_disk(tmp_path, monkeypatch):
+@pytest.mark.parametrize("estimate", [TARGET, None])
+def test_status_only_sanitized_details_reach_events_and_disk(tmp_path, monkeypatch, capsys, estimate):
     import time
 
     monkeypatch.setenv("AI_QUOTA_HOME", str(tmp_path))
     monkeypatch.setattr(time, "time", lambda: BEFORE_RESET)
-    product = scheduled_product()
-    handle, link, text = "fixture_author", "https://example.invalid/post", "fixture body"
+    product = scheduled_product(estimate=estimate)
+    handle, link, text = "fixture_author", "https://example.invalid/post", "@sample Tomorrow = Reset"
     product["scheduledReset"].update(author=handle, url=link, text=text)
     product.update(latestResetAt="2026-12-29T00:00:00Z", latestEvent={
-        "type": "reset", "source": link, "sourceName": handle, "originalPosts": [text], "summary": "fixture summary",
+        "type": "reset", "source": link, "sourceName": handle, "originalPosts": ["raw post"], "summary": "fixture summary",
     })
     raw = status_document(codex=product)
     events = reset_radar.parse_status_json(raw, now=BEFORE_RESET)
@@ -439,10 +524,168 @@ def test_status_posts_never_reach_events_or_disk(tmp_path, monkeypatch):
     assert reset_radar.main(["once"]) == 0
     radar = (tmp_path / "reset-radar.json").read_text()
     state = (tmp_path / "reset-radar-state.json").read_text()
-    assert json.loads(radar)["ao_surge"]["providers"]["codex"]["target_at"] == TARGET
-    assert json.loads(state)["http_cache"]["status"]["last_resets"][0]["kind"] == "global"
-    for marker in (handle, link, text, "fixture summary"):
-        assert marker not in repr(events) + radar + state
+    assert json.loads(radar)["ao_surge"]["providers"]["codex"]["target_at"] == estimate
+    reset, = json.loads(state)["http_cache"]["status"]["last_resets"]
+    assert reset["kind"] == "global" and not {"summary", "url"} & reset.keys()
+    for notice in (events[-1], json.loads(state)["external_events"][0], json.loads(radar)["channels"]["codex"]["official_event"]):
+        assert notice["summary"] == "Tomorrow = Reset"
+        assert "url" not in notice
+    log = capsys.readouterr()
+    for marker in (handle, link, "@sample", "raw post", "fixture summary", "originalPosts"):
+        assert marker not in repr(events) + radar + state + log.out + log.err
+
+
+POST_ID = "1234567890" + "123456789"
+POST_URL = f"https://x.com/example/status/{POST_ID}"
+PRODUCT_URL = "https://reset-tracker.com/codex"
+RESETS_URL = "https://theresetwars.com/api/resets.json"
+
+
+def notice_product(text, url=None, *, estimate=TARGET, published="2026-12-29T00:58:05Z"):
+    product = scheduled_product(estimate=estimate, published=published)
+    product["scheduledReset"].update(text=text, url=url)
+    return product
+
+
+def parse_notice(product):
+    event, = reset_radar.parse_status_json(status_document(codex=product), now=BEFORE_RESET)
+    return event
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("@sample Tomorrow = Reset", "Tomorrow = Reset"),
+    ("  Re\u202eset\t@one \r\n@two  so\x01on\u200b ", "Reset soon"),
+    ("mytoken = Reset", "mytoken = Reset"),
+    ("next-token = Reset", "next-token = Reset"),
+    ("@only", None), ("one@two", None), (["text"], None), ("", None),
+    *(("🚀" * count, "🚀" * min(count, 160)) for count in (159, 160, 161)),
+])
+def test_notice_plain_text_and_unicode_scalar_limit(text, expected):
+    event = parse_notice(notice_product(text, POST_URL))
+    if expected is None:
+        assert "summary" not in event
+    else:
+        assert event["summary"] == expected
+    assert event["url"] == POST_URL
+
+
+@pytest.mark.parametrize("key", [
+    "apiKey", "api_key", "api-key", "secret", "token", "password", "passwd", "pwd", "auth",
+    "credential", "accessKey", "access_key", "access-key", "clientSecret", "client_secret", "client-secret",
+])
+@pytest.mark.parametrize("separator", [":", "="])
+def test_notice_secret_assignments_discard_whole_summary(key, separator):
+    for spelling in (key.lower(), key.upper(), key.swapcase()):
+        text = "r" * 156 + " " + spelling + " \t" + separator + " sample"
+        assert "summary" not in parse_notice(notice_product(text))
+
+
+@pytest.mark.parametrize("sensitive", [
+    "sample" + "@example.invalid", "https://example.invalid", "www.example.invalid", "example.org/news",
+    "BeArEr sample", "sk-" + "sample_value", "sess_" + "sample_value", "ghp_" + "sample" * 5,
+    "github_pat_" + "sample" * 5, "eyJ" + "sample_header.sample_body.sample_signature", "a1" * 8,
+    "se\u202ecret: sample",
+])
+def test_notice_sensitive_tail_after_scalar_limit(sensitive):
+    text = "🚀" * 161 + " Other = " + sensitive
+    assert "summary" not in parse_notice(notice_product(text))
+
+
+def test_sensitive_notice_omitted_from_events_files_and_logs(tmp_path, monkeypatch, capsys):
+    import time
+
+    monkeypatch.setenv("AI_QUOTA_HOME", str(tmp_path))
+    monkeypatch.setattr(time, "time", lambda: BEFORE_RESET)
+    sensitive = ["person" + "@example.invalid", "Other = " + "ghp_" + "sample" * 4, "api-key: sample"]
+    raw = status_document(**{
+        name: notice_product("@someone " + "x" * 161 + " " + text, "https://x.com/%74oken%3Dsample")
+        for name, text in zip(("codex", "google", "claude"), sensitive)
+    })
+    events = reset_radar.parse_status_json(raw, now=BEFORE_RESET)
+    assert len(events) == 3 and all(not {"summary", "url"} & event.keys() for event in events)
+    install_fake_opener(monkeypatch, {
+        STATUS_URL: FakeResponse(raw), RSS_URL: FakeResponse(rss_document()), RESETS_URL: FakeResponse(b"[]"),
+    })
+    assert reset_radar.main(["once", "--json"]) == 0
+    log = capsys.readouterr()
+    files = (tmp_path / "reset-radar.json").read_text() + (tmp_path / "reset-radar-state.json").read_text()
+    for marker in (*sensitive, "@someone", "https://", "sample", "x" * 160):
+        assert marker not in repr(events) + files + log.out + log.err
+
+
+@pytest.mark.parametrize("url", [
+    PRODUCT_URL, "https://theresetwars.com/resets", POST_URL, POST_URL.replace("x.com", "twitter.com"),
+])
+def test_notice_source_url_precedence_and_query_removal(url):
+    product = notice_product("Reset", url + "?tracking=drop#section")
+    product["pageUrl"] = "https://x.com/fallback"
+    assert parse_notice(product)["url"] == url
+    product["scheduledReset"].pop("url")
+    product["pageUrl"] = url + "#drop"
+    assert parse_notice(product)["url"] == url
+    scheme, _, host, path = url.split("/", 3)
+    uppercase = f"{scheme.upper()}//{host.upper()}/{path}"
+    assert parse_notice(notice_product("Reset", uppercase))["url"].lower() == url
+
+
+@pytest.mark.parametrize("url", [
+    None, 12, "//x.com/post", "http://x.com/post", "https://x.com.fake/post", "https://%78.com/post",
+    "https://reset-tracKer.com/", "https://name@x.com/", "https://x.com:443/", "https://[bad",
+    "https://x.com/\tpost", "https://x.com/a b", "https://x.com/\\post", "https://x.com/\u202e",
+    "https://x.com/%0a", "https://x.com/%E2%80%AE", "https://x.com/%5c", "https://x.com/%250A",
+    "https://x.com/%ff", "https://x.com/%0G", "https://x.com/post?drop=%0d",
+    "https://x.com/user%40example.invalid", "https://x.com/to%6ben%3Dsample",
+    "https://x.com/" + "sk-" + "sample_value", "https://x.com/else/" + POST_ID,
+    POST_URL.replace("x.com", "reset-tracker.com"), POST_URL + "a", POST_URL + "/other",
+    POST_URL.replace("example", "ab" * 8),
+])
+def test_notice_unsafe_url_falls_back_or_is_omitted(url):
+    product = notice_product("Reset", url)
+    assert "url" not in parse_notice(product)
+    assert parse_notice({**product, "pageUrl": PRODUCT_URL})["url"] == PRODUCT_URL
+
+
+@pytest.mark.parametrize("estimate,other", [(TARGET, "2026-12-30T09:00:00Z"), (None, None)])
+def test_notice_same_day_replacement_is_whole_and_routing_is_unchanged(estimate, other):
+    loser = notice_product("Old", POST_URL, estimate=other, published="2026-12-29T00:30:00Z")
+    winner = notice_product("New", estimate=estimate)
+    for products in (dict(openai=loser, codex=winner), dict(codex=winner, openai=loser)):
+        event, = reset_radar.parse_status_json(status_document(**products), now=BEFORE_RESET)
+        assert event["summary"] == "New" and "url" not in event
+    doc = {"channels": [channel([gauge(reset=BEFORE_RESET + 7200)])]}
+    baseline = parse_notice(scheduled_product(estimate=estimate))
+    rich = {**event, "url": POST_URL}
+    reset = {"source": "rss", "event_id": "reset", "providers": ["codex"], "kind": "global",
+             "occurred_at": event["published_at"]}
+    for now, extra in ((BEFORE_RESET, []), (BEFORE_RESET, [reset]), (BEFORE_RESET + 129600, [])):
+        plain, _ = reset_radar.evaluate_radar_snapshot(doc, [baseline, *extra], None, now=now)
+        detailed, _ = reset_radar.evaluate_radar_snapshot(doc, [rich, *extra], None, now=now)
+        assert plain["ao_surge"] == detailed["ao_surge"]
+        if extra or now != BEFORE_RESET:
+            assert plain == detailed and not detailed["ao_surge"]["providers"]
+
+
+def test_same_day_notice_dedup_precedes_second_precision_expiry():
+    now = BEFORE_RESET + 0.1
+    early = notice_product("First", POST_URL, estimate="2026-12-29T15:00:00.900Z")
+    later = notice_product("Second", PRODUCT_URL)
+    events = reset_radar.parse_status_json(status_document(openai=later, codex=early), now=now)
+    assert [event["scheduled_reset_at"] for event in events] == ["2026-12-29T15:00:00Z"]
+    radar, _ = reset_radar.evaluate_radar_snapshot(None, events, None, now=now)
+    assert not radar["ao_surge"]["providers"]
+
+
+def test_later_status_cannot_enrich_winning_rss_or_undetected_provider():
+    rss = rss_document(rss_item("codex:advance_notice:2026-12-29", "2026-12-29T18:00:00Z", pub_date=""))
+    product = notice_product("Later", POST_URL)
+    events = reset_radar.parse_status_json(status_document(codex=product, claude=product), now=BEFORE_RESET)
+    events.extend(reset_radar.parse_rss_feed(rss, now=BEFORE_RESET))
+    radar, _ = reset_radar.evaluate_radar_snapshot(None, events, None, now=BEFORE_RESET)
+    assert set(radar["channels"]) == set(radar["ao_surge"]["providers"]) == {"codex"}
+    assert radar["channels"]["codex"]["official_event"] == {
+        "kind": "advance_notice", "target_at": "2026-12-29T18:00:00Z",
+        "event_id": "codex:advance_notice:2026-12-29", "occurred_at": None,
+    }
 
 
 def test_decode_rss_accepts_utf8_bom_and_ascii_declaration():
@@ -576,6 +819,7 @@ def test_rss_live_reset_uses_past_publication_for_six_hour_card_only(action):
     for provider in ("agy-gemini", "agy-claude"):
         assert radar["channels"][provider]["official_event"] == {
             "event_id": event_id, "kind": "recent_reset", "target_at": None, "occurred_at": occurred,
+            "published_at": occurred,
         }
     expired, _ = reset_radar.evaluate_radar_snapshot(
         None, state["external_events"], state, now=datetime.fromisoformat(occurred).timestamp() + 21601
@@ -626,6 +870,7 @@ def test_rss_live_banked_deadline_lights_codex_and_detected_claude_code_only(tex
     assert set(radar["channels"]) == {"codex"}
     assert radar["channels"]["codex"]["official_event"] == {
         "event_id": "codex:banked:2026-12-21", "kind": "banked_deadline", "target_at": deadline, "occurred_at": None,
+        "published_at": "2026-12-21T12:00:00Z",
     }
     assert radar["ao_surge"]["providers"] == {}
     codex_event = radar["channels"]["codex"]["official_event"]
@@ -926,6 +1171,7 @@ def test_shared_baseline_fixture_matches_frozen_sidecar_exactly():
             "codex": {
                 "official_event": {
                     "event_id": "openai:advance_notice:2026-12-29",
+                    "published_at": "2026-12-29T05:00:00Z",
                     "kind": "advance_notice",
                     "target_at": "2026-12-29T18:00:00Z",
                     "occurred_at": None,
@@ -946,6 +1192,7 @@ def test_shared_baseline_fixture_matches_frozen_sidecar_exactly():
             "agy-claude": {
                 "official_event": {
                     "event_id": "google:banked:2026-12-29",
+                    "published_at": "2026-12-29T05:00:00Z",
                     "kind": "banked_deadline",
                     "target_at": "2026-12-29T20:00:00Z",
                     "occurred_at": None,
@@ -1013,6 +1260,155 @@ def test_atomic_write_rejects_symlink_without_touching_target(tmp_path):
 def test_atomic_write_rejects_oversized_document(tmp_path):
     with pytest.raises(ValueError):
         reset_radar.write_radar_atomic(tmp_path / "reset-radar.json", {"data": "x" * 262144})
+
+
+def compact_size(payload):
+    return len(json.dumps(payload, ensure_ascii=True, separators=(",", ":")).encode())
+
+
+def sized_sidecar(tmp_path, monkeypatch, size):
+    """Fill a real snapshot with local accounts until its projected sidecar has the requested byte size."""
+    import time
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("AI_QUOTA_HOME", str(tmp_path))
+    monkeypatch.setattr(time, "time", lambda: BEFORE_RESET)
+    raw = status_document(codex=notice_product("🚀 Reset", POST_URL), google=notice_product("Soon", PRODUCT_URL, estimate=None))
+    events = reset_radar.parse_status_json(raw, now=BEFORE_RESET)
+    fetches = []
+
+    def fetch(**kwargs):
+        fetches.append(kwargs["now"])
+        return events, "ok", {}
+
+    monkeypatch.setattr(reset_radar, "fetch_external_events", fetch)
+    accounts = [{"account_key": "first"}]
+    doc = {"channels": [channel([gauge(reset=BEFORE_RESET + 3600)]), channel([], cid="agy-claude"),
+                        channel([], cid="local", accounts=accounts)]}
+
+    def project():
+        return reset_radar.evaluate_radar_snapshot(doc, events, None, now=BEFORE_RESET)[0]
+
+    initial = compact_size(project())
+    accounts.append({"account_key": "a0000"})
+    count, padding = divmod(size - initial, compact_size(project()) - initial)
+    accounts.extend({"account_key": f"a{i:04d}"} for i in range(1, count))
+    for row in accounts[:padding]:
+        row["account_key"] += "z"
+    expected = project()
+    assert compact_size(expected) == size and compact_size(doc) < 262144
+    (tmp_path / "quota-snapshot.json").write_text(json.dumps(doc))
+    writes = []
+    write = reset_radar.write_radar_atomic
+
+    def record_write(path, payload):
+        if path.name == "reset-radar.json":
+            writes.append(compact_size(payload))
+        write(path, payload)
+
+    monkeypatch.setattr(reset_radar, "write_radar_atomic", record_write)
+    return expected, writes, fetches
+
+
+@pytest.mark.parametrize("size", [262144, 262145])
+def test_notice_public_capacity_exact_and_single_retry(tmp_path, monkeypatch, capsys, size):
+    expected, writes, fetches = sized_sidecar(tmp_path, monkeypatch, size)
+    assert reset_radar.main(["once", "--json"]) == 0
+    if size > 262144:
+        for name in ("codex", "agy-claude"):
+            notice = expected["channels"][name]["official_event"]
+            for key in ("published_at", "summary", "url"):
+                del notice[key]
+    public = tmp_path / "reset-radar.json"
+    log = capsys.readouterr()
+    assert not log.err and json.loads(log.out) == json.loads(public.read_text()) == expected
+    assert writes == ([size] if size == 262144 else [size, compact_size(expected)])
+    assert public.stat().st_size == writes[-1] <= 262144 and len(fetches) == 1
+    assert POST_URL in (tmp_path / "reset-radar-state.json").read_text()
+
+
+@pytest.mark.parametrize("existing", [True, False])
+def test_notice_public_still_oversized_keeps_old_file_or_absence(tmp_path, monkeypatch, capsys, existing):
+    public = tmp_path / "reset-radar.json"
+    old = json.dumps(evaluate(None)[0], indent=2).encode()
+    if existing:
+        public.write_bytes(old)
+    _, writes, fetches = sized_sidecar(tmp_path, monkeypatch, 264000)
+    assert reset_radar.main(["once", "--json"]) == 1
+    log = capsys.readouterr()
+    assert log.out == "" and "public_sidecar_too_large" in log.err
+    assert "https" not in log.err and "Reset" not in log.err
+    assert len(writes) == 2 and 262144 < writes[1] < writes[0] and len(fetches) == 1
+    assert public.read_bytes() == old if existing else not public.exists()
+
+
+def test_notice_public_oversize_run_releases_lock_then_recovers(tmp_path, monkeypatch, capsys):
+    import fcntl
+    import signal
+    import threading
+
+    _, writes, fetches = sized_sidecar(tmp_path, monkeypatch, 264000)
+    public = tmp_path / "reset-radar.json"
+    waits = []
+
+    def wait(stop, seconds):
+        waits.append(seconds)
+        with (tmp_path / "reset-radar.lock").open() as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if len(waits) == 1:
+            assert not public.exists()
+            (tmp_path / "quota-snapshot.json").unlink()
+        else:
+            stop.set()
+
+    monkeypatch.setattr(signal, "signal", lambda *_: None)
+    monkeypatch.setattr(threading.Event, "wait", wait)
+    assert reset_radar.main(["run"]) == 0
+    assert waits == [30, 30] and len(fetches) == 1
+    assert len(writes) == 3 and writes[1] > 262144 >= writes[2]
+    assert json.loads(public.read_text())["channels"]["codex"]["official_event"]["url"] == POST_URL
+    assert capsys.readouterr().err.count("public_sidecar_too_large") == 1
+
+
+@pytest.mark.parametrize("command", [["run"], ["once", "--json"]])
+def test_notice_other_public_value_error_propagates_to_main(tmp_path, monkeypatch, capsys, command):
+    import signal
+    import threading
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("AI_QUOTA_HOME", str(tmp_path))
+    monkeypatch.setattr(signal, "signal", lambda *_: None)
+    monkeypatch.setattr(threading.Event, "wait", lambda *_: pytest.fail("unexpected retry"))
+    monkeypatch.setattr(reset_radar, "fetch_external_events", lambda **kwargs: ([], "ok", {}))
+    writes = []
+
+    def fail_public(path, payload):
+        if path.name == "reset-radar.json":
+            writes.append(path)
+            raise ValueError("invalid payload")
+
+    monkeypatch.setattr(reset_radar, "write_radar_atomic", fail_public)
+    assert reset_radar.main(command) == 1
+    log = capsys.readouterr()
+    assert len(writes) == 1 and log.out == "" and "public_sidecar_too_large" not in log.err
+
+
+def test_private_capacity_drops_only_url_and_summary_before_pruning(tmp_path, monkeypatch):
+    import time
+
+    monkeypatch.setenv("AI_QUOTA_HOME", str(tmp_path))
+    monkeypatch.setattr(time, "time", lambda: BEFORE_RESET)
+    product = notice_product("Soon", PRODUCT_URL + "/" + "z" * 262144, estimate=None)
+    install_fake_opener(monkeypatch, {
+        STATUS_URL: FakeResponse(status_document(codex=product)), RSS_URL: FakeResponse(rss_document()),
+        RESETS_URL: FakeResponse(b"[]"),
+    })
+    assert reset_radar.main(["once"]) == 0
+    private = tmp_path / "reset-radar-state.json"
+    event, = json.loads(private.read_text())["external_events"]
+    assert private.stat().st_size <= 262144 and event["published_at"] == "2026-12-29T00:58:05Z"
+    assert not {"summary", "url"} & event.keys()
+    assert json.loads((tmp_path / "reset-radar.json").read_text())["ao_surge"]["providers"]["codex"]["target_at"] is None
 
 
 class FakeResponse:
@@ -1206,7 +1602,7 @@ def test_fetch_rejects_cross_host_and_http_redirects(monkeypatch, target):
     ]
 
 
-@pytest.mark.parametrize("revision", [None, 1, 2])
+@pytest.mark.parametrize("revision", [None, 1, 2, 3, 4])
 def test_status_cache_upgrade_and_reuse(monkeypatch, revision):
     import urllib.error
 
@@ -1240,7 +1636,7 @@ def test_status_cache_upgrade_and_reuse(monkeypatch, revision):
     assert all(req.get_header(header) is None for req, _ in opener.calls
                for header in ("If-None-Match", "If-Modified-Since"))
     assert status == "ok"
-    assert {source: entry["rev"] for source, entry in cache.items()} == {"rss": 3, "status": 3, "json": 3}
+    assert {source: entry["rev"] for source, entry in cache.items()} == {"rss": 5, "status": 5, "json": 5}
     assert [event["source"] for event in events] == ["status"]
     serve_unchanged()
     assert reset_radar.fetch_external_events(now=BEFORE_RESET, prev_state=previous) == ([], "degraded", {})
@@ -1253,6 +1649,77 @@ def test_status_cache_upgrade_and_reuse(monkeypatch, revision):
         assert req.get_header("If-Modified-Since") == headers["Last-Modified"]
 
 
+def test_notice_disk_offline_and_same_source_304(tmp_path, monkeypatch, capsys):
+    import re
+    import time
+    import urllib.error
+
+    monkeypatch.setenv("AI_QUOTA_HOME", str(tmp_path))
+    monkeypatch.setattr(time, "time", lambda: BEFORE_RESET)
+    public = tmp_path / "reset-radar.json"
+    private = tmp_path / "reset-radar-state.json"
+    bodies = {
+        STATUS_URL: status_document(codex=notice_product("@sample Re\u202eset", POST_URL + "?drop#fragment", estimate=None)),
+        RSS_URL: rss_document(rss_item("google:advance_notice:2026-12-29:" + PRODUCT_URL, TARGET)),
+        RESETS_URL: json.dumps([{"lab": "claude", "type": "global", "id": "native", "atUtc": TARGET,
+                                 "text": "Do not copy", "url": PRODUCT_URL}]).encode(),
+    }
+    install_fake_opener(monkeypatch, {url: FakeResponse(body, headers={"ETag": "sample"}) for url, body in bodies.items()})
+
+    def check_state():
+        raw = private.read_text()
+        assert re.findall(r'https?://[^"]+', raw) == [POST_URL]
+        state = json.loads(raw)
+        assert {entry["rev"] for entry in state["http_cache"].values()} == {5}
+        events = {event["source"]: event for event in state["external_events"]}
+        assert events["status"]["summary"] == "Reset" and events["status"]["url"] == POST_URL
+        for source in ("rss", "json"):
+            assert not {"summary", "url"} & events[source].keys()
+        return state
+
+    assert reset_radar.main(["once"]) == 0
+    original = json.loads(public.read_text())
+    state = check_state()
+    reset = {"event_id": "old", "source": "rss", "kind": "global", "providers": ["codex"],
+             "occurred_at": utc(BEFORE_RESET - 86400)}
+    state["http_cache"]["rss"]["last_resets"] = [reset]
+    contaminated = {**reset, "url": PRODUCT_URL, "summary": "Do not copy"}
+    state["http_cache"]["rss"]["last_resets"] = [contaminated]
+    private.write_text(json.dumps(state))
+    state["http_cache"]["rss"]["last_resets"] = [reset]
+    assert reset_radar.main(["once", "--offline"]) == 0
+    assert check_state() == state
+    assert json.loads(public.read_text())["channels"] == {}
+    for event in state["external_events"]:
+        if event["source"] != "status":
+            event.update(summary="Do not copy", url=PRODUCT_URL)
+    state["http_cache"]["rss"]["last_resets"] = [contaminated]
+    private.write_text(json.dumps(state))
+    install_fake_opener(monkeypatch, {url: urllib.error.HTTPError(url, 304, "Not Modified", None, None) for url in bodies})
+    assert reset_radar.main(["once"]) == 0
+    assert json.loads(public.read_text()) == original
+    state = check_state()
+    for event in state["external_events"]:
+        if event["source"] == "status":
+            event.update(summary="secret: sample", url="https://%78.com/invalid")
+    private.write_text(json.dumps(state))
+    assert reset_radar.main(["once"]) == 0
+    assert json.loads(public.read_text())["ao_surge"] == original["ao_surge"]
+    log = capsys.readouterr()
+    for marker in ("Do not copy", "secret:", "https://", "@sample", "fragment"):
+        assert marker not in public.read_text() + private.read_text() + log.out + log.err
+
+
+def test_304_without_validators_cannot_reuse_notice(monkeypatch):
+    import urllib.error
+
+    install_fake_opener(monkeypatch, {STATUS_URL: urllib.error.HTTPError(STATUS_URL, 304, "Not Modified", None, None),
+                                      RSS_URL: FakeResponse(rss_document()), RESETS_URL: FakeResponse(b"[]")})
+    previous = {"http_cache": {"status": {"rev": 5}}, "external_events": [parse_notice(notice_product("Old", POST_URL))]}
+    events, status, cache = reset_radar.fetch_external_events(now=BEFORE_RESET, prev_state=previous)
+    assert status == "degraded" and "status" not in cache and events == []
+
+
 def test_http_304_revalidates_cached_event_against_current_clock(monkeypatch):
     import urllib.error
 
@@ -1260,7 +1727,7 @@ def test_http_304_revalidates_cached_event_against_current_clock(monkeypatch):
     raw = rss_document(rss_item("openai:advance_notice:2026-12-29:https://reset-tracker.com/p", target))
     first_responses = {
         "https://reset-tracker.com/feed.xml": FakeResponse(raw, headers={"ETag": "version-one"}),
-        "https://theresetwars.com/api/resets.json": FakeResponse(b"[]"),
+        RESETS_URL: FakeResponse(b"[]", headers={"ETag": "resets-one"}),
     }
     install_fake_opener(monkeypatch, first_responses)
     events, status, cache = reset_radar.fetch_external_events(now=NOW)
@@ -1281,6 +1748,7 @@ def test_http_304_revalidates_cached_event_against_current_clock(monkeypatch):
     assert radar["ao_surge"]["providers"] == {}
     assert radar["channels"] == {}
     assert all(call[0].get_header("If-none-match") == "version-one" for call in opener.calls[:1])
+    assert opener.calls[-1][0].get_header("If-None-Match") == "resets-one"
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "reset_radar.py"
@@ -1685,7 +2153,7 @@ def test_offline_once_preserves_external_events_and_validators_for_304(tmp_path,
     raw = rss_document(rss_item("openai:advance_notice:2026-12-29:https://reset-tracker.com/p", target))
     responses = {
         "https://reset-tracker.com/feed.xml": FakeResponse(raw, headers={"ETag": "offline-cache"}),
-        "https://theresetwars.com/api/resets.json": FakeResponse(b"[]"),
+        RESETS_URL: FakeResponse(b"[]", headers={"ETag": "resets-offline"}),
     }
     install_fake_opener(monkeypatch, responses)
     assert reset_radar.main(["once"]) == 0
@@ -1699,9 +2167,10 @@ def test_offline_once_preserves_external_events_and_validators_for_304(tmp_path,
     assert offline["http_cache"] == before["http_cache"]
 
     not_modified = {url: urllib.error.HTTPError(url, 304, "Not Modified", None, None) for url in responses}
-    install_fake_opener(monkeypatch, not_modified)
+    opener, _ = install_fake_opener(monkeypatch, not_modified)
     events, status, _ = reset_radar.fetch_external_events(now=__import__("time").time(), prev_state=offline)
     assert status == "ok"
+    assert opener.calls[-1][0].get_header("If-None-Match") == "resets-offline"
     assert len(events) == 1
     assert events[0]["scheduled_reset_at"] == target
 

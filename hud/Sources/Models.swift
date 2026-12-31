@@ -45,11 +45,87 @@ struct GaugeDatum: Equatable {
 /// One external official reset moment published by the reset-radar sidecar.
 struct RadarOfficialEvent: Equatable {
     let eventID: String
-    let kind: String       // advance_notice / banked_deadline / recent_reset
+    let kind: String       // advance_notice / advance_notice_tbd / banked_deadline / recent_reset
     let targetAt: Date?
     let occurredAt: Date?
+    var untilAt: Date? = nil
+    var publishedAt: Date? = nil
+    var summary: String? = nil
+    var url: URL? = nil
 
     var isRedeemDeadline: Bool { kind == "banked_deadline" }
+
+    private static func sensitive(_ text: String) -> Bool {
+        let assignment = #"(?<![\w-])(?:api[_-]?key|secret|token|password|passwd|pwd|auth|credential|access[_-]?key|client[_-]?secret)\s*[:=]"#
+        // Public summaries also reject short token forms below the account-label thresholds.
+        let token = #"(?<![a-z0-9])(?:sk-|sess_|gh[pousr]_|github_pat_)[a-z0-9_-]+|eyj[a-z0-9_-]+\.[a-z0-9_-]+"#
+        return AccountText.looksSensitive(text) ||
+            text.range(of: assignment + "|" + token, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    static func cleanSummary(_ raw: Any?) -> String? {
+        guard let raw = raw as? String else { return nil }
+        var text = ""
+        for scalar in raw.unicodeScalars {
+            if scalar == "\n" || scalar == "\r" || scalar == "\t" {
+                text.append(" ")
+            } else if ![.control, .format].contains(scalar.properties.generalCategory) {
+                text.unicodeScalars.append(scalar)
+            }
+        }
+        let address = #"(?i)\S@\S|://|www\.|[\w-]\.[a-z]{2,}\b"#
+        guard !sensitive(text), text.range(of: address, options: .regularExpression) == nil else { return nil }
+        let clean = text.split(whereSeparator: \.isWhitespace).filter {
+            $0.range(of: #"^@\w+$"#, options: .regularExpression) == nil
+        }.joined(separator: " ")
+        guard !clean.isEmpty, !clean.contains("@") else { return nil }
+        return String(clean.unicodeScalars.prefix(160))
+    }
+
+    static func sourceURL(_ raw: Any?) -> URL? {
+        guard let raw = raw as? String, raw.prefix(8).lowercased() == "https://",
+              let decoded = raw.removingPercentEncoding, !decoded.contains("\\"), !decoded.contains("%"),
+              decoded.rangeOfCharacter(from: .whitespacesAndNewlines.union(.controlCharacters)) == nil else { return nil }
+        // Check the original authority before Foundation can decode or canonicalize it.
+        let authority = raw.dropFirst(8).prefix { !"/?#".contains($0) }
+        let host = authority.lowercased()
+        guard authority.utf8.allSatisfy({ $0 < 128 }),
+              ["reset-tracker.com", "x.com", "twitter.com", "theresetwars.com"].contains(host),
+              var parts = URLComponents(string: raw), parts.percentEncodedHost?.lowercased() == host,
+              let path = parts.percentEncodedPath.removingPercentEncoding else { return nil }
+        for candidate in [parts.percentEncodedPath, path] {
+            var checked = candidate
+            if (host == "x.com" || host == "twitter.com"),
+               let prefix = candidate.range(of: #"^/[A-Za-z0-9_]+/status/(?=[0-9]+$)"#, options: .regularExpression) {
+                checked = String(candidate[prefix])
+            }
+            guard !checked.contains("@"), !sensitive(checked) else { return nil }
+        }
+        parts.scheme = "https"
+        parts.host = host
+        parts.query = nil
+        parts.fragment = nil
+        return parts.url
+    }
+
+    static func publication(_ raw: Any?, now: Date) -> Date? {
+        guard let text = raw as? String,
+              text.range(of: #"T\d\d:\d\d:\d\d(?:\.\d+)?(?:Z|[+-]\d\d:?\d\d)\z"#, options: .regularExpression) != nil,
+              let date = ParserUtil.parseISO(text), date <= now else { return nil }
+        return date
+    }
+}
+
+struct RadarSign {
+    let text: String
+    let detail: String
+    let channelID: String
+    let accountKey: String?
+    let event: RadarOfficialEvent?
+
+    func matches(_ other: RadarSign) -> Bool {
+        channelID == other.channelID && accountKey == other.accountKey && event == other.event
+    }
 }
 
 struct RadarAccount: Equatable {
@@ -75,6 +151,12 @@ struct ResetRadarSnapshot: Equatable {
     let channels: [String: RadarChannel]
     // "provider::account" bucket targets and "provider::*" provider-wide notices.
     let surgeTargets: [String: [Date]]
+    var surgeUntils: [String: Date] = [:]
+
+    static func validNotice(until: Date?, now: Date) -> Bool {
+        guard let until else { return false }
+        return until > now && until.timeIntervalSince(now) <= 129600
+    }
 
     static var defaultURL: URL {
         let env = ProcessInfo.processInfo.environment
@@ -89,10 +171,7 @@ struct ResetRadarSnapshot: Equatable {
     }
 
     static func parse(_ root: [String: Any], now: Date = Date()) -> ResetRadarSnapshot? {
-        guard let version = root["schema_version"] as? NSNumber,
-              CFGetTypeID(version) == CFNumberGetTypeID(),
-              String(cString: version.objCType) != "d", String(cString: version.objCType) != "f",
-              version.intValue == 1, version.doubleValue == 1,
+        guard ParserUtil.integer(root["schema_version"]) == 1,
               let generated = ParserUtil.parseISO(root["generated_at"]),
               let expires = ParserUtil.parseISO(root["expires_at"]),
               generated <= now, now < expires,
@@ -107,7 +186,11 @@ struct ResetRadarSnapshot: Equatable {
                     event = RadarOfficialEvent(eventID: AOSnapshotParser.text(rawEvent["event_id"]) ?? "",
                                                kind: kind,
                                                targetAt: ParserUtil.parseReset(rawEvent["target_at"]),
-                                               occurredAt: ParserUtil.parseReset(rawEvent["occurred_at"]))
+                                               occurredAt: ParserUtil.parseReset(rawEvent["occurred_at"]),
+                                               untilAt: ParserUtil.parseReset(rawEvent["until_at"]),
+                                               publishedAt: RadarOfficialEvent.publication(rawEvent["published_at"], now: now),
+                                               summary: RadarOfficialEvent.cleanSummary(rawEvent["summary"]),
+                                               url: RadarOfficialEvent.sourceURL(rawEvent["url"]))
                 }
                 var accounts: [String: RadarAccount] = [:]
                 if let rawAccounts = row["accounts"] as? [String: Any] {
@@ -130,11 +213,16 @@ struct ResetRadarSnapshot: Equatable {
             }
         }
         var surgeTargets: [String: [Date]] = [:]
+        var surgeUntils: [String: Date] = [:]
         if let surge = root["ao_surge"] as? [String: Any] {
             if let providers = surge["providers"] as? [String: Any] {
                 for (provider, raw) in providers.prefix(64) {
-                    guard let row = raw as? [String: Any], let target = ParserUtil.parseReset(row["target_at"]) else { continue }
-                    surgeTargets["\(provider)::*", default: []].append(target)
+                    guard let row = raw as? [String: Any] else { continue }
+                    if row["kind"] as? String == "advance_notice_tbd" {
+                        surgeUntils[provider] = ParserUtil.parseReset(row["until_at"])
+                    } else if let target = ParserUtil.parseReset(row["target_at"]) {
+                        surgeTargets["\(provider)::*", default: []].append(target)
+                    }
                 }
             }
             if let buckets = surge["quota_buckets"] as? [String: Any] {
@@ -149,7 +237,7 @@ struct ResetRadarSnapshot: Equatable {
             }
         }
         return ResetRadarSnapshot(generatedAt: generated, expiresAt: expires,
-                                  channels: channels, surgeTargets: surgeTargets)
+                                  channels: channels, surgeTargets: surgeTargets, surgeUntils: surgeUntils)
     }
 
     /// Single O_NOFOLLOW handle, regular file, at most 256 KiB; symlinks and oversized files read nothing.
@@ -179,6 +267,7 @@ struct ResetRadarSnapshot: Equatable {
     /// entering its 24h window. Computed from the sidecar alone; bridge replies carry no such field.
     func nextBoundary(after mark: Date) -> Date {
         var candidates = [expiresAt]
+        candidates.append(contentsOf: surgeUntils.values.filter { $0 > mark })
         for targets in surgeTargets.values {
             for target in targets {
                 if target > mark { candidates.append(target) }
@@ -450,24 +539,30 @@ struct ChannelQuota: Equatable {
                             subText: subText, detailTooltip: detailTooltip, isStale: isStale)
     }
 
-    /// Header sign from the radar sidecar: a recent silent refill, else the nearest official reset notice.
-    /// Narrow multi-account headers collapse to the bolt glyph so the account label and arrows keep their room.
-    func radarSign(now: Date, narrow: Bool) -> (text: String, detail: String)? {
+    /// Pick the label and its source together. A local refill hides any official event.
+    func radarSign(now: Date, narrow: Bool) -> RadarSign? {
         guard let generated = radarGeneratedAt, let expires = radarExpiresAt,
               generated <= now, now < expires else { return nil }
+        func sign(_ text: String, _ detail: String, _ event: RadarOfficialEvent?) -> RadarSign {
+            RadarSign(text: narrow ? "⚡" : text, detail: detail, channelID: id, accountKey: selectedKey, event: event)
+        }
         let reset = L10n.tr("已重置")
-        if let until = justResetUntil, until > now { return (narrow ? "⚡" : reset, reset) }
+        if let until = justResetUntil, until > now { return sign(reset, reset, nil) }
         guard let event = radarEvent else { return nil }
         if event.kind == "recent_reset", let occurred = event.occurredAt {
             let age = now.timeIntervalSince(occurred)
-            if age >= 0, age <= 21600 { return (narrow ? "⚡" : reset, reset) }
+            if age >= 0, age <= 21600 { return sign(reset, reset, event) }
+        }
+        if event.kind == "advance_notice_tbd" {
+            guard ResetRadarSnapshot.validNotice(until: event.untilAt, now: now) else { return nil }
+            return sign(L10n.tr("⚡ 即将重置"), L10n.tr("官方已预告重置（时间待定）"), event)
         }
         guard let target = event.targetAt, target > now,
               let countdown = ParserUtil.formatCountdown(target.timeIntervalSince(now)) else { return nil }
         let detail = event.isRedeemDeadline
             ? L10n.fmt("重置卡截止：{0}", countdown)
             : L10n.fmt("官方重置预告：{0}", countdown)
-        return (narrow ? "⚡" : "⚡ " + countdown, detail)
+        return sign("⚡ " + countdown, detail, event)
     }
 
     fileprivate func replacing(gauges: [GaugeDatum], accounts: [QuotaAccount]? = nil) -> ChannelQuota {
@@ -899,22 +994,23 @@ struct AOSnapshot: Equatable {
     /// Hides expired 24h surge state in memory: flag, countdown, upgrade preview and the
     /// affected preview slots (top-level and per role), so a stale bridge reply never repaints 🔥.
     ///
-    /// A snapshot fetched at `aoFetchedAt` is masked only when the sidecar is invalid, its own eta
-    /// elapsed, the sidecar holds no live target (within 24h) for the candidate's bucket/provider,
-    /// or one of those targets passed after that fetch. An early window that expired before a later
-    /// fetch therefore never masks the freshly pulled late window.
+    /// Untimed notices use only the provider deadline. Timed replies expire when a matching
+    /// target passes after the fetch, even if another window remains open.
     func maskingExpiredSurge(now: Date, radar: ResetRadarSnapshot?) -> AOSnapshot {
         let radarValid = radar?.isValid(at: now) ?? false
         func mask(_ candidate: AOCandidate) -> AOCandidate {
             guard let pacing = candidate.pacing, pacing.surge24h else { return candidate }
-            let targets = radar?.targets(provider: candidate.provider, accountKey: candidate.quotaAccountKey) ?? []
-            var expired = !radarValid
-            if !expired, let fetched = aoFetchedAt {
-                if let eta = pacing.surgeEtaSec, now >= fetched.addingTimeInterval(TimeInterval(eta)) { expired = true }
-                if targets.contains(where: { $0 > fetched && $0 <= now }) { expired = true }
+            let active: Bool
+            if let eta = pacing.surgeEtaSec {
+                let targets = radar?.targets(provider: candidate.provider, accountKey: candidate.quotaAccountKey) ?? []
+                let expired = aoFetchedAt.map { fetched in
+                    now >= fetched.addingTimeInterval(TimeInterval(eta)) || targets.contains { $0 > fetched && $0 <= now }
+                } ?? false
+                active = !expired && targets.contains { $0 > now && $0.timeIntervalSince(now) <= 86400 }
+            } else {
+                active = ResetRadarSnapshot.validNotice(until: radar?.surgeUntils[candidate.provider], now: now)
             }
-            if !expired, !targets.contains(where: { $0 > now && $0.timeIntervalSince(now) <= 86400 }) { expired = true }
-            return expired ? candidate.replacingPacing(pacing.maskingSurge()) : candidate
+            return radarValid && active ? candidate : candidate.replacingPacing(pacing.maskingSurge())
         }
         func maskPool(_ pool: RoleRotationPool) -> RoleRotationPool {
             let masked = pool.candidates.map(mask)
@@ -1336,6 +1432,13 @@ struct AOBridgeHealthTracker {
 }
 
 enum ParserUtil {
+    static func integer(_ value: Any?) -> Int? {
+        guard let number = value as? NSNumber, CFGetTypeID(number) == CFNumberGetTypeID(),
+              String(cString: number.objCType) != "d", String(cString: number.objCType) != "f",
+              number.doubleValue == Double(number.intValue) else { return nil }
+        return number.intValue
+    }
+
     static func boolean(_ value: Any?) -> Bool? {
         guard let number = value as? NSNumber, CFGetTypeID(number) == CFBooleanGetTypeID() else {
             return nil
@@ -2129,19 +2232,13 @@ enum AOSnapshotParser {
         return resolveCandidateLabels(parsed, hints: hints)
     }
 
-    private static func surgeEtaSec(_ fields: [String: Any]) -> Int? {
-        guard let number = fields["surge_eta_sec"] as? NSNumber,
-              CFGetTypeID(number) == CFNumberGetTypeID(),
-              number.doubleValue == Double(number.intValue),
-              (1...86400).contains(number.intValue) else { return nil }
-        return number.intValue
-    }
-
     private static func parseCandidate(_ row: [String: Any]) -> AOCandidate? {
         guard let model = row["model"] as? String,
               let name = shortModelName(model) else { return nil }
         let pacing = (row["pacing"] as? [String: Any]).map { fields in
-            CandidatePacing(
+            let rawETA = fields["surge_eta_sec"]
+            let eta = ParserUtil.integer(rawETA).flatMap { (1...86400).contains($0) ? $0 : nil }
+            return CandidatePacing(
                 state: text(fields["state"]) ?? "neutral",
                 surplusPct: finiteNumber(fields["surplus_pct"]),
                 daysLeft: finiteNumber(fields["days_left"]),
@@ -2152,8 +2249,9 @@ enum AOSnapshotParser {
                 rho: finiteNumber(fields["rho"]),
                 mult: finiteNumber(fields["mult"]),
                 burstMult: finiteNumber(fields["burst_mult"]),
-                surge24h: ParserUtil.boolean(fields["surge_24h"]) == true && surgeEtaSec(fields) != nil,
-                surgeEtaSec: surgeEtaSec(fields)
+                surge24h: ParserUtil.boolean(fields["surge_24h"]) == true
+                    && (rawETA == nil || rawETA is NSNull || eta != nil),
+                surgeEtaSec: eta
             )
         }
         var candidate = AOCandidate(

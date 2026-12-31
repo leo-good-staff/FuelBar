@@ -4013,6 +4013,66 @@ def _surge_radar_root(now: datetime = FIXED_NOW) -> dict:
     return root
 
 
+@pytest.mark.parametrize("eta,accepted", [(None, True), (1, True), (86400, True), (1.0, False),
+                                          (True, False), ("1", False), (0, False), (86401, False)])
+def test_notice_surge_eta_types(eta, accepted):
+    payload = _surge_ao_payload()
+    payload["rotation"]["candidates"][0]["pacing"]["surge_eta_sec"] = eta
+    pacing = tui.parse_ao_snapshot(payload).candidates[0].pacing
+    assert pacing.surge_24h is accepted
+    assert pacing.surge_eta_sec == (eta if accepted else None)
+
+
+def test_untimed_notice_cards_and_preview_at_108_columns(dashboard_en):
+    from rich.cells import cell_len
+
+    now = FIXED_NOW
+    later = now + timedelta(seconds=3)
+    widget = tui.parse_v2(_radar_widget_payload(), now)
+    payload = _surge_ao_payload()
+    timed = replace(tui.parse_ao_snapshot(payload), ao_fetched_at=later)
+    payload["rotation"]["candidates"][0]["pacing"]["surge_eta_sec"] = None
+    old = replace(tui.parse_ao_snapshot(payload), ao_fetched_at=now)
+
+    def radar(seconds, weekly=False):
+        root = _surge_radar_root()
+        if not weekly:
+            root["ao_surge"]["quota_buckets"].pop("bailian::default")
+        notice = dict(kind="advance_notice_tbd", target_at=None, until_at=_iso(now + timedelta(seconds=seconds)))
+        root["ao_surge"]["providers"]["bailian"] = notice
+        root["channels"]["codex"]["official_event"] = notice
+        return tui.parse_reset_radar(root, now=now)
+
+    long = radar(32 * 3600)
+    live = tui.apply_reset_radar(widget, long, now)
+    codex = next(c for c in live.channels if c.id == "codex")
+    text = "⚡ Soon" if dashboard_en else "⚡ 即将重置"
+    detail = "Official reset announced (time TBD)" if dashboard_en else "官方已预告重置（时间待定）"
+    assert tui.channel_radar_sign(codex, now) == (text, detail)
+    assert tui.channel_radar_sign(codex, now, narrow=True) == ("⚡", detail)
+    assert tui.channel_radar_sign(replace(codex, just_reset_until=later), now)[0] == ("Reset" if dashboard_en else "已重置")
+    active = tui.mask_expired_ao_surge(old, now, radar=long)
+    assert active == old and active.preview[0].surge_24h
+    cards = render_to_str(tui.build_cards_grid(live, active, 108, now=now), width=108)
+    assert text in cards and "⚡ 32h" not in cards
+    out = render_to_str(tui._build_tab1_content(active, "worker"), width=108)
+    assert ("Next up:" if dashboard_en else "顺序预览:") in out and "bailian/glm-5.4" in out
+    assert max(map(cell_len, (cards + "\n" + out).splitlines())) <= 108
+    assert radar(86401).next_boundary(now) == long.expires_at
+    short = radar(3, weekly=True)
+    assert short.next_boundary(now) == later
+    withdrawn = tui.parse_reset_radar(_surge_radar_root(), now=now)
+    other = replace(withdrawn, surge_untils={"codex": now + timedelta(hours=20)})
+    for sidecar in (short, withdrawn, other, radar(129604, weekly=True)):
+        masked = tui.mask_expired_ao_surge(old, later, radar=sidecar)
+        assert not masked.candidates[0].pacing.surge_24h and masked.candidates[0].pacing.boost_preview is None
+        assert masked.preview[0].masked and all(pool.preview[0].masked for pool in masked.rotation_roles.values())
+    payload["rotation"]["candidates"][0]["pacing"].pop("surge_eta_sec")
+    assert tui.parse_ao_snapshot(payload).candidates[0].pacing.surge_24h
+    assert tui.mask_expired_ao_surge(timed, later, radar=short) == timed
+    assert not tui.mask_expired_ao_surge(timed, later, radar=long).candidates[0].pacing.surge_24h
+
+
 def _keyless_surge_payload() -> dict:
     payload = _surge_ao_payload()
     for row in payload["rotation"]["candidates"]:

@@ -374,6 +374,24 @@ struct L10nTests {
                 check(L10n.period(key: key, label: "?", compact: false) == full[i])
             }
         }
+        let instant = Date(timeIntervalSince1970: 1_735_728_240)
+        var dates: [String] = []
+        for code in ["zh-Hans", "en"] {
+            L10n.install(catalog.snapshot(for: code))
+            let formatted = L10n.publicationDate(instant)
+            let reference = DateFormatter()
+            reference.locale = Locale(identifier: code)
+            reference.timeZone = .current
+            reference.dateStyle = .medium
+            reference.timeStyle = .long
+            check(L10n.languageCode == code && formatted == reference.string(from: instant),
+                  "publication uses selected language and system time zone")
+            dates.append(formatted)
+        }
+        L10n.install(nil)
+        check(dates[0] != dates[1] && L10n.languageCode == "zh-Hans" && L10n.publicationDate(instant) == dates[0],
+              "no snapshot uses built-in Chinese")
+        L10n.install(catalog.snapshot(for: "en"))
         let directory = builtin.appendingPathComponent("en.d")
         let files = try fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
         check(Set(files.map(\.lastPathComponent)).isSuperset(of: ["core.json", "settings.json", "tui.json"]))
@@ -391,6 +409,11 @@ struct L10nTests {
             if file.lastPathComponent == "core.json" {
                 let messages = shard["messages"] as! [String: String]
                 check(messages["{0} · 得分 {1} · 余量 {2}"] == "{0} · Score {1} · Quota {2}", "keep legacy pacing key")
+                for (key, english) in ["发布于 {0}": "Published {0}", "打开公告": "Open announcement",
+                                       "无法打开公告": "Could not open announcement"] {
+                    check(messages[key] == english && LocaleTemplate(key)?.slots == LocaleTemplate(english)?.slots,
+                          "HUD announcement translation and slots: " + key)
+                }
                 check(messages["得分 {0}"] == "Score {0}", "pacing score")
                 check(messages["{0} · 余量 {1}"] == "{0} · Quota {1}", "pacing quota")
             }
@@ -409,6 +432,7 @@ struct L10nTests {
         let radarKeys = ["待激活": "Ready", "已重置": "Reset", "🔥 24h冲刺": "🔥 24h Surge",
                          "🔥 24h冲刺 ↑{0}": "🔥 24h Surge ↑{0}", "🔥24h ↑升档": "🔥24h ↑Max",
                          "🔥24h 满配": "🔥24h Max", "官方重置预告：{0}": "Official reset in {0}",
+                         "⚡ 即将重置": "⚡ Soon", "官方已预告重置（时间待定）": "Official reset announced (time TBD)",
                          "重置卡截止：{0}": "Banked reset expires in {0}"]
         for name in ["core.json", "tui.json"] {
             let shard = try JSONSerialization.jsonObject(with: Data(contentsOf: directory.appendingPathComponent(name)))

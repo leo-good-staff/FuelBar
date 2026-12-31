@@ -665,6 +665,7 @@ private struct QuotaCard<Trailing: View, Dials: View>: View {
     var subtitle: String? = nil
     var badge: String? = nil
     var credits: String? = nil
+    var footer: RadarLabel? = nil
     var channel: ChannelQuota? = nil
     var merged = false
     @Environment(\.channelIcons) var icons
@@ -710,6 +711,8 @@ private struct QuotaCard<Trailing: View, Dials: View>: View {
                 Text(credits)
                     .foregroundStyle(HUDPalette.credits)
                     .frame(height: 11)
+            } else if let footer {
+                footer
             }
         }
         .lineLimit(1)
@@ -752,6 +755,27 @@ struct GaugeView: View {
     }
 }
 
+private struct RadarLabel: View {
+    let sign: RadarSign
+    let footer: Bool
+    let current: ((Date) -> RadarSign?)?
+
+    var body: some View {
+        Text(verbatim: sign.text)
+            .font(.system(size: 8.5, weight: .medium))
+            .foregroundStyle(HUDPalette.hourlyReset)
+            .fixedSize()
+            .padding(.horizontal, 4)
+            .frame(height: footer ? 11 : 14)
+            .background(HUDPalette.hourlyReset.opacity(0.13), in: Capsule())
+            .overlay {
+                if sign.event != nil, let current {
+                    RadarNoticeButton(sign: sign, current: current)
+                }
+            }
+    }
+}
+
 /// A single channel or two Antigravity channels sharing a header.
 struct ProviderCard: View {
     let channel: ChannelQuota
@@ -767,11 +791,14 @@ struct ProviderCard: View {
     var radarNow: Date = Date()
     @Environment(\.channelIcons) private var icons
 
-    private var subText: String? { subTextOverride ?? channel.subText }
-    private var radarSign: (text: String, detail: String)? {
-        let narrow = paired == nil && (account?.count ?? 0) > 1 && onCycle != nil
-        return channel.radarSign(now: radarNow, narrow: narrow)
-            ?? paired?.channel.radarSign(now: radarNow, narrow: false)
+    private var credits: String? {
+        paired == nil && channel.gauges.count <= 1 ? subTextOverride ?? channel.subText : nil
+    }
+    private var narrow: Bool { paired == nil && (account?.count ?? 0) > 1 && onCycle != nil }
+    private func radarSign(at now: Date) -> RadarSign? {
+        guard !isRefreshing, alert == nil, paired?.alert == nil else { return nil }
+        return channel.radarSign(now: now, narrow: narrow && credits != nil)
+            ?? paired?.channel.radarSign(now: now, narrow: false)
     }
     private var separateAccounts: Bool {
         guard let paired else { return false }
@@ -782,9 +809,10 @@ struct ProviderCard: View {
         return account.plan ?? (account.count > 1 && account.isDefault ? L10n.tr("默认") : nil)
     }
 
-    private var tooltip: String? {
+    var tooltip: String? {
         let parts = [account?.email, separateAccounts ? pairedAccount?.email : nil,
-                     tooltipOverride ?? channel.detailTooltip, paired?.channel.detailTooltip, paired?.alert?.displayDetail]
+                     tooltipOverride ?? channel.detailTooltip, paired?.channel.detailTooltip, paired?.alert?.displayDetail,
+                     radarSign(at: radarNow)?.detail]
         return ChannelAlert.mergedTooltip(base: parts.compactMap { $0 }.joined(separator: "\n"), detail: alert?.displayDetail)
     }
 
@@ -797,16 +825,19 @@ struct ProviderCard: View {
     }
 
     private var cardContent: some View {
-        QuotaCard(title: paired == nil ? channel.localizedName : "Antigravity",
+        let footer = narrow && credits == nil
+        let label = radarSign(at: radarNow).map {
+            RadarLabel(sign: $0, footer: footer, current: onCycle == nil ? nil : radarSign(at:))
+        }
+        return QuotaCard(title: paired == nil ? channel.localizedName : "Antigravity",
                   subtitle: separateAccounts ? nil : account?.headerAccountText(wide: paired != nil),
-                  badge: badge, credits: paired == nil && channel.gauges.count <= 1 ? subText : nil,
+                  badge: badge, credits: credits, footer: footer ? label : nil,
                   channel: channel, merged: paired != nil) {
             if isRefreshing {
                 BreathingDot()
                     .transition(.identity)
             } else if let alert = alert ?? paired?.alert {
-                let compact = paired == nil && (account?.count ?? 0) > 1 && onCycle != nil
-                Text(compact ? "!" : alert.displayBadge)
+                Text(narrow ? "!" : alert.displayBadge)
                     .font(.system(size: 8.5, weight: .medium))
                     .foregroundStyle(QuotaColors.alertColor(alert))
                     .fixedSize()
@@ -814,16 +845,8 @@ struct ProviderCard: View {
                     .padding(.vertical, 1)
                     .background(QuotaColors.alertColor(alert).opacity(0.13), in: Capsule())
                     .help(alert.displayDetail)
-            } else if let sign = radarSign {
-                // Reset-radar hint; alerts above always win, narrow multi-account headers keep only the bolt.
-                Text(sign.text)
-                    .font(.system(size: 8.5, weight: .medium))
-                    .foregroundStyle(HUDPalette.hourlyReset)
-                    .fixedSize()
-                    .padding(.horizontal, 4)
-                    .padding(.vertical, 1)
-                    .background(HUDPalette.hourlyReset.opacity(0.13), in: Capsule())
-                    .help(sign.detail)
+            } else if !footer, let label {
+                label
             }
             if let account, account.count > 1, let onCycle {
                 AccountSwitcher(account: account, cycle: onCycle)

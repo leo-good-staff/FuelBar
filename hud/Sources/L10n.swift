@@ -372,6 +372,19 @@ enum L10n {
         lock.withLock { installed = snapshot }
     }
 
+    static var languageCode: String {
+        lock.withLock { installed?.pack.code ?? "zh-Hans" }
+    }
+
+    static func publicationDate(_ date: Date) -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: languageCode)
+        formatter.timeZone = .current
+        formatter.dateStyle = .medium
+        formatter.timeStyle = .long
+        return formatter.string(from: date)
+    }
+
     static func tr(_ zh: String) -> String { fmt(zh, arguments: []) }
 
     static func fmt(_ zhTemplate: String, _ args: String...) -> String { fmt(zhTemplate, arguments: args) }

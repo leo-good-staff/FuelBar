@@ -627,6 +627,7 @@ def reset_label(
 
 RADAR_BYTE_LIMIT = 256 * 1024
 RADAR_MAX_LIFETIME = 7200
+_TBD_NOTICE_TTL_SEC = 129600
 _RADAR_MAX_ACCOUNTS = 64
 
 
@@ -651,6 +652,7 @@ class RadarEvent:
     kind: str
     target_at: datetime | None
     occurred_at: datetime | None
+    until_at: datetime | None = None
 
     @property
     def is_redeem_deadline(self) -> bool:
@@ -676,6 +678,7 @@ class ResetRadar:
     expires_at: datetime
     channels: dict[str, RadarChannel]
     surge_targets: dict[str, list[datetime]]  # "provider::account" buckets and "provider::*" notices
+    surge_untils: dict[str, datetime] = field(default_factory=dict)
 
     @classmethod
     def parse(cls, root: Any, now: datetime) -> "ResetRadar | None":
@@ -701,7 +704,8 @@ class ResetRadar:
             if isinstance(raw_event, dict) and isinstance(raw_event.get("kind"), str) and raw_event["kind"]:
                 event = RadarEvent(_text(raw_event.get("event_id"), 128) or "", raw_event["kind"],
                                    valid_reset_date(parse_iso(raw_event.get("target_at"))),
-                                   valid_reset_date(parse_iso(raw_event.get("occurred_at"))))
+                                   valid_reset_date(parse_iso(raw_event.get("occurred_at"))),
+                                   valid_reset_date(parse_iso(raw_event.get("until_at"))))
             accounts: dict[str, RadarAccount] = {}
             raw_accounts = raw.get("accounts")
             for key, entry in list(raw_accounts.items())[:_RADAR_MAX_ACCOUNTS] if isinstance(raw_accounts, dict) else []:
@@ -719,12 +723,17 @@ class ResetRadar:
                                              entry.get("idle_5h_ready") is True)
             channels[cid] = RadarChannel(event, accounts)
         surge_targets: dict[str, list[datetime]] = {}
+        surge_untils: dict[str, datetime] = {}
         surge = root.get("ao_surge")
         if isinstance(surge, dict):
             providers = surge.get("providers")
             for provider, row in list(providers.items())[:_RADAR_MAX_ACCOUNTS] if isinstance(providers, dict) else []:
-                target = valid_reset_date(parse_iso(row.get("target_at"))) if isinstance(row, dict) else None
-                if isinstance(provider, str) and target is not None:
+                if not isinstance(provider, str) or not isinstance(row, dict):
+                    continue
+                if row.get("kind") == "advance_notice_tbd":
+                    if until := valid_reset_date(parse_iso(row.get("until_at"))):
+                        surge_untils[provider] = until
+                elif target := valid_reset_date(parse_iso(row.get("target_at"))):
                     surge_targets.setdefault(f"{provider}::*", []).append(target)
             buckets = surge.get("quota_buckets")
             for bucket, row in list(buckets.items())[:_RADAR_MAX_ACCOUNTS * 8] if isinstance(buckets, dict) else []:
@@ -735,7 +744,7 @@ class ResetRadar:
                     target = valid_reset_date(parse_iso(row.get(period)))
                     if target is not None:
                         surge_targets.setdefault(bucket, []).append(target)
-        return cls(generated_at, expires_at, channels, surge_targets)
+        return cls(generated_at, expires_at, channels, surge_targets, surge_untils)
 
     def valid_at(self, now: datetime) -> bool:
         return self.generated_at <= now < self.expires_at
@@ -747,6 +756,7 @@ class ResetRadar:
         """Next instant that changes routing: sidecar expiry, a target passing, or a target
         entering its 24h window (target - 86400). Computed locally; bridge replies carry no such field."""
         candidates = [self.expires_at]
+        candidates.extend(until for until in self.surge_untils.values() if until > mark)
         for target in self.surge_targets_all():
             if target > mark:
                 candidates.append(target)
@@ -855,6 +865,10 @@ def channel_radar_sign(channel: ChannelQuota, now: datetime, narrow: bool = Fals
         return None
     if event.kind == "recent_reset" and event.occurred_at is not None and 0 <= (now - event.occurred_at).total_seconds() <= 21600:
         return ("⚡" if narrow else reset_label, reset_label)
+    if event.kind == "advance_notice_tbd":
+        if event.until_at and 0 < (event.until_at - now).total_seconds() <= _TBD_NOTICE_TTL_SEC:
+            return ("⚡" if narrow else _t("⚡ 即将重置"), _t("官方已预告重置（时间待定）"))
+        return None
     if not event.target_at or event.target_at <= now:
         return None
     countdown = format_countdown((event.target_at - now).total_seconds())
@@ -929,20 +943,21 @@ def mask_expired_ao_surge(ao: AOSnapshot, now: datetime, *, radar: ResetRadar | 
     """Hide expired 24h surge state in memory: flag, countdown, upgrade preview and the affected
     顺序预览 slots (top-level and per role), so a stale bridge reply never repaints 🔥24h.
 
-    A snapshot fetched at `ao_fetched_at` is masked only when the sidecar is invalid, its own
-    eta has elapsed, the sidecar no longer holds a live target (within 24h) for the candidate's
-    bucket/provider, or one of its targets passed after that fetch. An early window that expired
-    before a later fetch therefore never masks the freshly pulled late window."""
+    Untimed notices depend only on the provider deadline. Timed replies also expire when
+    a matching target passes after the fetch, even if another window remains open."""
     radar_valid = radar is not None and radar.valid_at(now)
 
     def surge_expired(candidate: CandidateEntry) -> bool:
         pacing = candidate.pacing
         if not radar_valid:
             return True
+        if pacing.surge_eta_sec is None:
+            until = radar.surge_untils.get(candidate.provider)
+            return until is None or not 0 < (until - now).total_seconds() <= _TBD_NOTICE_TTL_SEC
         targets = radar.targets(candidate.provider, candidate.quota_account_key or None)
-        if ao.ao_fetched_at and pacing:
+        if ao.ao_fetched_at:
             fetched = ao.ao_fetched_at
-            if pacing.surge_eta_sec is not None and now >= fetched + timedelta(seconds=pacing.surge_eta_sec):
+            if now >= fetched + timedelta(seconds=pacing.surge_eta_sec):
                 return True
             if any(fetched < target <= now for target in targets):
                 return True
@@ -2189,7 +2204,7 @@ def _parse_rotation_pool(
                 rho=as_float(raw_pacing.get("rho")),
                 mult=as_float(raw_pacing.get("mult")),
                 burst_mult=as_float(raw_pacing.get("burst_mult")),
-                surge_24h=surge_eta is not None and raw_pacing.get("surge_24h") is True,
+                surge_24h=raw_pacing.get("surge_24h") is True and (raw_eta is None or surge_eta is not None),
                 surge_eta_sec=surge_eta,
             )
         raw_effort = item.get("effort")

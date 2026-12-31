@@ -156,6 +156,7 @@ func runParserTests() -> Int32 {
     testStandaloneQuota()
     testResetRadar()
     testResetRadarR1()
+    testUntimedNotice()
     let snap = WidgetSnapshotParser.parse(dict(sampleWidget), now: fixedNow)
 
     // MARK: widget snapshot — full 7-channel happy path from usageRows
@@ -1604,7 +1605,7 @@ private func testResetRadar() {
     let url = dir.appendingPathComponent("reset-radar.json")
     let weekTarget = fixedNow.addingTimeInterval(72000), dayTarget = fixedNow.addingTimeInterval(21600)
     let noticeTarget = fixedNow.addingTimeInterval(43200)
-    var radarRoot: [String: Any] = [
+    let radarRoot: [String: Any] = [
         "schema_version": 1, "generated_at": iso(fixedNow.addingTimeInterval(-60)),
         "expires_at": iso(fixedNow.addingTimeInterval(600)),
         "channels": [
@@ -1624,6 +1625,91 @@ private func testResetRadar() {
         ] as [String: Any]
     ]
     let radar = ResetRadarSnapshot.parse(radarRoot, now: fixedNow)
+    let legacy = RadarOfficialEvent(eventID: "openai:advance_notice:2099-01-01", kind: "advance_notice",
+                                    targetAt: noticeTarget, occurredAt: nil)
+    check(radar?.channels["codex"]?.officialEvent == legacy, "legacy radar has no invented details")
+    func notice(_ fields: [String: Any]) -> RadarOfficialEvent? {
+        var root = radarRoot
+        var event = fields
+        event["kind"] = "advance_notice"
+        event["target_at"] = iso(noticeTarget)
+        root["channels"] = ["codex": ["official_event": event]]
+        let parsed = ResetRadarSnapshot.parse(root, now: fixedNow)
+        check(parsed?.surgeTargets == radar?.surgeTargets && parsed?.surgeUntils == radar?.surgeUntils,
+              "display fields do not affect surge")
+        return parsed?.channels["codex"]?.officialEvent
+    }
+    let full = String(repeating: "日", count: 160)
+    let source = "https://reset-tracker.com/products/codex"
+    let valid = notice(["published_at": "2099-01-01T09:00:00+09:00", "summary": full + "尾", "url": source + "?a=b#x"])
+    check(valid?.publishedAt == fixedNow && valid?.summary == full && valid?.url?.absoluteString == source,
+          "published instant, long summary and product URL survive decoding together")
+    for invalid in [at(seconds: 1), "2099-01-01T00:00:00", "invalid", 123, NSNull()] as [Any] {
+        let event = notice(["published_at": invalid, "summary": "@sample Tomorrow = Reset", "url": false])
+        check(event?.targetAt == noticeTarget && event?.summary == "Tomorrow = Reset" &&
+              event?.publishedAt == nil && event?.url == nil, "invalid publication and URL fail independently")
+    }
+    let typed = notice(["published_at": NOW, "summary": ["untrusted"], "url": source])
+    check(typed?.publishedAt == fixedNow && typed?.summary == nil && typed?.url != nil, "bad summary preserves siblings")
+    check(RadarOfficialEvent.cleanSummary(" @sample \t Tomorrow  =\n Re\u{202e}s\u{0001}et @test ") == "Tomorrow = Reset",
+          "strip standalone mentions, controls and formatting before collapsing spaces")
+    check(RadarOfficialEvent.cleanSummary("  Re\u{202e}set\t@one \r\n@two  so\u{01}on\u{200b} ") == "Reset soon",
+          "same control and mention normalization as the publisher")
+    for size in 159...161 {
+        check(RadarOfficialEvent.cleanSummary(String(repeating: "🚀", count: size)) == String(repeating: "🚀", count: min(size, 160)),
+              "astral scalar boundary \(size)")
+        let prefix = String(repeating: "日", count: size - 2)
+        let text = prefix + "e\u{0301}"
+        check(RadarOfficialEvent.cleanSummary(text)?.unicodeScalars.count == min(size, 160),
+              "summary uses Unicode scalars at \(size)")
+    }
+    let keys = ["apikey", "api_key", "api-key", "secret", "token", "password", "passwd", "pwd", "auth",
+                "credential", "accesskey", "access_key", "access-key", "clientsecret", "client_secret", "client-secret"]
+    for key in keys {
+        for spelling in [key, key.uppercased(), key.capitalized] {
+            for separator in ["=", ":"] {
+                check(RadarOfficialEvent.cleanSummary(String(repeating: "r", count: 156) + " \(spelling) \t\(separator) sample") == nil,
+                      "reject complete sensitive key \(spelling) with \(separator)")
+            }
+        }
+    }
+    for ordinary in ["retoken = normal", "mytoken = Reset", "next-token = Reset"] {
+        check(RadarOfficialEvent.cleanSummary(ordinary) == ordinary, "key must match completely")
+    }
+    for tail in ["sample" + "@example.invalid", "https://example.invalid", "www.example.invalid", "example.org/news",
+                 "BeArEr sample", "sk-" + "sample_value", "sess_" + "sample_value", "ghp_" + String(repeating: "sample", count: 5),
+                 "github_pat_" + String(repeating: "sample", count: 5), "eyJ" + "sample_header.sample_body.sample_signature",
+                 String(repeating: "a1", count: 8), "se\u{202e}cret: sample", "sk-x", "sess_x", "ghp_x", "eyJx.y"] {
+        check(RadarOfficialEvent.cleanSummary(String(repeating: "🚀", count: 161) + " Other = " + tail) == nil,
+              "reject sensitive tail after scalar cutoff")
+    }
+    for unsafe in ["@only", "a@b.test", "a@b", "www.example.test", "https://x.com", "abc @", "Bearer example",
+                   "x = sk-" + String(repeating: "z", count: 10), "sess_" + String(repeating: "q", count: 8),
+                   "ghp_" + String(repeating: "z", count: 14), "eyJxxxxxxxx.yyyyyyyyy.zzzzzzzzz",
+                   "x = " + String(repeating: "a", count: 16), full + " token=x", full + "a@b.test",
+                   "to\u{202e}ken=aa", " \n\t"] {
+        check(RadarOfficialEvent.cleanSummary(unsafe) == nil, "reject unsafe or empty summary before clipping")
+    }
+    for host in ["x.com", "twitter.com", "reset-tracker.com", "theresetwars.com"] {
+        let page = "https://\(host)/products/codex"
+        check(RadarOfficialEvent.sourceURL(page + "?t=1#part")?.absoluteString == page, "allow clean \(host) product page")
+        let post = "https://\(host)/OpenAI/status/1234567890123456789"
+        check((RadarOfficialEvent.sourceURL(post) != nil) == ["x.com", "twitter.com"].contains(host),
+              "only public post IDs are exempt from the hex rule")
+    }
+    check(RadarOfficialEvent.sourceURL("HTTPS://X.CoM/name/status/123")?.absoluteString == "https://x.com/name/status/123",
+          "ASCII authority ignores case and emits normalized HTTPS URL")
+    for bad in ["https://%78.com/post", "http://x.com", "//x.com", "https://x.com.evil.test", "https://x.com:",
+                "https://x.com:443", "https://user@x.com", "https://x.com\\bad", "https://x.com/a b",
+                "https://x.com/a\nb", "https://x.com/?q=%0d", "https://x.com/%0a", "https://x.com/%250A",
+                "https://x.com/%", "https://x.com/%GG", "https://x.com/%5c", "https://x.com/a%40b.test",
+                "https://x.com/%20", "https://x.com/%25", "https://x.com/%ff", "https://x.com/%E2%80%AE",
+                "https://reset-tracKer.com/", "https://[bad", "https://x.com/ghp_x", "https://x.com/eyJx.y",
+                "https://x.com/token%3Dx", "https://x.com/%74oken=x", "https://x.com/api_key=x",
+                "https://x.com/1234567890123456789", "https://x.com/name/status/1234567890123456789/extra",
+                "https://x.com/name/status/abcdefabcdefabcdef", "https://x.com/%61bcdefabcdefabcdef"] {
+        check(RadarOfficialEvent.sourceURL(bad) == nil, "reject untrusted authority, escape or sensitive path")
+    }
     // Surge masking needs a sidecar that still carries a live target for every surging candidate.
     var surgeRoot = radarRoot
     surgeRoot["ao_surge"] = [
@@ -1821,7 +1907,7 @@ private func radarDoc(_ now: Date, weekly: Date? = nil, monthly: Date? = nil,
             "ao_surge": ["quota_buckets": ["\(provider)::\(account)": bucket]]] as [String: Any]
 }
 
-private func surgeDoc(_ eta: Int, keyed: Bool = true, weekly: String = "周") -> [String: Any] {
+private func surgeDoc(_ eta: Any, keyed: Bool = true, weekly: String = "周") -> [String: Any] {
     let key = "ao-kimi|bailian/deepseek-v4.1-flash|default"
     let candidate: [String: Any] = [
         "model": "bailian/deepseek-v4.1-flash", "provider": "bailian", "quota_account_key": "default",
@@ -1836,6 +1922,63 @@ private func surgeDoc(_ eta: Int, keyed: Bool = true, weekly: String = "周") ->
     }
     let role: [String: Any] = ["candidates": [candidateRow], "preview": [previewRow]]
     return ["rotation": role, "rotation_roles": ["reviewer": role]]
+}
+
+private func testUntimedNotice() {
+    let now = fixedNow, later = fixedNow.addingTimeInterval(3)
+    func radar(_ seconds: TimeInterval, weekly: Date? = nil) -> ResetRadarSnapshot {
+        var doc = radarDoc(now, weekly: weekly)
+        let notice: [String: Any] = ["kind": "advance_notice_tbd", "target_at": NSNull(),
+                                     "until_at": iso(now.addingTimeInterval(seconds))]
+        doc["channels"] = ["codex": ["official_event": notice]]
+        var surge = doc["ao_surge"] as! [String: Any]
+        surge["providers"] = ["bailian": notice]
+        doc["ao_surge"] = surge
+        return ResetRadarSnapshot.parse(doc, now: now)!
+    }
+    let long = radar(32 * 3600)
+    let channel = ChannelQuota(id: "codex", name: "Codex", gauges: [], subText: nil,
+                               detailTooltip: nil, isStale: false)
+    var live = channel.applyingRadar(long, now: now)
+    let catalog = LocaleCatalog()
+    for (language, text, detail) in [("en", "⚡ Soon", "Official reset announced (time TBD)"),
+                                     ("zh-Hans", "⚡ 即将重置", "官方已预告重置（时间待定）")] {
+        L10n.install(catalog.snapshot(for: language))
+        for narrow in [true, false] {
+            let sign = live.radarSign(now: now, narrow: narrow)
+            check(sign?.text == (narrow ? "⚡" : text) && sign?.detail == detail, "untimed sign and detail " + language)
+        }
+    }
+    live.justResetUntil = later
+    check(live.radarSign(now: now, narrow: false)?.text == "已重置", "silent refill wins over untimed notice")
+    for eta in [1.0, true, "1", 0, 86401] as [Any] {
+        check(!AOSnapshotParser.parse(surgeDoc(eta), now: now).hasSurge, "reject invalid surge eta")
+    }
+    let missing = dict("""
+    {"rotation":{"candidates":[{"model":"test","provider":"bailian","pacing":{"surge_24h":true}}]}}
+    """)
+    check(AOSnapshotParser.parse(missing, now: now).hasSurge, "missing eta behaves like null")
+    let old = AOSnapshotParser.parse(surgeDoc(NSNull()), now: now)
+    check(old.hasSurge && old.candidates.first?.pacing?.surgeEtaSec == nil, "accept null eta")
+    check(old.maskingExpiredSurge(now: now, radar: long) == old, "untimed surge survives first twelve hours")
+    check(radar(86401).nextBoundary(after: now) == long.expiresAt, "no 24h entry for untimed notice")
+    let weekly = now.addingTimeInterval(72000)
+    let short = radar(3, weekly: weekly)
+    check(short.nextBoundary(after: now) == later, "short untimed boundary")
+    let withdrawn = ResetRadarSnapshot.parse(radarDoc(now, weekly: weekly), now: now)!
+    var other = withdrawn
+    other.surgeUntils = ["codex": weekly]
+    for sidecar in [short, withdrawn, other, radar(129604, weekly: weekly)] {
+        let stale = old.maskingExpiredSurge(now: later, radar: sidecar)
+        check(!stale.hasSurge && stale.nextBoostPreview == nil && stale.previewModels.first == L10n.tr("刷新中…")
+              && stale.pool(for: "reviewer")?.previewModels.first == L10n.tr("刷新中…"),
+              "unrelated weekly target cannot revive untimed preview")
+        check(channel.applyingRadar(sidecar, now: later).radarSign(now: later, narrow: false) == nil,
+              "missing, expired or distant notice is hidden")
+    }
+    let fresh = AOSnapshotParser.parse(surgeDoc(71997), now: later)
+    check(fresh.hasSurge && fresh.maskingExpiredSurge(now: later, radar: short) == fresh, "fresh timed reply resumes")
+    check(!fresh.maskingExpiredSurge(now: later, radar: long).hasSurge, "timed reply requires timed target")
 }
 
 private func testResetRadarR1() {
