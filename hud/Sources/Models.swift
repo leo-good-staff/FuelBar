@@ -2555,6 +2555,21 @@ struct AOPoolRoleEntry: Decodable, Identifiable, Equatable {
     }
 }
 
+struct AOPoolCatalogResponse: Decodable {
+    struct Summary: Decodable {
+        let refreshed: [String]
+        let failed: [String: String]
+        let skipped: [String]
+    }
+
+    let ok: Bool
+    let pools: AOPoolsPayload
+    let catalogSummary: Summary
+    enum CodingKeys: String, CodingKey {
+        case ok, pools, catalogSummary = "catalog_summary"
+    }
+}
+
 struct AOPoolsPayload: Decodable, Equatable {
     let ok: Bool
     let revision: String?

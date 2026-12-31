@@ -381,6 +381,13 @@ struct L10nTests {
         for file in files where file.pathExtension == "json" {
             let shard = try JSONSerialization.jsonObject(with: Data(contentsOf: file)) as! [String: Any]
             check(shard["version"] as? Int == 1 && shard["code"] as? String == "en")
+            if file.lastPathComponent == "settings.json" {
+                let messages = shard["messages"] as! [String: String]
+                check(messages["刷新目录"] == "Refresh Catalog")
+                for key in ["正在刷新目录", "目录已刷新", "部分失败", "刷新失败", "无启用渠道"] {
+                    check((1...18).contains(messages[key]?.count ?? 0), "compact catalog label " + key)
+                }
+            }
             if file.lastPathComponent == "core.json" {
                 let messages = shard["messages"] as! [String: String]
                 check(messages["{0} · 得分 {1} · 余量 {2}"] == "{0} · Score {1} · Quota {2}", "keep legacy pacing key")

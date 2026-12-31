@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import io
 import json
 from pathlib import Path
@@ -8,6 +9,8 @@ import random
 import stat
 import subprocess
 import sys
+import threading
+import time
 
 import pytest
 
@@ -43,6 +46,59 @@ class _DummyProvider(ProviderPlugin):
             ChannelResult.ok(cid, [GaugeWindow("周", 10080, 55.0, "2026-12-22T00:00:00Z")])
             for cid in self.channel_ids
         ]
+
+
+@pytest.mark.parametrize("value", ["nan", "inf", "+inf", "-inf", "-0.01", "30.01", "bad"])
+def test_invalid_lock_timeout_never_refreshes(value, monkeypatch):
+    monkeypatch.setattr("ai_quota_daemon.cli.run_refresh", lambda **kw: pytest.fail("unexpected refresh"))
+    with pytest.raises(SystemExit) as exc:
+        cli_main(["refresh-now", f"--lock-timeout={value}"])
+    assert exc.value.code == 2
+
+
+@pytest.mark.parametrize("args, expected", [([], 0.0), (["--lock-timeout", "0"], 0.0),
+                                            (["--lock-timeout", "30"], 30.0)])
+def test_cli_lock_timeout_bounds(args, expected, monkeypatch, capsys):
+    waits = []
+
+    def refresh(**kwargs):
+        waits.append(kwargs["lock_timeout"])
+        raise RefreshLockedError("busy")
+
+    monkeypatch.setattr("ai_quota_daemon.cli.run_refresh", refresh)
+    assert cli_main(["refresh-now", "--json", *args]) == 2
+    assert waits == [expected]
+    assert json.loads(capsys.readouterr().out) == {"error": "locked", "message": "busy"}
+
+
+def test_cli_lock_timeout_contention(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("AI_QUOTA_HOME", str(tmp_path))
+    dummy = _DummyProvider("codex", ("codex",))
+    started = threading.Event()
+
+    def refresh(**kwargs):
+        started.set()
+        return run_refresh(tmp_path, plugins=[dummy], lock_checker=lambda: False, **kwargs)
+
+    monkeypatch.setattr("ai_quota_daemon.cli.run_refresh", refresh)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        with acquire_refresh_lock(tmp_path):
+            for timeout, mode in [("0", "--json"), ("0.1", "--stream")]:
+                assert cli_main(["refresh-now", mode, "--lock-timeout", timeout]) == 2
+                response = json.loads(capsys.readouterr().out)
+                assert response.pop("message")
+                if mode == "--stream":
+                    assert response.pop("event") == "error"
+                assert response == {"error": "locked"}
+            assert dummy.calls == 0
+            started.clear()
+            result = pool.submit(cli_main, ["refresh-now", "--json", "--lock-timeout", "2"])
+            assert started.wait(2)
+            time.sleep(0.2)
+            assert not result.done()
+        assert result.result(timeout=5) == 0
+    assert dummy.calls == 1
+    assert json.loads(capsys.readouterr().out)["channels"][0]["status"] == "ok"
 
 
 def test_jitter_bounds() -> None:

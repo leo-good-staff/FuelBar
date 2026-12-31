@@ -5,6 +5,11 @@ private final class AccountFixture: URLProtocol {
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     static var payload: String?
+    static var catalog = ""
+    static var catalogStatus = 200
+    static var catalogRequests = 0
+    static var holdPath: String?
+    @MainActor static var release: (() -> Void)?
     static var writes = 0
     static var refreshTimeouts: [TimeInterval] = []
     static var previewStatus = 200
@@ -21,6 +26,25 @@ private final class AccountFixture: URLProtocol {
         var status = 200
         switch (url.path, request.httpMethod) {
         case ("/v1/pools", "GET"): response = payload
+        case ("/v1/pools/refresh-catalog", "POST"):
+            Self.catalogRequests += 1
+            precondition(request.value(forHTTPHeaderField: "Content-Type") == "application/json")
+            precondition(request.timeoutInterval >= 25 && url.query == nil)
+            let data: Data?
+            if let stream = request.httpBodyStream {
+                stream.open()
+                defer { stream.close() }
+                data = try? JSONSerialization.data(withJSONObject: JSONSerialization.jsonObject(with: stream))
+            } else {
+                data = request.httpBody
+            }
+            precondition(data == Data("{}".utf8))
+            if Self.catalogStatus == 0 {
+                client?.urlProtocol(self, didFailWithError: URLError(.timedOut))
+                return
+            }
+            response = Self.catalog
+            status = Self.catalogStatus
         case ("/v1/pools/update", "POST"):
             Self.writes += 1
             if Self.updateTimeout {
@@ -49,10 +73,15 @@ private final class AccountFixture: URLProtocol {
         case ("/health", "GET"): response = "{}"
         default: fatalError("unexpected bridge endpoint")
         }
-        client?.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!,
-                            cacheStoragePolicy: .notAllowed)
-        client?.urlProtocol(self, didLoad: Data(response.utf8))
-        client?.urlProtocolDidFinishLoading(self)
+        let http = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!
+        let finish = {
+            self.client?.urlProtocol(self, didReceive: http, cacheStoragePolicy: .notAllowed)
+            self.client?.urlProtocol(self, didLoad: Data(response.utf8))
+            self.client?.urlProtocolDidFinishLoading(self)
+        }
+        if url.path == Self.holdPath {
+            DispatchQueue.main.async { Self.release = finish }
+        } else { finish() }
     }
     override func stopLoading() {}
 }
@@ -94,6 +123,92 @@ struct AccountTests {
         {"account_key":"acc_b","alias":"研究","exec_scope":"inspect_only","exec_verified":false,
          "runtime_lock_basis":"observable_only","runtime_lock_verified":false,"buckets":{}}]}}
     """#
+
+    static func testPoolCatalog() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [AccountFixture.self]
+        config.timeoutIntervalForRequest = 25
+        config.timeoutIntervalForResource = 35
+        let loader = DataLoader(injectedSession: URLSession(configuration: config))
+        AccountFixture.payload = poolsJSON
+        defer {
+            AccountFixture.payload = nil
+            AccountFixture.holdPath = nil
+            AccountFixture.release = nil
+        }
+        await loader.loadPools()
+        let original = loader.pools!
+        let expanded = poolsJSON.replacingOccurrences(of: #"["Gemini","Claude"]"#, with: #"["Gemini","Claude","new"]"#)
+        func reply(_ pools: String, refreshed: String = #"["ao-agy"]"#, failed: String = "{}") -> String {
+            #"{"ok":true,"pools":\#(pools),"catalog_summary":{"refreshed":\#(refreshed),"failed":\#(failed),"skipped":["minimax"]}}"#
+        }
+        let valid = reply(expanded)
+        for (status, body, hint) in [
+            (404, valid, "不支持"), (405, valid, "不支持"), (0, valid, "超时"), (503, valid, "失败"),
+            (200, "{}", "失败"), (200, valid.replacingOccurrences(of: "true", with: "false"), "失败"),
+            (200, reply(expanded.replacingOccurrences(of: "rev1", with: "rev2")), "已更改"),
+            (200, reply(expanded.replacingOccurrences(of: "/fixture/one", with: "/fixture/two")), "已更改"),
+            (200, reply(expanded, refreshed: "[]", failed: #"{"ao-agy":"timeout"}"#), "失败")
+        ] {
+            AccountFixture.catalogStatus = status
+            AccountFixture.catalog = body
+            guard case .failed(let message) = await loader.refreshPoolCatalog() else { fatalError("expected error \(status)") }
+            precondition(message.contains(hint) && !message.contains("写入") && loader.pools == original, message)
+        }
+        var draft = AOPoolDraft(row: original.roles["worker"]![0], pools: original)
+        draft.selectModel("Claude", in: original)
+        draft.selectAccount("acc_a")
+        let filtered = poolsJSON.replacingOccurrences(of: #"["Gemini","Claude"]"#, with: #"["Gemini"]"#)
+        AccountFixture.catalog = reply(filtered, refreshed: "[]").replacingOccurrences(of: "minimax", with: "ao-agy")
+        let skipped = await loader.refreshPoolCatalog()
+        guard skipped == .disabled, let disabled = loader.pools,
+              disabled.channels.first?.models == ["Gemini"] else {
+            print("FAIL disabled channels must stop contributing catalog candidates")
+            exit(1)
+        }
+        precondition(draft.modelChoices(in: disabled) == ["Claude", "Gemini"] &&
+                     draft.request(role: "worker").account == "acc_a" && draft.pinError(in: disabled) == nil)
+        AccountFixture.catalog = reply(expanded, failed: #"{"bailian":"timeout"}"#)
+        let partial = await loader.refreshPoolCatalog()
+        precondition(partial == .partial(1, 1) && loader.pools?.channels.first?.models.last == "new")
+
+        func releaseRequest() async throws -> () -> Void {
+            for _ in 0..<200 where AccountFixture.release == nil { try await Task.sleep(for: .milliseconds(10)) }
+            let release = AccountFixture.release!
+            AccountFixture.release = nil
+            AccountFixture.holdPath = nil
+            return release
+        }
+        await loader.loadPools()
+        AccountFixture.holdPath = "/v1/pools"
+        let oldGet = Task { await loader.loadPools() }
+        let releaseGet = try await releaseRequest()
+        AccountFixture.catalog = valid
+        let success = await loader.refreshPoolCatalog()
+        releaseGet()
+        await oldGet.value
+        precondition(success == .refreshed(1) && loader.pools?.channels.first?.models.last == "new")
+
+        for changed in ["rev1", "/fixture/one"] {
+            AccountFixture.payload = poolsJSON
+            await loader.loadPools()
+            AccountFixture.holdPath = "/v1/pools/refresh-catalog"
+            let pending = Task { await loader.refreshPoolCatalog() }
+            let finish = try await releaseRequest()
+            let count = AccountFixture.catalogRequests
+            _ = await loader.refreshPoolCatalog()
+            precondition(AccountFixture.catalogRequests == count)
+            AccountFixture.payload = poolsJSON.replacingOccurrences(of: changed, with: changed + "-other")
+            await loader.loadPools()
+            let current = loader.pools
+            finish()
+            let result = await pending.value
+            guard case .failed = result else { fatalError("stale catalog") }
+            precondition(loader.pools == current && current != original)
+        }
+        precondition(AccountFixture.writes == 0)
+        print("Catalog POST, summary, failures, concurrent refresh and GET races passed")
+    }
 
     static func coreTranslations() throws {
         let catalog = LocaleCatalog()
@@ -150,6 +265,7 @@ struct AccountTests {
     static func main() async throws {
         NSApplication.shared.setActivationPolicy(.prohibited)
         try coreTranslations()
+        try await testPoolCatalog()
         candidateAccountLabelRegressions()
         try routingReadableAccountLabelRegressions()
         try overviewLabels()

@@ -19,6 +19,8 @@ struct AOPoolEditorView: View {
     @State private var role = "worker"
     @State private var showDisabled = true
     @State private var session: AOPoolEditSession?
+    @State private var refreshing = false
+    @State private var feedback: PoolCatalogRefresh?
     private var draft: AOPoolDraft? { session?.draft }
 
     private var rows: [AOPoolRoleEntry] {
@@ -35,11 +37,13 @@ struct AOPoolEditorView: View {
                 }
             }
             .labelsHidden().pickerStyle(.segmented)
-            HStack {
-                Toggle(L10n.tr("显示已禁用"), isOn: $showDisabled).toggleStyle(.checkbox)
-                Spacer()
-                Button { edit(nil) } label: { Label(L10n.tr("新增"), systemImage: "plus") }
-            }
+            AOPoolToolbar(showDisabled: $showDisabled, refreshing: refreshing, feedback: feedback,
+                          refresh: refreshCatalog, add: { edit(nil) })
+                .task(id: feedback) {
+                    guard feedback != nil else { return }
+                    do { try await Task.sleep(for: .seconds(3)) } catch { return }
+                    feedback = nil
+                }
             ScrollViewReader { proxy in
                 ScrollView {
                     VStack(spacing: 5) {
@@ -70,6 +74,16 @@ struct AOPoolEditorView: View {
         .onChange(of: role) { _, _ in cancel() }
         .onChange(of: showDisabled) { _, _ in cancel() }
         .onChange(of: rows.count) { _, _ in onLayoutChange() }
+    }
+
+    private func refreshCatalog() {
+        guard !refreshing, session?.saving != true else { return }
+        refreshing = true
+        feedback = nil
+        Task { @MainActor in
+            feedback = await loader.refreshPoolCatalog()
+            refreshing = false
+        }
     }
 
     private func edit(_ row: AOPoolRoleEntry?) {
@@ -137,6 +151,62 @@ struct AOPoolEditorView: View {
             } else {
                 cancel()
             }
+        }
+    }
+}
+
+struct AOPoolToolbar: View {
+    @Binding var showDisabled: Bool
+    let refreshing: Bool
+    let feedback: PoolCatalogRefresh?
+    let refresh: () -> Void
+    let add: () -> Void
+
+    private var message: (title: String, detail: String) {
+        if refreshing {
+            return (L10n.tr("正在刷新目录"), L10n.tr("正在刷新已启用渠道的模型目录"))
+        }
+        switch feedback {
+        case nil:
+            return (L10n.tr("刷新目录"), L10n.tr("刷新已启用渠道的模型目录，不保存模型池"))
+        case .refreshed(let count):
+            return (L10n.tr("目录已刷新"), L10n.fmt("已刷新 {0} 个渠道的模型目录", String(count)))
+        case .partial(let count, let failed):
+            return (L10n.tr("部分失败"), L10n.fmt("已刷新 {0} 个渠道，{1} 个渠道刷新失败", String(count), String(failed)))
+        case .failed(let reason):
+            return (L10n.tr("刷新失败"), reason)
+        case .disabled:
+            return (L10n.tr("无启用渠道"), L10n.tr("没有启用模型目录刷新的渠道"))
+        }
+    }
+
+    var body: some View {
+        let text = message
+        HStack {
+            Toggle(L10n.tr("显示已禁用"), isOn: $showDisabled).toggleStyle(.checkbox)
+            Spacer()
+            Button(action: refresh) {
+                HStack(spacing: 4) {
+                    if refreshing { ProgressView().controlSize(.mini) }
+                    Text(text.title).lineLimit(1)
+                }
+            }
+            .buttonStyle(CatalogButtonStyle())
+            .disabled(refreshing)
+            .help(text.detail)
+            .accessibilityLabel(text.detail)
+            .accessibilityIdentifier("pool-catalog-refresh")
+            Button(action: add) { Label(L10n.tr("新增"), systemImage: "plus") }
+        }
+    }
+
+    private struct CatalogButtonStyle: ButtonStyle {
+        func makeBody(configuration: Configuration) -> some View {
+            configuration.label
+                .padding(.horizontal, 6)
+                .frame(height: 18)
+                .background(.primary.opacity(configuration.isPressed ? 0.16 : 0.07), in: RoundedRectangle(cornerRadius: 5))
+                .contentShape(Rectangle())
         }
     }
 }

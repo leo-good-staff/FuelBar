@@ -71,12 +71,16 @@ struct UnifiedRuntimeTests {
     @MainActor static func testLogin(_ temp: URL, check: (Bool, String) -> Void) async throws {
         let store = WorkBuddySessionStore(url: temp.appendingPathComponent("test-session.json"))
         let tool = temp.appendingPathComponent("test-daemon")
-        let script = """
+        let preamble = """
         #!/bin/sh
-        [ "$*" = "refresh-now --provider workbuddy --json" ] || exit 1
-        echo '{"channels":[{"id":"workbuddy","status":"ok","gauges":[{"period":"月","remaining_pct":0}]}]}'
+        [ "$#" = 6 ] && [ "$*" = "refresh-now --provider workbuddy --lock-timeout 15 --json" ] || exit 1
         """
-        try Data(script.utf8).write(to: tool)
+        let success = #"echo '{"channels":[{"id":"workbuddy","status":"ok","gauges":[{"period":"月","remaining_pct":0}]}]}'"#
+        let auth = success.replacingOccurrences(of: "ok", with: "auth_required")
+        func respond(_ script: String) throws {
+            try Data((preamble + "\n" + script).utf8).write(to: tool)
+        }
+        try respond(success)
         try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: tool.path)
         let config = WKWebViewConfiguration()
         config.websiteDataStore = .nonPersistent()
@@ -95,12 +99,55 @@ struct UnifiedRuntimeTests {
         for _ in 0..<150 where reloads == 0 { try await Task.sleep(for: .milliseconds(30)) }
         check(login.connected && reloads == 1, "navigation verifies even exhausted quota")
         check(try store.read()["cookie"] == "fixture=first", "isolated WebKit cookie stored")
-        try Data(script.replacingOccurrences(of: "ok", with: "auth_required").utf8).write(to: tool)
-        await jar.setCookie(cookie("anonymous"))
-        login.sync()
-        for _ in 0..<150 where login.syncing { try await Task.sleep(for: .milliseconds(30)) }
+        func sync(_ value: String, _ script: String) async throws {
+            try respond(script)
+            await jar.setCookie(cookie(value))
+            login.sync()
+            for _ in 0..<1200 where login.syncing { try await Task.sleep(for: .milliseconds(30)) }
+            check(!login.syncing, "sync completed")
+        }
+        try await sync("anonymous", auth)
         check(!login.connected && login.message == WorkBuddyLogin.prompt && reloads == 2, "login prompt on auth failure")
         check(try store.read()["cookie"] == "fixture=first", "failed landing page preserves prior session")
+
+        let locked = #"echo '{"error":"locked","message":"busy"}'; exit 2"#
+        func busy(_ value: String) async throws {
+            let before = reloads
+            try await sync(value, locked)
+            check(!login.connected && login.message == "后台正在刷新额度，请稍后再试", "busy feedback")
+            check(reloads == before, "busy skips refresh callback")
+            check(try store.read()["cookie"] == "fixture=\(value)", "busy retains unverified session")
+        }
+        let original = try store.read()
+        try await busy("pending")
+        try await busy("pending2")
+        try await sync("anonymous", auth)
+        check(!login.connected && login.message == WorkBuddyLogin.prompt && reloads == 3, "auth after busy")
+        check(try store.read() == original, "repeated busy preserves original baseline")
+
+        for failure in [#"echo '{"error":"locked"}'; exit 3"#, #"echo '{"error":"other"}'; exit 2"#,
+                        #"echo '{"error":"locked"}' >&2; exit 2"#, "echo malformed; exit 2",
+                        "echo malformed"] {
+            try await busy("pending")
+            try await sync("pending", failure)
+            check(!login.connected && login.message == "同步失败，请检查余量守护进程后重试", "daemon error after busy")
+            check(try store.read() == original && reloads == 3, "daemon error restores original baseline")
+        }
+        try await busy("pending")
+        let start = ContinuousClock.now
+        try await sync("pending", "exec /bin/sleep 40")
+        check(start.duration(to: .now) >= .seconds(30) && login.message == "同步失败，请检查余量守护进程后重试",
+              "busy retry keeps 30 second command timeout")
+        check(try store.read() == original && reloads == 3, "timeout restores original baseline")
+        try await busy("next")
+        try await sync("next", success)
+        check(login.connected && reloads == 4, "successful retry refreshes quota")
+        try await sync("anonymous", auth)
+        check(try store.read()["cookie"] == "fixture=next", "successful retry becomes new baseline")
+        try await busy("pending")
+        try store.save(cookie: "fixture=external", userAgent: "external")
+        try await sync("anonymous", auth)
+        check(try store.read() == ["cookie": "fixture=external", "user_agent": "external"], "external session wins")
     }
 
     @MainActor static func main() async throws {
@@ -219,6 +266,15 @@ struct UnifiedRuntimeTests {
         check(try await CommandRunner.run(["pwd"], cwd: root.path).contains(root.lastPathComponent), "cwd")
         do { _ = try await CommandRunner.run(["/bin/ls", root.appendingPathComponent("missing").path]); check(false, "exit") }
         catch { check(error.localizedDescription.contains("missing"), "stderr") }
+        do {
+            _ = try await CommandRunner.run(["/bin/sh", "-c", "echo output; echo diagnostic >&2; exit 7"])
+            check(false, "nonzero exit")
+        } catch let error as CommandRunner.ExitError {
+            check(error.terminationStatus == 7 && error.stdout == "output\n" && error.stderr == "diagnostic\n",
+                  "command exit preserves both streams")
+            check(error.errorDescription == "命令执行失败（退出码 7）\ndiagnostic\n"
+                  && error.localizedDescription == error.errorDescription, "localized command failure")
+        }
         do { _ = try await CommandRunner.run(["/usr/bin/yes"]); check(false, "overflow") }
         catch { check(error.localizedDescription.contains("256"), "output limit") }
         let start = ContinuousClock.now
@@ -231,6 +287,7 @@ struct UnifiedRuntimeTests {
         catch { check(error is CancellationError, "cancelled") }
         // Real WebKit, synthetic pages. No network requests, pasteboard use or user files.
         _ = NSApplication.shared.setActivationPolicy(.prohibited)
+        try await testCatalog(check)
         try await testPools(check)
         try await testPoolEditorClosing(check)
         try await testLogin(temp, check: check)
@@ -311,6 +368,9 @@ private final class PoolProtocol: URLProtocol {
     """#
     static var status = 200
     static var revision = "v1"
+    static var catalogPayload: String?
+    static var catalogCount = 0
+    @MainActor static var finishCatalog: (() -> Void)?
     override class func canInit(with request: URLRequest) -> Bool { true }
     override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
     override func startLoading() {
@@ -318,15 +378,29 @@ private final class PoolProtocol: URLProtocol {
         let status = url.path.hasPrefix("/v1/pools") ? Self.status : 200
         let body: String
         switch (url.path, request.httpMethod) {
+        case ("/v1/pools/refresh-catalog", "POST"):
+            Self.catalogCount += 1
+            let updated = Self.catalogPayload!.replacingOccurrences(of: #""three"]"#, with: #""three","new"]"#)
+            body = #"{"ok":true,"pools":\#(updated),"catalog_summary":{"refreshed":["ao-agy"],"failed":{},"skipped":[]}}"#
+            DispatchQueue.main.async {
+                Self.finishCatalog = {
+                    let http = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)!
+                    self.client?.urlProtocol(self, didReceive: http, cacheStoragePolicy: .notAllowed)
+                    self.client?.urlProtocol(self, didLoad: Data(body.utf8))
+                    self.client?.urlProtocolDidFinishLoading(self)
+                }
+            }
+            return
         case ("/v1/pools/update", "POST") where status == 400:
             body = #"{"ok":false,"error":"档位不支持"}"#
         case ("/v1/pools/update", "POST"):
             Self.revision = "v2"
-            body = #"{"ok":true,"pools":"# + Self.payload.replacingOccurrences(of: "v1", with: "v2") + "}"
+            body = #"{"ok":true,"pools":"# + (Self.catalogPayload ?? Self.payload).replacingOccurrences(of: "v1", with: "v2") + "}"
         case ("/v1/pools", "GET"):
-            body = Self.payload.replacingOccurrences(of: "v1", with: Self.revision)
+            body = (Self.catalogPayload ?? Self.payload).replacingOccurrences(of: "v1", with: Self.revision)
         case ("/health", "GET"), ("/v1/snapshot", "GET"):
-            body = #"{"ok":true,"rotation":{}}"#
+            body = Self.catalogPayload == nil ? #"{"ok":true,"rotation":{}}"#
+                : #"{"ok":true,"pools_path":"/fixture/pool","rotation":{}}"#
         default:
             body = "{}"
         }
@@ -371,7 +445,165 @@ private struct EditorButtonStyle: PrimitiveButtonStyle {
     }
 }
 
+private struct CatalogEditorFixture: View {
+    @ObservedObject var loader: DataLoader
+    var body: some View {
+        if let pools = loader.pools {
+            AOPoolEditorView(loader: loader, pools: pools, onLayoutChange: {})
+        }
+    }
+}
+
 extension UnifiedRuntimeTests {
+    @MainActor static func testCatalog(_ check: (Bool, String) -> Void) async throws {
+        let catalog = LocaleCatalog()
+        defer {
+            L10n.install(catalog.snapshot(for: "zh-Hans"))
+            PoolProtocol.catalogPayload = nil
+            PoolProtocol.finishCatalog = nil
+            PoolProtocol.revision = "v1"
+            PoolProtocol.status = 200
+        }
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [PoolProtocol.self]
+        let loader = DataLoader(injectedSession: URLSession(configuration: config))
+        let data = PoolProtocol.payload.replacingOccurrences(of: #""revision":"v1""#,
+                                                             with: #""revision":"v1","pools_path":"/fixture/pool""#)
+        var object = try JSONSerialization.jsonObject(with: Data(data.utf8)) as! [String: Any]
+        var roles = object["roles"] as! [String: [[String: Any]]]
+        let sample = roles["worker"]![0]
+        for language in ["zh-Hans", "en"] {
+            L10n.install(catalog.snapshot(for: language))
+            for scheme in [ColorScheme.light, .dark] {
+                let original = HStack {
+                    Toggle(L10n.tr("显示已禁用"), isOn: .constant(true)).toggleStyle(.checkbox)
+                    Spacer()
+                    Button {} label: { Label(L10n.tr("新增"), systemImage: "plus") }
+                }.controlSize(.small).font(.system(size: 11)).environment(\.colorScheme, scheme)
+                let baseline = NSHostingView(rootView: original).fittingSize.height
+                check(baseline == 20, "original toolbar height \(baseline)")
+                let states: [PoolCatalogRefresh?] = [nil, .refreshed(6), .partial(5, 1), .failed("error"), .disabled]
+                for (loading, result) in [(true, nil)] + states.map({ (false, $0) }) {
+                    let toolbar = AOPoolToolbar(showDisabled: .constant(true), refreshing: loading,
+                                                feedback: result, refresh: {}, add: {})
+                        .controlSize(.small).font(.system(size: 11)).environment(\.colorScheme, scheme)
+                    let natural = NSHostingView(rootView: toolbar).fittingSize
+                    let constrained = NSHostingView(rootView: toolbar.frame(width: 332)).fittingSize
+                    check(natural.width <= 332 && natural.height == baseline && constrained.height == baseline,
+                          "toolbar \(language) \(scheme) \(natural) \(constrained) \(String(describing: result))")
+                }
+                for count in [0, 10] {
+                    roles["worker"] = (0..<count).map { i in
+                        var row = sample
+                        row["index"] = i
+                        return row
+                    }
+                    object["roles"] = roles
+                    PoolProtocol.catalogPayload = String(decoding: try JSONSerialization.data(withJSONObject: object), as: UTF8.self)
+                    await loader.loadPools()
+                    let editor = CatalogEditorFixture(loader: loader).environment(\.colorScheme, scheme)
+                        .environment(\.accessibilityEnabled, true).frame(width: 332).padding(.horizontal, 12)
+                    let host = NSHostingView(rootView: editor)
+                    let panel = NSPanel(contentRect: .zero, styleMask: [.borderless, .nonactivatingPanel],
+                                        backing: .buffered, defer: false)
+                    panel.contentView = host
+                    defer { panel.contentView = nil }
+                    panel.setContentSize(host.fittingSize)
+                    try await Task.sleep(for: .milliseconds(60))
+                    host.layoutSubtreeIfNeeded()
+                    check(host.fittingSize.width == 356 && host.fittingSize.height <= 440, "pool bounds \(host.fittingSize)")
+                    func nodes() -> [AnyObject] { (host.accessibilityChildren() ?? []).map { $0 as AnyObject } }
+                    func refresh() -> AnyObject? {
+                        nodes().first { $0.accessibilityIdentifier?() == "pool-catalog-refresh" }
+                    }
+                    guard let button = refresh(), let frame = button.accessibilityFrame?() else {
+                        check(false, "catalog button missing")
+                        return
+                    }
+                    let neighbors = nodes().compactMap { $0.accessibilityFrame?() }.filter {
+                        abs($0.midY - frame.midY) < 3 && $0 != frame
+                    }
+                    check(neighbors.contains { $0.maxX < frame.minX } && neighbors.contains { $0.minX > frame.maxX } &&
+                          !neighbors.contains { $0.intersects(frame) }, "catalog toolbar order and spacing")
+                    guard let add = nodes().first(where: { $0.accessibilityRole?() == .button &&
+                        ($0.accessibilityFrame?().minX ?? 0) > frame.maxX && abs(($0.accessibilityFrame?().midY ?? 0) - frame.midY) < 3 })
+                    else { check(false, "missing add"); return }
+                    check(add.accessibilityPerformPress?() == true, "add pool draft")
+                    try await Task.sleep(for: .milliseconds(220))
+                    panel.setContentSize(host.fittingSize)
+                    host.layoutSubtreeIfNeeded()
+                    check(host.fittingSize.height <= 440 && host.fittingSize.width == 356, "editing fits HUD")
+                    if count == 0 && language == "zh-Hans" && scheme == .light {
+                        try await exerciseCatalog(loader, check)
+                    }
+                    check(!panel.isKeyWindow && !NSApp.isActive, "catalog remains inactive")
+                }
+            }
+        }
+        print("Catalog toolbar 20pt, 332pt content, zh/en light/dark, empty/10 rows, editing passed")
+    }
+
+    @MainActor static func exerciseCatalog(_ loader: DataLoader, _ check: (Bool, String) -> Void) async throws {
+        let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 332, height: 500),
+                            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: true)
+        let host = NSHostingView(rootView: CatalogEditorFixture(loader: loader)
+            .buttonStyle(EditorButtonStyle()).environment(\.accessibilityEnabled, true).frame(width: 332))
+        panel.contentView = host
+        defer { panel.contentView = nil }
+        func refresh() -> AnyObject? {
+            (host.accessibilityChildren() ?? []).map { $0 as AnyObject }.first {
+                $0.accessibilityIdentifier?() == "pool-catalog-refresh"
+            }
+        }
+        func actions(_ view: NSView) -> [EditorButtonStyle.Action] {
+            if let action = view as? EditorButtonStyle.Action { return [action] }
+            return view.subviews.flatMap { actions($0) }
+        }
+        try await Task.sleep(for: .milliseconds(100))
+        actions(host).first?.trigger()
+        try await Task.sleep(for: .milliseconds(220))
+        let controls = actions(host)
+        guard controls.count == 4 else { check(false, "open new pool draft"); return }
+        controls[1].trigger()
+        try await Task.sleep(for: .milliseconds(100))
+        check(!controls[1].enabled, "edit draft weight")
+        let original = loader.pools!
+        for (index, status) in [405, 200, 200].enumerated() {
+            PoolProtocol.status = status
+            let count = PoolProtocol.catalogCount
+            let button = refresh()!
+            check(button.accessibilityPerformPress?() == true, "refresh catalog")
+            _ = button.accessibilityPerformPress?()
+            for _ in 0..<100 where PoolProtocol.finishCatalog == nil { try await Task.sleep(for: .milliseconds(10)) }
+            try await Task.sleep(for: .milliseconds(60))
+            host.layoutSubtreeIfNeeded()
+            check(PoolProtocol.catalogCount == count + 1 && refresh()?.isAccessibilityEnabled?() == false,
+                  "double press sends one request and disables refresh")
+            if index == 2 {
+                let change = AOPoolDraft(row: nil, pools: original).request(role: "worker")
+                let error = await loader.updatePoolEntry(change)
+                check(error == nil && loader.pools?.revision == "v2", "save while refresh pending")
+            }
+            PoolProtocol.finishCatalog?()
+            PoolProtocol.finishCatalog = nil
+            for _ in 0..<100 where refresh()?.isAccessibilityEnabled?() != true { try await Task.sleep(for: .milliseconds(10)) }
+            host.layoutSubtreeIfNeeded()
+            if status == 405 {
+                check(loader.pools == original, "old bridge retains pools")
+            } else if index == 1 {
+                check(AOPoolDraft(row: nil, pools: original).modelChoices(in: loader.pools!).contains("new"),
+                      "refreshed menu includes new model")
+            } else {
+                check(loader.pools?.revision == "v2" && loader.pools?.channels.first?.models.contains("new") == false,
+                      "late refresh does not overwrite save")
+            }
+            check(refresh()?.isAccessibilityEnabled?() == true, "refresh re-enabled after response")
+            let active = actions(host)
+            check(active.count == 4 && !active[1].enabled && !panel.isKeyWindow,
+                  "unsaved minimum weight survives catalog refresh")
+        }
+    }
+
     @MainActor static func testPoolSwitches(_ loader: DataLoader, _ pools: AOPoolsPayload,
                                            _ check: (Bool, String) -> Void) async throws {
         let catalog = LocaleCatalog()

@@ -132,6 +132,7 @@ final class DataLoader: ObservableObject {
     @Published private(set) var pools: AOPoolsPayload?
     private let poolSession: URLSession
     private var poolGeneration = 0
+    private var refreshingPoolCatalog = false
 
     let pacingConfigURL: URL
     static let daemonPath = NSHomeDirectory() + "/.local/bin/ai-quota-daemon"
@@ -1206,6 +1207,54 @@ final class DataLoader: ObservableObject {
         return await fetchPools(url)?.capability(channel, model)
     }
 
+    @MainActor func refreshPoolCatalog() async -> PoolCatalogRefresh {
+        let changed = PoolCatalogRefresh.failed(L10n.tr("模型池已更改，请重新刷新目录"))
+        guard !refreshingPoolCatalog else { return .failed(L10n.tr("模型目录正在刷新")) }
+        guard let pools else { return changed }
+        refreshingPoolCatalog = true
+        defer { refreshingPoolCatalog = false }
+        let generation = poolGeneration
+        let failure = PoolCatalogRefresh.failed(L10n.tr("模型目录刷新失败，已保留原目录"))
+        do {
+            var request = URLRequest(url: poolsURL.appendingPathComponent("refresh-catalog"))
+            request.httpMethod = "POST"
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = Data("{}".utf8)
+            let (data, response) = try await poolSession.data(for: request)
+            let status = (response as? HTTPURLResponse)?.statusCode
+            if status == 404 || status == 405 {
+                return .failed(L10n.tr("当前桥接不支持刷新模型目录"))
+            }
+            guard status == 200 else { return failure }
+            let reply = try JSONDecoder().decode(AOPoolCatalogResponse.self, from: data)
+            let updated = reply.pools
+            guard reply.ok, updated.ok else { return failure }
+            guard generation == poolGeneration, let current = self.pools,
+                  let path = pools.poolsPath, !path.isEmpty, current.poolsPath == path, updated.poolsPath == path,
+                  let revision = pools.revision, !revision.isEmpty,
+                  current.revision == revision, updated.revision == revision else { return changed }
+
+            let summary = reply.catalogSummary
+            // A disabled channel can still remove candidates from the projected menu.
+            let result: PoolCatalogRefresh
+            if summary.refreshed.isEmpty {
+                guard summary.failed.isEmpty, !summary.skipped.isEmpty else { return failure }
+                result = .disabled
+            } else if summary.failed.isEmpty {
+                result = .refreshed(summary.refreshed.count)
+            } else {
+                result = .partial(summary.refreshed.count, summary.failed.count)
+            }
+            poolGeneration += 1
+            let projected = updated.applyingAccountDirectories(cachedAccountDirectories)
+            self.pools = projected
+            prewarmRoutingDirectoriesIfNeeded(ao: ao, pools: projected)
+            return result
+        } catch let error as URLError where error.code == .timedOut {
+            return .failed(L10n.tr("模型目录刷新超时，请稍后重试"))
+        } catch { return failure }
+    }
+
     private struct PoolResponse: Decodable {
         let ok: Bool
         let code: String?
@@ -1370,4 +1419,11 @@ final class DataLoader: ObservableObject {
         let online = aoHealth.record(success: success)
         if aoOnline != online { aoOnline = online }
     }
+}
+
+enum PoolCatalogRefresh: Equatable {
+    case refreshed(Int)
+    case partial(Int, Int)
+    case failed(String)
+    case disabled
 }

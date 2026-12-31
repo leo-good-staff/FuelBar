@@ -36,6 +36,17 @@ struct CommandCardPayload: Decodable, Equatable {
 }
 
 enum CommandRunner {
+    struct ExitError: LocalizedError {
+        let terminationStatus: Int32
+        let stdout: String
+        let stderr: String
+
+        var errorDescription: String? {
+            let summary = String(decoding: stderr.utf8.prefix(1024), as: UTF8.self)
+            return L10n.fmt("命令执行失败（退出码 {0}）\n{1}", String(terminationStatus), summary)
+        }
+    }
+
     private static let limit = 256 * 1024
 
     private static func process(_ argv: [String], cwd: String?) throws -> Process {
@@ -114,8 +125,9 @@ enum CommandRunner {
             }
         }
         guard job.terminationStatus == 0 else {
-            let summary = String(decoding: buffers[1].prefix(1024), as: UTF8.self)
-            throw ToolboxValidationError.invalid(L10n.fmt("命令执行失败（退出码 {0}）\n{1}", String(job.terminationStatus), summary))
+            throw ExitError(terminationStatus: job.terminationStatus,
+                            stdout: String(decoding: buffers[0], as: UTF8.self),
+                            stderr: String(decoding: buffers[1], as: UTF8.self))
         }
         return String(decoding: buffers[0], as: UTF8.self)
     }

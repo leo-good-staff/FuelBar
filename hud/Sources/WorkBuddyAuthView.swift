@@ -11,6 +11,8 @@ final class WorkBuddyLogin: NSObject, ObservableObject, WKNavigationDelegate, WK
     weak var web: WKWebView?
     var onRefresh: () -> Void = {}
     private var pending = false
+    private var rollbackBaseline: [String: String]?
+    private var unverifiedCookie: String?
     private let store: WorkBuddySessionStore
     private let daemonPath: String
 
@@ -55,15 +57,23 @@ final class WorkBuddyLogin: NSObject, ObservableObject, WKNavigationDelegate, WK
             let cookies = await web.configuration.websiteDataStore.httpCookieStore.allCookies()
             let header = WorkBuddySessionStore.header(cookies)
             guard !header.isEmpty else { feedback = nil; return }
-            let previous = try? store.read()
+            var saved = false
             do {
                 guard let agent = try await Self.userAgent(web) else {
                     feedback = L10n.tr("无法读取浏览器信息，请刷新网页")
                     return
                 }
+                // A busy retry must not promote our own unverified session to the rollback baseline.
+                let current = try? store.read()
+                if unverifiedCookie == nil || current?["cookie"] != unverifiedCookie {
+                    rollbackBaseline = current
+                    unverifiedCookie = nil
+                }
                 try store.save(cookie: header, userAgent: agent)
+                saved = true
                 let output = try await CommandRunner.run([daemonPath, "refresh-now",
-                                                          "--provider", "workbuddy", "--json"], timeoutSec: 30)
+                                                          "--provider", "workbuddy", "--lock-timeout", "15",
+                                                          "--json"], timeoutSec: 30)
                 let root = try JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any]
                 let rows = root?["channels"] as? [[String: Any]]
                 let result = rows?.first { $0["id"] as? String == "workbuddy" }
@@ -71,14 +81,25 @@ final class WorkBuddyLogin: NSObject, ObservableObject, WKNavigationDelegate, WK
                 let gauges = result?["gauges"] as? [[String: Any]]
                 connected = status == "ok" && gauges?.contains { $0["period"] as? String == "月"
                     && ParserUtil.num($0["remaining_pct"]) != nil } == true
+                if connected {
+                    rollbackBaseline = ["cookie": header, "user_agent": agent]
+                    unverifiedCookie = nil
+                }
                 feedback = connected ? L10n.tr("已连接并同步额度 ✓") :
                     (status == "auth_required" ? nil : L10n.tr("额度同步异常，请稍后重试"))
                 onRefresh()
             } catch {
+                if let exit = error as? CommandRunner.ExitError, exit.terminationStatus == 2,
+                   let body = try? JSONSerialization.jsonObject(with: Data(exit.stdout.utf8)) as? [String: Any],
+                   body["error"] as? String == "locked" {
+                    unverifiedCookie = header
+                    feedback = L10n.tr("后台正在刷新额度，请稍后再试")
+                    return
+                }
                 feedback = L10n.tr("同步失败，请检查余量守护进程后重试")
             }
             // An anonymous landing page must not replace a previously saved login.
-            if !connected, let previous, let old = previous["cookie"], let agent = previous["user_agent"],
+            if saved, !connected, let old = rollbackBaseline?["cookie"], let agent = rollbackBaseline?["user_agent"],
                (try? store.read()["cookie"]) == header {
                 try? store.save(cookie: old, userAgent: agent)
             }

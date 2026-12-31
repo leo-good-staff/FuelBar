@@ -90,13 +90,20 @@ def _format_channel_line(ch: dict[str, Any]) -> str:
     return f"- {ch['id']} ({ch['name']}): {ch['status']}{err_txt} | {gauges_txt or 'no gauges'}{cred_txt}"
 
 
+def _lock_timeout(value: str) -> float:
+    seconds = float(value)
+    if not 0 <= seconds <= 30:
+        raise argparse.ArgumentTypeError("lock timeout must be between 0 and 30 seconds")
+    return seconds
+
+
 def _cmd_refresh_now(args: argparse.Namespace) -> int:
     try:
         snap = run_refresh(
             provider_filter=args.provider,
             account=args.account,
             stream=args.stream,
-            lock_timeout=0.0,
+            lock_timeout=args.lock_timeout,
         )
     except RefreshLockedError as exc:
         if args.stream:
@@ -394,6 +401,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_ref.add_argument("--stream", action="store_true", help="Emit NDJSON progress events")
     p_ref.add_argument("--provider", help="Refresh only a single provider or channel")
     p_ref.add_argument("--account", help="Commit only this registered account")
+    p_ref.add_argument("--lock-timeout", type=_lock_timeout, default=0.0, metavar="SEC",
+                       help="Wait up to 0–30 seconds for the refresh lock (default: 0)")
     p_ref.add_argument("--json", action="store_true", help="Output final SnapshotV2 JSON")
     p_ref.set_defaults(func=_cmd_refresh_now)
 

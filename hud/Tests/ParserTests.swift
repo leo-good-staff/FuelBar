@@ -511,6 +511,7 @@ func runParserTests() -> Int32 {
     testProviderGuard()
     testChannelAlerts()
     testRolePools()
+    testPoolCatalogResponse()
     testPacingConfig()
     testRunwayRatioPacing()
     testPacingConfigVersionCompatibility()
@@ -1220,6 +1221,30 @@ private func testProviderGuard() {
     for (row, badge) in zip(rows, expected) {
         check(PacingBadgeFormatter.badge(for: row) == badge, "guard badge " + badge.0)
     }
+}
+
+private func testPoolCatalogResponse() {
+    let json = #"""
+    {"ok":true,"catalog_summary":{"refreshed":["kimi-code"],"failed":{"bailian":"timeout"},"skipped":["minimax"]},
+     "pools":{"ok":true,"pools_path":"/fixture/one","revision":"rev1","roles":{"worker":[]},"channel_accounts":{},
+      "channels":[{"channel":"ao-kimi","models":["kimi-code/k3.2-flash"]}],
+      "model_capabilities":{"ao-kimi":{"kimi-code/k3.2-flash":{"effort_mode":"none","allowed_efforts":[],
+        "supports_fast":false,"effort_hint":"","quota_provider":"kimi"}}}}}
+    """#
+    let decoder = JSONDecoder()
+    guard let reply = try? decoder.decode(AOPoolCatalogResponse.self, from: Data(json.utf8)) else {
+        check(false, "catalog envelope")
+        return
+    }
+    let summary = reply.catalogSummary
+    check(reply.ok && reply.pools.ok && summary.refreshed == ["kimi-code"] &&
+          summary.failed == ["bailian":"timeout"] && summary.skipped == ["minimax"], "catalog summary")
+    let draft = AOPoolDraft(row: nil, pools: reply.pools)
+    check(draft.modelChoices(in: reply.pools) == ["kimi-code/k3.2-flash"] &&
+          reply.pools.capability(draft.channel, draft.model)?.quotaProvider == "kimi", "catalog menu and capability")
+    let malformed = json.replacingOccurrences(of: "catalog_summary", with: "summary")
+    check((try? decoder.decode(AOPoolCatalogResponse.self, from: Data(malformed.utf8))) == nil,
+          "missing catalog summary is not success")
 }
 
 private func testRolePools() {
